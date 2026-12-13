@@ -10,7 +10,7 @@ import { repoInfo, createWorktree, summarize, removeWorktree } from './worktree.
 import { prefixFingerprint, fileDigest, promptChangeMin } from './session-prefix.mjs';
 import { LOOKUP_TOOLS } from './readonly.mjs';
 import { lookupCheck, lookupHookSettings } from './lookup-guard.mjs';
-import { isOpen, isActive, closeBlockers, migrateClosed } from './close.mjs';
+import { isOpen, isActive, closeBlockers, migrateClosed, clearClosedWaiting } from './close.mjs';
 
 const APPROVE_MCP = fileURLToPath(new URL('./approve-mcp.mjs', import.meta.url));
 
@@ -109,8 +109,11 @@ export class Workers {
     for (const t of Object.values(state.data.tasks)) {
       if (t.status !== 'running') continue;
       t.status = 'lost'; t.endedAt = Date.now();
-      if (t.mode === 'read') { t.closedAt = t.endedAt; t.closedBy = 'auto'; this.closedAtStart.push(t); }
+      if (t.mode === 'read') { t.closedAt = t.endedAt; t.closedBy = 'auto'; delete t.waiting; this.closedAtStart.push(t); }
     }
+    // 以前关闭后又被设上的 waiting（关闭后那一轮回复以提问收尾、对已关闭任务的 <waiting>）：清掉，否则一直挂在「等你回复」里
+    const stale = clearClosedWaiting(state);
+    if (stale) log(`close: cleared leftover waiting on ${stale} closed task(s)`);
     state.save();
   }
 

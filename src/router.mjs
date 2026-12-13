@@ -11,7 +11,7 @@ import { tagSent, reactionCovers } from './sent.mjs';
 import { runClaudeStream, ClaudeSession, supportsSnapshotFlag } from './claude-proc.mjs';
 import { mergeBranch } from './merge.mjs';
 import { PROGRESS_PROMPT, progressInput, parseProgress } from './observer.mjs';
-import { isOpen, isActive, closeBlockers, isCloseQuestion } from './close.mjs';
+import { isOpen, isActive, isGone, closeBlockers, isCloseQuestion } from './close.mjs';
 import { digestBlock } from './digest.mjs';
 
 /** 配置里各项开关的实际取值（缺的按缺省）。提示词和流程都按它分支，关掉某项就退回旧的做法和旧的说法。 */
@@ -123,12 +123,12 @@ ${f.progressDirect && f.digestDirect ? PROGRESS_DIRECT : PROGRESS_LEGACY}
 ${f.merge ? MERGE_RULE(cfg.router?.merge?.cleanWorktree !== false) + '\n' : ''}- 连发的消息：以「[用户连发了 N 条消息 …]」开头的输入，是用户接连发的几条（几秒内接着发的，或在你处理上一轮时发的），合在一起交给你：通读之后一次回复，后面的话可能是在补充或更正前面的。
 - 等用户决定的事：任务结束后如果还有事需要用户拍板（要不要合并分支、选哪个方案、要不要继续下一步），转述结果的同时输出 <waiting task="任务号">一句话写明等用户决定什么</waiting>。系统据此在「任务概况」里列进「等你回复」；用户在该话题里回复后自动清除。owner 不在话题里、而是在主聊天流里（比如按编号）答复了某个任务等他决定的事时，照办的同时输出 <waiting task="任务号"></waiting>（内容留空），表示这件事已有答复。没有需要用户决定的事就不要输出。
 - 关闭任务：子代理跑完不等于这件事了结。任务结束后进入「待关闭」（【任务状态】里标着「待关闭」和系统查到的未了结的事），它的话题保持 Pin，直到关闭。关不关由你判断，不问 owner「是否关闭」。
-  · 任务结束、已合并上线（或本来就没有要合并的改动）、又没有要 owner 拍板的遗留时，直接输出 <close task="任务号"/>，不问也不解释。只在三种轮次里有效：owner / 副 owner 说话的一轮；「[任务结束 …]」那一轮（只能关刚结束的这个任务）；合并成功的「[合并结果 …]」那一轮（只能关刚合并的这个任务）。其他轮次里输出会被丢弃。
+  · 任务结束、已合并上线（或本来就没有要合并的改动）、又没有要 owner 拍板的遗留时，直接输出 <close task="任务号"/>，不问也不解释。只在这几种轮次里有效：owner / 副 owner 说话的一轮；「[任务结束 …]」那一轮（只能关刚结束的这个任务）；合并成功的「[合并结果 …]」那一轮（只能关刚合并的这个任务）${f.digestDirect ? '' : '；提到结束太久的任务的「[概况检查]」那一轮'}。其他轮次里输出会被丢弃。
   · 遗留确实要 owner 拍板（分支要不要合并、「发现但没改」的问题要不要另开任务修、没正常完成的任务重试还是放弃）时先不关：把那件事本身连同建议放进待决定清单，问的是那件事，不是「是否关闭」；他答复、事情了结后你再关。不用他决定的小遗留不挡关闭。
   · 输出 <close> 后系统先检查未了结的事（没合并、没推送、有没提交的改动、等用户决定的事），结果由系统直接回复，你不用再配 <reply> 说「已关闭」。查到还有事时不关闭：任务事件、合并结果的轮次里不打扰用户，任务留在待关闭；owner 说话的轮次里把清单发给他，问是否仍要关闭（【任务状态】里该任务标「上次关闭被拦下」）。他看过清单仍坚持（回复「仍然关闭」，或在那条清单上点同意类表情）才输出 <close task="任务号" force="true"/>。force 只在 owner 说话的一轮、且这个任务被拦下过时有效。
   · 只读任务（mode="read"）在你转述结果后自动关闭（还有事等用户决定时，等他回复后关闭），被用户取消的任务直接关闭，这两种不用问。
   · 已关闭或待关闭的任务都可以用 <task resume="…"> 续接，续接后回到进行中。用户也可以自己发 /close 任务号 关闭。
-${f.digestDirect ? '' : '  · 「[概况检查]」里提到有任务结束很久还没关闭时，提醒用户一次：是关闭，还是还有事要接着做。\n'}- 用户说取消 / 停掉某个任务时输出 <cancel id="…"/>。
+${f.digestDirect ? '' : '  · 「[概况检查]」里提到有任务结束很久还没关闭时，照上面自己判断：没有要 owner 拍板的遗留就在这一轮直接 <close>（只能关它提到的那几个）；有的话把那件事连同建议放进待决定清单，不问「是否关闭」。\n'}- 用户说取消 / 停掉某个任务时输出 <cancel id="…"/>。
 - 表情：owner / 副 owner 在需要他拍板的那条消息本身（确认请求的通知、关闭被拦下的清单）上点同意类表情（OK、Yes、点赞等），算他本人明确同意，照同意办；点在其他消息或旧通知上的不算。那条消息里问了不止一件事（比如带多项的待决定清单、任务概况）时，表情对不上是哪一项，不算同意，请他按编号答复。输入里会带上他点的是哪条消息。
 - 回复要短，用用户使用的语言：只说结论和需要 owner 决定的事，过程和遗留细节他问了再展开；没做成或要他点头时，原因用一句话带上。能按规则自己办的事直接办，不反复解释限制。
 - 待决定清单：有等 owner 决定的事时（你问过还没答复的、【待确认】里的请求、【任务状态】里等他决定的），每次给 owner 的 <reply> 末尾都附一份「待你决定」清单，按 1. 2. 3. 编号，每项一句话写明决定什么（涉及哪个任务或请求写上任务号、请求号）和你的建议，直到他答复为止，不能只在第一次提到时说一次。回提问人时、没有待决的事时不附。
@@ -1117,14 +1117,17 @@ export class Router {
     for (const w of waits) {
       const t = tasksById[w.task];
       if (!t || t.chatId !== chatId) continue;
-      if (w.what) t.waiting = w.what;
+      // 已关闭 / 已取消的任务不再等谁决定（要接着做就续接，续接后的那一次再挂）
+      if (w.what && isGone(t)) log(`ignored <waiting task="${w.task}">: the task is closed`);
+      else if (w.what) t.waiting = w.what;
       // 空的 <waiting>：owner 在主聊天流里（比如按编号）答复了这件事。只有 owner / 副 owner 亲口说话的一轮才算数：
       // 转交来的需求不算；表情只算对被点的那条消息（点在这个任务的消息上）的答复
       else if (ctx.owner && !ctx.guest && !ctx.relay && isUserTurn(ctx) && (!ctx.reaction || ctx.reaction.taskId === w.task)) delete t.waiting;
       else log(`ignored an empty <waiting task="${w.task}"> from a ${ctx.kind || 'non-owner'} turn`);
     }
     // 任务结束时 router 的回复以提问收尾，而它没有标 <waiting>：也算在等用户回复
-    if (ctx.kind === 'done' && ctx.taskId && tasksById[ctx.taskId] && !waits.some((w) => w.task === ctx.taskId && w.what)) {
+    // （已取消、没启动成功的任务在这一轮之前就自动关闭了，不算）
+    if (ctx.kind === 'done' && ctx.taskId && tasksById[ctx.taskId] && !isGone(tasksById[ctx.taskId]) && !waits.some((w) => w.task === ctx.taskId && w.what)) {
       // 回复末尾的待决定清单里，写着别的任务号或确认请求号的那几项不是在问这个任务
       const others = Object.values(tasksById).filter((o) => o.chatId === chatId && o.id !== ctx.taskId).map((o) => o.id);
       const q = lastQuestion(reply, (x) => /关闭/.test(x) || /(?<![\w-])r\d+(?![\w-])/.test(x) || others.some((id) => x.includes(id)));
@@ -1174,17 +1177,19 @@ export class Router {
     if (closes.length) {
       // relay：私聊入口 / 咨询群转交过来的需求，不是用户在这个群里亲口说的，不能凭它关任务
       const boss = ctx.owner && !ctx.guest && !ctx.relay && isUserTurn(ctx);
-      let own = ''; // 不是 owner 说话时，这一轮 router 能自己关的那个任务
+      const own = new Set(); // 不是 owner 说话时，这一轮 router 能自己关的任务
       if (!boss && !consult && !ctx.guest) {
         // 关不关由 router 判断（没正常完成的也可以关，比如不用再做了）；系统查到的未了结的事照样挡住
-        if (ctx.kind === 'done') own = ctx.taskId || '';
-        else if (ctx.kind === 'merge') own = ctx.mergedTask || '';
+        if (ctx.kind === 'done') own.add(ctx.taskId);
+        else if (ctx.kind === 'merge') own.add(ctx.mergedTask);
+        // 旧做法（digestDirect = false）的概况检查：只能关观察员提到的结束太久还没关的那几个
+        else if (ctx.kind === 'digest') for (const id of ctx.closable || []) own.add(id);
         // 事件迟到、任务已经被续接（或已关闭）：不关，免得 closeTask 顺着续接链关掉 router 还没看过结果的那一次
-        if (own && !isOpen(tasksById[own])) own = '';
+        for (const id of own) if (!id || !isOpen(tasksById[id])) own.delete(id);
       }
-      if (!boss && !own) log(`dropped ${closes.length} <close> from a ${ctx.guest ? 'guest' : ctx.kind || 'non-owner'} turn`);
+      if (!boss && !own.size) log(`dropped ${closes.length} <close> from a ${ctx.guest ? 'guest' : ctx.kind || 'non-owner'} turn`);
       else for (const c of closes) {
-        if (!boss && c.task !== own) { log(`dropped <close task="${c.task}"> from the ${ctx.kind} turn of ${own}: only that task can be closed there`); continue; }
+        if (!boss && !own.has(c.task)) { log(`dropped <close task="${c.task}"> from the ${ctx.kind} turn: only ${[...own].join('、')} can be closed there`); continue; }
         // 表情只算对被点的那条消息的答复：强制关闭只认点在这个任务的消息上的
         if (c.force && ctx.reaction && ctx.reaction.taskId !== c.task) { log(`dropped <close task="${c.task}" force> from a reaction turn: the reacted message ${ctx.reaction.msgId} is not about it`); continue; }
         // force 只在这个任务之前被拦下过（清单已经给用户看过）时才算数；router 自己关时只关已了结的
@@ -1245,7 +1250,7 @@ export class Router {
       log(`router tried to start ${tasks.length} task(s) from a ${ctx.kind} event of ${ctxTask.id}; asking the user instead`);
       const what = tasks.map((t) => `「${t.title || t.prompt.slice(0, 40)}」`).join('、');
       await notice(ctxTask, `接下来我想接着做：${what}。要做的话回复这条消息说一声。`);
-      ctxTask.waiting = `是否接着做${what}`.slice(0, 120);
+      if (!isGone(ctxTask)) ctxTask.waiting = `是否接着做${what}`.slice(0, 120);
       this.state.save();
       return;
     }
@@ -1302,6 +1307,8 @@ export class Router {
       } catch (e) {
         await this.send(chatId, `✗ 任务「${t.title}」没有启动：${e.message}`, { replyTo: home });
         failed.push({ title: t.title, reason: e.message });
+        // 续接的进程当场起不来：原来那次可能已被它接手关闭，而它还没挂上话题、关闭时取消不了 Pin。话题里没有别的没了结的任务就取消
+        if (t.resume && tasksById[t.resume]?.closedBy === 'resumed') this.pin(chatId, threadOf(t.resume), false);
         continue;
       }
       const queued = task.status === 'queued';
@@ -1514,8 +1521,9 @@ export class Router {
   }
 
   /** 观察员觉得该说一下整体情况：交给 router 决定发不发、怎么说（worker.digestDirect = false 时的旧做法）。 */
-  digestCheck(chatId, facts, hint) {
-    return this.enqueue(chatId, `[概况检查] 观察员的看法：${hint || '（没有说明）'}\n\n【当前情况】\n${facts}`, { kind: 'digest' });
+  digestCheck(chatId, facts, hint, closable = []) {
+    // closable：结束太久还没关的任务，这一轮 router 可以自己关（只关已了结的）
+    return this.enqueue(chatId, `[概况检查] 观察员的看法：${hint || '（没有说明）'}\n\n【当前情况】\n${facts}`, { kind: 'digest', closable });
   }
 
   /**
