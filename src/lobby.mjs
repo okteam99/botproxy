@@ -63,6 +63,8 @@ export class Lobby {
     return next;
   }
 
+  async drain() { await Promise.allSettled([...this.queues.values()]); }
+
   reset(chatId) {
     delete this.state.data.sessions[`lobby:${chatId}`];
     this.state.save();

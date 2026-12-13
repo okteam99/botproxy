@@ -93,11 +93,17 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     }
   };
 
-  const stop = () => {
-    log('stopping');
+  let stopping = false;
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    log(`stopping (in-flight turns: ${router.inflight})`);
+    // 先把正在进行的对话轮次做完（最多等 90 秒），期间新到的消息落盘、重启后处理
+    await Promise.race([Promise.all([router.drain(), lobby.drain()]), new Promise((r) => setTimeout(r, 90_000))]);
     workers.killAll();
     state.save();
-    setTimeout(() => process.exit(0), 300);
+    log('stopped');
+    setTimeout(() => process.exit(0), 200);
   };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
@@ -106,7 +112,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   // 交给一个独立的进程去更新并重启，这样重启后跑的是新代码。
   if (selfPath && cfg.autoUpdate.enabled) {
     setInterval(() => {
-      const idle = workers.running().length === 0 && workers.approvals.size === 0 && Date.now() - lastActivity > 120_000;
+      const idle = workers.running().length === 0 && workers.approvals.size === 0 && router.inflight === 0 && Date.now() - lastActivity > 120_000;
       if (!idle) return;
       const child = spawn(process.execPath, [selfPath, 'update', '--quiet'], { detached: true, stdio: 'ignore' });
       child.on('error', (e) => log('auto-update spawn failed', e.message));
@@ -115,5 +121,6 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   }
 
   await transport.start(onMessage);
+  await router.recover();
   log(`botproxy running (${transport.name})`);
 }

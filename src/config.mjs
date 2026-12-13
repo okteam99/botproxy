@@ -88,7 +88,7 @@ export function loadConfig() {
 export class State {
   constructor(file = paths.state) {
     this.file = file;
-    this.data = { sessions: {}, tasks: {}, bindings: {}, anchors: {}, seq: 0 };
+    this.data = { sessions: {}, tasks: {}, bindings: {}, anchors: {}, inbox: [], pendingStarts: [], seq: 0 };
     if (fs.existsSync(file)) {
       try { this.data = { ...this.data, ...JSON.parse(fs.readFileSync(file, 'utf8')) }; } catch { /* 损坏则从空开始 */ }
     }

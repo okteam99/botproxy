@@ -105,17 +105,20 @@ const commands = {
     }
   },
 
-  stop() {
+  async stop() {
     const p = pid();
     if (!p) return console.log('没有在运行');
     process.kill(p, 'SIGTERM');
+    // 守护进程会先把正在进行的对话轮次做完再退出，这里等它真正退出
+    const deadline = Date.now() + 100_000;
+    while (pid() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 300));
+    if (pid()) { try { process.kill(p, 'SIGKILL'); } catch { /* 已退出 */ } }
     fs.rmSync(paths.pid, { force: true });
     console.log(`已停止（pid ${p}）`);
   },
 
   async restart() {
-    commands.stop();
-    await new Promise((r) => setTimeout(r, 800));
+    await commands.stop();
     await commands.start();
   },
 

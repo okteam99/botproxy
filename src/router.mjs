@@ -75,6 +75,8 @@ export class Router {
     this.workers = workers;
     this.send = send;
     this.queues = new Map(); // chatId -> Promise
+    this.inflight = 0;
+    this.stopping = false;
   }
 
   /**
@@ -85,10 +87,50 @@ export class Router {
    *   senderId 说话的用户，新任务记在他名下
    */
   enqueue(chatId, input, ctx = {}) {
+    // 先落盘再处理：进程在处理途中被重启或崩溃时，这条输入不会丢，启动后重放
+    const item = { id: randomUUID(), chatId, input, ctx, at: Date.now() };
+    (this.state.data.inbox ||= []).push(item);
+    this.state.save();
+    if (this.stopping) return Promise.resolve(); // 正在退出：留给重启后的进程处理
+    return this.run(item);
+  }
+
+  run(item) {
+    const { chatId, input, ctx } = item;
     const prev = this.queues.get(chatId) || Promise.resolve();
-    const next = prev.then(() => this.turn(chatId, input, ctx)).catch((e) => log('router turn error', e));
+    this.inflight++;
+    const next = prev
+      .then(() => this.turn(chatId, input, ctx))
+      .catch((e) => log('router turn error', e))
+      .finally(() => {
+        this.inflight--;
+        this.state.data.inbox = (this.state.data.inbox || []).filter((x) => x.id !== item.id);
+        this.state.save();
+      });
     this.queues.set(chatId, next);
     return next;
+  }
+
+  /** 启动时：把上次没处理完的输入和没来得及启动的任务接着做完。 */
+  async recover() {
+    const starts = this.state.data.pendingStarts || [];
+    this.state.data.pendingStarts = [];
+    const items = this.state.data.inbox || [];
+    this.state.data.inbox = [];
+    this.state.save();
+    for (const p of starts) await this.startTasks(p.chatId, p.tasks, p.ctx, p.home).catch((e) => log('recover start error', e));
+    for (const it of items) {
+      // 确认请求随旧进程里的子任务一起没了，不重放
+      if (it.input.startsWith('[任务请求确认')) continue;
+      log(`replaying unprocessed input for chat=${it.chatId}`);
+      this.enqueue(it.chatId, `[系统：下面这条输入在 bot 重启前没处理完，用户没有收到任何回复，现在重新交给你。请完整地重新回复；需要派任务时先看【任务状态】，那个任务已经在里面就不要重复派]\n${it.input}`, it.ctx);
+    }
+  }
+
+  /** 退出前：不再开始新的轮次，等正在进行的轮次做完。 */
+  async drain() {
+    this.stopping = true;
+    await Promise.allSettled([...this.queues.values()]);
   }
 
   reset(chatId) {
@@ -181,6 +223,19 @@ export class Router {
       await this.send(chatId, lines.join('\n\n'), { replyTo: k || undefined, mention: isHome && reply ? ctx.mention : undefined });
     }
 
+    if (!tasks.length) return;
+    if (this.stopping) {
+      // 正在退出：现在启动的任务马上会被杀掉，记下来，重启后的进程再启动
+      (this.state.data.pendingStarts ||= []).push({ chatId, tasks, ctx, home });
+      this.state.save();
+      return;
+    }
+    await this.startTasks(chatId, tasks, ctx, home);
+  }
+
+  async startTasks(chatId, tasks, ctx = {}, home = null) {
+    const tasksById = this.state.data.tasks;
+    const threadOf = (taskId) => tasksById[taskId]?.anchor || null;
     for (const t of tasks) {
       let task;
       try {
