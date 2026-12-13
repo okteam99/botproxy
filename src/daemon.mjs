@@ -404,6 +404,25 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   }
 
   await transport.start(onMessage);
+  // bot 建的群里 owner 已经退出（或群已经没了）：这个群没人用了，解散并清掉记录
+  const sweepGroups = async () => {
+    if (!transport.groupMembers) return;
+    const ids = new Set([...Object.keys(state.data.groups || {}), ...Object.entries(state.data.consults || {}).filter(([, c]) => !c.adhoc).map(([id]) => id)]);
+    for (const chatId of ids) {
+      try {
+        const members = await transport.groupMembers(chatId);
+        if (members && members.includes(ownerId)) continue;
+        if (Object.values(state.data.tasks).some((t) => t.chatId === chatId && t.status === 'running')) continue;
+        if (members) await transport.disbandGroup(chatId).catch((e) => log(`disband ${chatId} failed:`, e?.response?.data?.msg || e.message));
+        for (const k of ['bindings', 'groups', 'consults', 'digests', 'sessions', 'sent']) delete (state.data[k] || {})[chatId];
+        state.save();
+        log(`group ${chatId} removed: ${members ? 'owner left, disbanded' : 'no longer exists'}`);
+      } catch (e) { log(`sweep group ${chatId} failed:`, e.message); }
+    }
+  };
+  sweepGroups();
+  setInterval(sweepGroups, 10 * 60_000).unref();
+
   // 旧名字（「项目名 · bot」）的项目群统一改成「项目名 干活群」
   (async () => {
     for (const [chatId, g] of Object.entries(state.data.groups || {})) {

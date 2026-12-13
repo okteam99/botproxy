@@ -298,6 +298,20 @@ export async function feishuTransport(cfg) {
       }
       return this.deliver(chatId, 'image', JSON.stringify({ image_key: key }), opts.replyTo, opts.quote);
     },
+    /** 群里现在有哪些人（open_id 列表）；群已经不存在时返回 null。 */
+    async groupMembers(chatId) {
+      try {
+        const res = await client.im.v1.chatMembers.get({ path: { chat_id: chatId }, params: { member_id_type: 'open_id', page_size: 100 } });
+// 响应不完整时宁可报错，也不能当成「群里没人」（那会让调用方把群解散）
+        if (res?.code !== 0 || !Array.isArray(res?.data?.items)) throw new Error(`成员列表响应异常：${res?.msg || res?.code}`);
+        return res.data.items.map((m) => m.member_id);
+      } catch (e) {
+        const d = e?.response?.data || {};
+        // 群不存在 / bot 已不在群里
+        if ([232006, 232011, 232010].includes(d.code) || /not exist|not in (the )?chat|dissolved|disband/i.test(d.msg || '')) return null;
+        throw new Error(d.msg || e.message);
+      }
+    },
     /** 解散一个群（bot 是群主才行）。 */
     async disbandGroup(chatId) {
       await client.im.v1.chat.delete({ path: { chat_id: chatId } });
