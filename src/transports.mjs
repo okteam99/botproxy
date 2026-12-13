@@ -261,13 +261,16 @@ export async function feishuTransport(cfg, lark) {
      * 引用回复时文字太长分成几条，只有第一条带引用，后面的直接跟在主聊天流里。
      */
     async send(chatId, text, opts = {}) {
-      let first;
+      let first, last;
       const parts = chunkText(text);
       for (let i = 0; i < parts.length; i++) {
         const body = (i === 0 && opts.mention ? `<at user_id="${opts.mention}"></at> ` : '') + parts[i];
         const r = await this.deliver(chatId, 'text', JSON.stringify({ text: body }), opts.quote && i > 0 ? undefined : opts.replyTo, opts.quote);
         first ||= r;
+        last = r;
       }
+      // 拆成几条时：话题里的位置取最后一条的，并带上条数，话题计数才不会偏前
+      if (first?.id && parts.length > 1) return { ...first, threadPos: last.threadPos ?? first.threadPos, parts: parts.length };
       return first || {};
     },
     /** 发富文本：rows 的每段是 { text, href? }，带 href 的是可点的链接。发不出去时退回纯文字。 */

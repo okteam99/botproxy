@@ -8,7 +8,6 @@ import { paths, log, HOME, MODEL_DEFAULTS, RESUME_CHECK_DEFAULTS } from './confi
 const PREVIEW_BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
 import { repoInfo, createWorktree, summarize, removeWorktree } from './worktree.mjs';
 import { prefixFingerprint, fileDigest, promptChangeMin } from './session-prefix.mjs';
-import { rateLimitHit, describeRateLimit } from './usage.mjs';
 import { LOOKUP_TOOLS, readOnlyViolation } from './readonly.mjs';
 import { isOpen, isActive, closeBlockers, migrateClosed } from './close.mjs';
 
@@ -351,12 +350,10 @@ export class Workers {
     let lastEventAt = Date.now();
     let final = null; // claude 流式输出里的 result 行
     let lastUsage = null; // 主会话最后一次调用的 usage（子代理的消息带 parent_tool_use_id，不算）
-    let rateLimit = null; // 最近一次 rate_limit_event：撞限失败时在结果前说明是哪种额度、何时重置
     const onLine = (line) => {
       let ev;
       try { ev = JSON.parse(line); } catch { return; }
       if (ev.type === 'result') { final = ev; return; }
-      if (ev.type === 'rate_limit_event') { rateLimit = ev.rate_limit_info || null; return; }
       if (ev.type !== 'assistant') return;
       if (!ev.parent_tool_use_id && ev.message?.usage) lastUsage = ev.message.usage;
       for (const b of ev.message?.content || []) {
@@ -433,7 +430,6 @@ export class Workers {
       else if (task.timedOut) task.status = 'timeout';
       else task.status = code === 0 && !err ? 'done' : 'failed';
       if (task.status !== 'done' && !result) result = err ? String(err.message || err) : stderr.trim();
-      if (task.status === 'failed' && rateLimitHit(rateLimit)) result = `[${describeRateLimit(rateLimit)}]\n${result}`;
       // 子进程没能起来（找不到命令等）：router 转述时要说清楚这件事根本没开始
       if (err && !task.stepCount && !task.cancelled) task.startError = String(err.message || err);
       const max = this.cfg.resultMaxChars;
@@ -607,12 +603,10 @@ export class Workers {
     let final = null;
     let stderr = '';
     let timedOut = false;
-    let rateLimit = null;
     const reader = lineReader((line) => {
       let ev;
       try { ev = JSON.parse(line); } catch { return; }
       if (ev.type === 'result') { final = ev; return; }
-      if (ev.type === 'rate_limit_event') { rateLimit = ev.rate_limit_info || null; return; }
       if (ev.type !== 'assistant') return;
       for (const b of ev.message?.content || []) {
         if (b.type !== 'tool_use') continue;
@@ -644,7 +638,6 @@ export class Workers {
       } else if (status === 'failed' && !result) {
         result = (err ? String(err.message || err) : stderr.trim()) || `claude 退出码 ${code}，没有输出`;
       }
-      if (status === 'failed' && rateLimitHit(rateLimit)) result = `[${describeRateLimit(rateLimit)}]\n${result}`;
       const max = this.cfg.resultMaxChars || 6000;
       if (result.length > max) result = result.slice(0, max) + `\n…（已截断，共 ${result.length} 字）`;
       log(`lookup ${id} ${status} (${Math.round((lookup.endedAt - lookup.startedAt) / 1000)}s)`);

@@ -30,14 +30,6 @@ export const DEFAULT_CONFIG = {
   },
   // 守护进程空闲时自己检查并升级到仓库远端的最新版本
   autoUpdate: { enabled: true, intervalMin: 10 },
-  // Claude 订阅的周额度：router 每轮的输入里带一行【周额度】（咨询群里不带）。取数用 claude 的本地命令 /usage，不调模型、不花额度。
-  // 不设定时器，只在有对话时按需刷新：数据超过 refreshMin 分钟就在后台刷新一次，供下一轮用。
-  usage: {
-    refreshMin: 5, // 0 = 关掉整个功能（不取数、不带那一行、不提醒）
-    alertAt: [75, 90], // 某项额度跨过这些百分比时给 owner 发一条提醒，同一阈值每个重置周期只提醒一次；[] = 不提醒
-    timeoutSec: 30, // 单次取数最长等多久
-    timeZone: '', // 显示时间用的时区，如 'Asia/Shanghai'；空 = 本机时区
-  },
   router: {
     model: '', // 空 = claude 默认模型
     effort: '', // 思考力度（low / medium / high …），空 = claude 默认；调低能更快回话
