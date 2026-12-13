@@ -36,20 +36,23 @@ botproxy 是一个本机常驻进程：飞书长连接收消息 → router（无
 0. **先问用户用的是飞书还是 Lark**（国内版是飞书，国际版是 Lark，两者的应用和账号不通用）。用 Lark 时在 `init` 之后把配置里的 `feishu.domain` 改成 `"lark"`；下面的步骤两边相同，只是网址不同、界面是英文。
 1. **建应用**：打开开发者后台——飞书 https://open.feishu.cn/app ，Lark https://open.larksuite.com/app ——点「创建企业自建应用」（Create Custom App），名称随意（比如「我的 Claude」）。
 2. **开机器人**：进入应用 →「添加应用能力」→ 添加「机器人」。
-3. **开权限**：「权限管理」（Permissions & Scopes）里开通下面六项，缺任何一项都会有功能用不了。页面上有「批量导入」（Batch import）时，把这段 JSON 贴进去一次开完；没有就逐个搜索开通。
+3. **开权限**：「权限管理」（Permissions & Scopes）里开通下面七项，缺任何一项都会有功能用不了。页面上有「批量导入」（Batch import）时，把这段 JSON 贴进去一次开完；没有就逐个搜索开通。
 
    ```json
-   {"scopes":{"tenant":["im:message","im:message:send_as_bot","im:message.p2p_msg:readonly","im:message.group_at_msg:readonly","im:message.group_msg","im:chat"],"user":[]}}
+   {"scopes":{"tenant":["im:message","im:message:send_as_bot","im:message.p2p_msg:readonly","im:message.group_at_msg:readonly","im:message.group_msg","im:chat","im:message.reactions:read"],"user":[]}}
    ```
 
    | 权限 | 没有它会怎样 |
    |---|---|
-   | `im:message` | 收发消息的基础权限 |
+   | `im:message` | 收发消息的基础权限；在话题里回复、Pin / 取消 Pin 进行中的任务也靠它 |
    | `im:message:send_as_bot` | bot 发不出消息 |
    | `im:message.p2p_msg:readonly` | 收不到私聊消息 |
    | `im:message.group_at_msg:readonly` | 收不到群里 @ bot 的消息 |
    | `im:message.group_msg` | 项目群里每句话都得 @ bot 才有反应（开了就不用 @） |
-   | `im:chat` | 不能自动建项目群（bot 会回「Access denied … im:chat」） |
+   | `im:chat` | 不能自动建项目群（bot 会回「Access denied … im:chat」）；也用于读群成员的名字 |
+   | `im:message.reactions:read` | 收不到表情回复（点 OK 不算数）；还要在第 6 步订阅 `im.message.reaction.created_v1` |
+
+   完整清单与事件也写在仓库 README 的「需要的权限与事件」一节，两处保持一致；代码里新用到权限时两处一起更新。
 
    🔴 权限是随版本生效的：之后任何时候补开权限，都要再「创建版本 → 发布」一次，否则不生效。
 4. **拿凭据**：「凭证与基础信息」页有 App ID 和 App Secret。运行 `init`，请用户自己把这两项填进 `~/.config/botproxy/config.json` 的 `feishu.appId` / `feishu.appSecret`，填好告诉你。不要让用户把 Secret 贴进对话；如果已经贴了，由你写进配置文件，不要回显。

@@ -7,3 +7,32 @@
 > 安装并启动 https://github.com/okteam99/botproxy
 
 <sub>AI 读到这里：照 [AGENTS.md](AGENTS.md) 做。</sub>
+
+## 需要的权限与事件
+
+在飞书 / Lark 开发者后台给应用开通（AI 会一步步带你做；这里是完整清单）。**改了权限或事件后要创建并发布一个新版本才生效。**
+
+权限（「权限管理」→ 批量导入下面这段，或逐个搜索开通）：
+
+```json
+{"scopes":{"tenant":["im:message","im:message:send_as_bot","im:message.p2p_msg:readonly","im:message.group_at_msg:readonly","im:message.group_msg","im:chat","im:message.reactions:read"],"user":[]}}
+```
+
+| 权限 | 用来做什么 | 没有它会怎样 |
+| --- | --- | --- |
+| `im:message` | 收发消息、在话题里回复、Pin / 取消 Pin 进行中的任务 | bot 不能用 |
+| `im:message:send_as_bot` | 以 bot 身份发消息 | bot 发不出消息 |
+| `im:message.p2p_msg:readonly` | 接收私聊消息 | 私聊 bot 没反应 |
+| `im:message.group_at_msg:readonly` | 接收群里 @ bot 的消息 | 群里 @ 它也没反应 |
+| `im:message.group_msg` | 接收群里所有消息 | 项目群里每句话都得 @ bot |
+| `im:chat` | 自动建项目群、读群成员名字 | 不能自动建群，要手动建群再发 `/bind <目录>` |
+| `im:message.reactions:read` | 接收表情回复 | 在通知上点 OK 不算回复，要打字 |
+
+事件（「事件与回调」→ 订阅方式选「使用长连接接收事件」；要先启动 botproxy 才能保存）：
+
+| 事件 | 用来做什么 |
+| --- | --- |
+| `im.message.receive_v1` | 接收消息，必需 |
+| `im.message.reaction.created_v1` | 表情回复，可选 |
+
+后两项权限（建群、表情）和「群里所有消息」都是可选的，缺了只是少对应的便利，bot 会在用到时提示缺哪一项。
