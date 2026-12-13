@@ -42,7 +42,7 @@ const root = path.join(tmp, 'ws');
 fs.mkdirSync(root, { recursive: true });
 
 const { Router, describeApproval, routerPrompt } = await import('../src/router.mjs');
-const { Workers, LOOKUP_TOOLS, stripPermissionArgs, askRules } = await import('../src/workers.mjs');
+const { Workers, LOOKUP_TOOLS, OPEN_TOOLS, stripPermissionArgs, askRules } = await import('../src/workers.mjs');
 const { askApproval, askResult } = await import('../src/ask.mjs');
 const { paths, ensureHome, DEFAULT_CONFIG } = await import('../src/config.mjs');
 ensureHome();
@@ -225,9 +225,12 @@ test('子代理不提请求时命令不会被拦：不产生确认请求，route
   assert.equal(r.workers.approvals.size, 0);
   assert.equal(task.approved, undefined);
   const { args, env, input } = logged()[before];
-  assert.equal(args[args.indexOf('--permission-mode') + 1], 'bypassPermissions');
+  // 不用 bypassPermissions（claude 不让 root 用）：工具整个放行
+  assert.equal(args[args.indexOf('--permission-mode') + 1], 'acceptEdits');
   assert.equal(args.filter((a) => a === '--permission-mode').length, 1);
-  for (const gone of ['--permission-prompt-tool', '--mcp-config', '--allowedTools', '--settings', 'acceptEdits', '--disallowedTools']) assert.ok(!args.includes(gone), gone);
+  assert.equal(args[args.indexOf('--allowedTools') + 1], OPEN_TOOLS.join(','));
+  for (const t of ['Bash', 'Edit', 'Write']) assert.ok(OPEN_TOOLS.includes(t), t);
+  for (const gone of ['--permission-prompt-tool', '--mcp-config', '--settings', 'bypassPermissions', '--disallowedTools']) assert.ok(!args.includes(gone), gone);
   assert.ok(!args.some((a) => /permission-prompt-tool|mcp__/.test(a)));
   assert.deepEqual(env, { task: 'ship', socket: paths.socket, bashMax: String(6 * 60_000) });
   // 任务前言里写清了哪些事要先请求确认、怎么请求
@@ -237,8 +240,8 @@ test('子代理不提请求时命令不会被拦：不产生确认请求，route
 
 test('确认规则写全了要先请求确认的事；旧配置里的权限参数不再生效；只读任务照旧不给写文件的工具', () => {
   const rules = askRules('/x/bin/botproxy.mjs', 2_100_000);
-  for (const word of ['推送到远端', '发布或部署', '删除自己 worktree 以外的数据', '无法恢复的删除', '带 --force 删有改动的 worktree', '读真正的密钥文件',
-    '/root/.config/botproxy/config.json', '.env', '私钥', '花钱', '对外发消息', '改线上或生产配置', '等到答复再做', '被拒绝就换做法', '其余的事直接做', 'timeout 设为 2100000']) {
+  for (const word of ['推送到远端', '发布或部署', '删除自己工作区（worktree）以外的数据', '无法恢复的删除', '带 --force 删有改动的 worktree', '读真正的密钥文件',
+    paths.config, '.env', '私钥', '花钱', '对外发消息', '改线上或生产配置', '等到答复再做', '被拒绝就换做法', '其余的事直接做', '超时设为 2100000 毫秒']) {
     assert.ok(rules.includes(word), word);
   }
   assert.deepEqual(stripPermissionArgs([...OLD_ARGS, '--verbose', '--allowed-tools', 'Bash', '--dangerously-skip-permissions', '--effort', 'high']), ['--verbose', '--effort', 'high']);
@@ -247,7 +250,12 @@ test('确认规则写全了要先请求确认的事；旧配置里的权限参�
   const { workers } = rig();
   const read = workers.prefixArgs('', 'read');
   assert.equal(read[read.indexOf('--disallowedTools') + 1], 'Edit,Write,NotebookEdit');
-  assert.equal(read[read.indexOf('--permission-mode') + 1], 'bypassPermissions');
+  // 只读任务和查询小兵一样靠工具范围：Bash 不整个放行，只放行 botproxy ask / preview
+  assert.equal(read[read.indexOf('--permission-mode') + 1], 'default');
+  const allowed = read[read.indexOf('--allowedTools') + 1].split(',');
+  for (const t of ['Bash', 'Edit', 'Write', 'NotebookEdit']) assert.ok(!allowed.includes(t), t);
+  assert.ok(allowed.includes(`Bash(node ${BIN} ask:*)`));
+  assert.ok(!read.includes('bypassPermissions'));
 });
 
 test('router 的提示词讲的是新机制：子代理自己请求确认，router 自己判断；没有旧的审批层说法', () => {

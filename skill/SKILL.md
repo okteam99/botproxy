@@ -112,7 +112,7 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
 - 合并（`<merge task="任务号" push="true"/>`）：router 发出标签后这一轮立刻结束，合并由系统脚本做（不经过模型），结果作为事件回来由 router 转述。合并进项目主目录当前所在的分支：能快进就快进，否则普通合并；有冲突就 `git merge --abort` 并报告冲突文件；主目录有未提交改动、或同一个仓库已有合并在进行时拒绝。非快进合并要先跑 `router.merge.verify` 里给这个项目配的验证命令（如 `{"/workspace/botproxy": "npm test"}`），通过才推送；没配验证命令的非快进合并不推送并说明原因，验证失败会退回合并前的状态。推送从不强推。`<merge>` 只在 owner / 副 owner 说话的轮次、或该任务结束的那一轮里有效，其他轮次丢弃并记日志。`router.merge.enabled: false` 关掉（此时 router 需要带工具才能自己合并）。
 - 用户消息优先：同一个群里，用户的消息排在还没开始处理的任务事件前面（`router.userFirst`）；router 处理一轮期间用户连发的几条合成一条输入交给下一轮（`router.coalesce`，每条保留自己的消息编号，回复引用最后一条；提问人和 owner 的消息不会合在一起）。消息仍然先落盘再处理，重启后重放。
 - 回复提前发：router 的输出边生成边解析，每个 `<reply>` 写完就发，其余标签等这一轮结束再执行（`router.streamReplies: false` 退回整轮结束后一起发）。
-- 绑定了项目的群里，开通 `im:message.group_msg` 后不用 @ bot；没开通时飞书只把 @ bot 的消息送过来，不 @ 就没有反应。没绑定项目的群里只响应 @。群内指令：`/status`、`/bind <目录>`、`/unbind`、`/new`、`/cancel <任务号>`、`/close <任务号> [force]`（确认关闭任务）、`/clean <任务号> [force]`、`/approvals <任务号>`（看任务期间放行了哪些操作，按规则放行 / 小模型放行 / 你同意的分开标）。
+- 绑定了项目的群里，开通 `im:message.group_msg` 后不用 @ bot；没开通时飞书只把 @ bot 的消息送过来，不 @ 就没有反应。没绑定项目的群里只响应 @。群内指令：`/status`、`/bind <目录>`、`/unbind`、`/new`、`/cancel <任务号>`、`/close <任务号> [force]`（确认关闭任务）、`/clean <任务号> [force]`、`/approvals <任务号>`（看任务期间同意了哪些确认请求，标明是「你同意的」还是「大总管放行」）。
 - 子任务的额外启动参数在配置的 `worker.claudeArgs` / `worker.codexArgs` 里，工作目录限制在 `worker.workspaceRoot` 之下。claude 子任务的工具权限由 bot 统一放开，`claudeArgs` 里的 `--permission-mode` / `--allowedTools` / `--permission-prompt-tool`（包括旧配置文件里留着的）会被忽略；`--model` 只在 `worker.models` 对应的一类为空时才起作用。这个 bot 能在本机执行任何命令，靠得住的边界是子代理自己按「确认规则」上报。
 - 自动升级可在配置里关：`autoUpdate.enabled: false`。它会自动运行仓库远端的最新代码，所以能向那个仓库推送的人就能控制这台机器上的 bot。
 - 不连飞书的本地验证：`chat`（终端里用「@私聊 文字」「@g1 文字」切换会话）。
