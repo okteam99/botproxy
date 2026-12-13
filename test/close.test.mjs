@@ -199,7 +199,7 @@ test('任务跑完后 Pin 不取消、进入待关闭；查询结果、概况、
   assert.equal(t.waiting, undefined); // 「是否关闭」不记成等用户决定的事
   assert.deepEqual(pins, [`+${anchor}`]); // 跑完了，Pin 还在
   assert.match(asked[1], /^\[任务结束 id=t-a 状态=done/);
-  assert.match(asked[1], /\[待关闭\] 这个任务还没有关闭[\s\S]*未了结的事：没有。已了结[\s\S]*直接 <close>；[\s\S]*有遗留时[\s\S]*待决定清单/);
+  assert.match(asked[1], /\[待关闭\] 这个任务还没有关闭[\s\S]*未了结的事：没有。没有要合并的改动、也没有要 owner 拍板的遗留，就在这一轮直接 <close>；[\s\S]*遗留要他拍板时把那件事连同建议放进待决定清单（不问「是否关闭」）/);
 
   await router.enqueue('c1', '[提问人 小王说]\n关了吧', { msgId: 'u2', senderId: 'g1', guest: true });
   assert.match(asked[2], /- t-a \[done·待关闭（未了结：没有）\]/); // 【任务状态】里标明待关闭
@@ -335,10 +335,10 @@ test('任务结束那一轮：回复末尾待决定清单里写着别的任务�
   assert.equal(isOpen(T('t-l2')), true);
 });
 
-test('router 自关的兜底：没正常完成的任务、要求推送却没推上去的合并、续接后迟到的事件都不关', async () => {
+test('router 自关：没正常完成、也没遗留的任务在它结束那一轮能关；要求推送却没推上去的合并、续接后迟到的事件都不关', async () => {
   const { router, idle, user, T, repo } = rig([
     TASK('t-f'), '<reply>做完了</reply>',
-    '<reply>失败了</reply><close task="t-f"/>', // 状态不是 done 的任务结束轮
+    '<reply>失败了，不用再做。</reply><close task="t-f"/>', // 状态不是 done 的任务结束轮：关不关由 router 判断
     TASK('t-p', 'DO_COMMIT'), '<reply>改好了</reply><merge task="t-p" push="true"/>',
     '<reply>合并了，没推上去。</reply><close task="t-p"/>',
     TASK('s-x'), '<reply>做完了</reply>',
@@ -348,7 +348,7 @@ test('router 自关的兜底：没正常完成的任务、要求推送却没推�
   await user('做 F'); await idle();
   T('t-f').status = 'failed';
   await router.enqueue('c1', '[任务结束 id=t-f 状态=failed]\n出错了', { taskId: 't-f', kind: 'done' });
-  assert.equal(isOpen(T('t-f')), true);
+  assert.equal(T('t-f').closedBy, 'router');
 
   router.mergeBranch = async ({ branch }) => { git(repo, 'merge', '-q', '--ff-only', branch); return { status: 'merged', pushed: false, target: 'main', text: '没有上游，没推送' }; };
   await user('做 P'); await idle();
@@ -395,21 +395,55 @@ test('owner 说话的一轮：已了结的任务直接关；有遗留时照旧�
   assert.ok(sent.some((m) => /^t-i「标题t-i」 还有没了结的事，先不关闭/.test(m.text)));
 });
 
+test('空的 <waiting>：owner 说话的一轮里清掉等他决定的事，之后能关；任务事件轮里的不算数', async () => {
+  const { router, idle, user, T } = rig([
+    TASK('t-w'), '<reply>做完了。\n待你决定：\n1. 要不要另开任务修 Y（建议不修）</reply><waiting task="t-w">要不要另开任务修 Y</waiting>',
+    '<reply>还在等</reply><waiting task="t-w"></waiting><close task="t-w"/>', // 进度检查这类事件轮：都不算数
+    '<reply>好，不修了</reply><waiting task="t-w"></waiting><close task="t-w"/>', // owner 在主聊天流回「1 不修」
+  ]);
+  await user('做 W'); await idle();
+  assert.equal(T('t-w').waiting, '要不要另开任务修 Y');
+  await router.enqueue('c1', '[进度检查 t-w]', { taskId: 't-w', kind: 'progress' });
+  assert.equal(T('t-w').waiting, '要不要另开任务修 Y');
+  assert.equal(isOpen(T('t-w')), true);
+  await user('1 不修');
+  assert.equal(T('t-w').waiting, undefined);
+  assert.equal(T('t-w').closedBy, 'user');
+});
+
+test('router 每轮输入带上最近一次任务概况的编号和建议；之后又发过别的编号清单时注明；太旧的不带', async () => {
+  const now = Date.now();
+  const items = [{ n: 1, id: 't-a', req: 'r3', what: '要执行 git push', suggest: '同意，按规则上线' }, { n: 2, id: 't-b', what: '要不要合并', suggest: '' }];
+  const { asked, user, state } = rig(['<reply>好</reply>', '<reply>好</reply>', '<reply>好</reply>'], { extra: { digests: { c1: { posted: now - 120_000, items } } } });
+  await user('1 同意 2 按建议');
+  assert.match(asked.at(-1), /\n\n【最近一次任务概况的编号】（2 分钟前由系统发在主聊天流里；已经答复或了结的项以【任务状态】【待确认】为准）\n1\. t-a 请求 r3：要执行 git push；建议：同意，按规则上线\n2\. t-b：要不要合并；建议：（没给）\n/);
+  state.data.sent = { c1: [{ at: now - 60_000, who: 'bot', text: '做完了。\n待你决定：\n1. 合并 t-c 吗（建议合并）' }] };
+  await user('1 同意');
+  assert.match(asked.at(-1), /2 分钟前由系统发在主聊天流里；之后主聊天流里又发过别的编号清单；/);
+  state.data.digests.c1.posted = now - 25 * 3600_000;
+  await user('还有吗');
+  assert.doesNotMatch(asked.at(-1), /最近一次任务概况/);
+});
+
 test('系统提示词带上默认策略：回复要短、待决定清单、表情算同意、合并后清理 worktree、只在必要时找 owner、已了结的任务直接关', async () => {
   const { router } = rig([]);
   const { args } = await router.launchSpec('c1');
   const sys = fs.readFileSync(args[args.indexOf('--system-prompt-file') + 1], 'utf8');
   for (const re of [
     /回复要短[\s\S]*只说结论和需要 owner 决定的事[\s\S]*他问了再展开/,
-    /每次给 owner 的 <reply> 末尾都附一份带序号的「待你决定」清单，每项一句话写明决定什么[^。]*和你的建议，直到他答复为止/,
+    /每次给 owner 的 <reply> 末尾都附一份「待你决定」清单，按 1\. 2\. 3\. 编号，每项一句话写明决定什么[^。]*和你的建议，直到他答复为止/,
+    /「1 同意 2 按建议」[\s\S]*【最近一次任务概况的编号】/,
+    /<waiting task="任务号"><\/waiting>（内容留空），表示这件事已有答复/,
     /在需要他拍板的那条消息本身[\s\S]*同意类表情[\s\S]*算他本人明确同意[\s\S]*点在其他消息或旧通知上的不算/,
     /推送成功后，系统自动清理这个任务的 worktree（分支保留），不用问 owner/,
     /会丢失数据且无法恢复的删除（如带 --force 删有改动的 worktree）[\s\S]*读真正的密钥文件，以及核实不了、拿不准的/,
-    /已了结的任务你直接关，不问也不解释/,
-    /有遗留[\s\S]*时不要自己关/,
+    /关不关由你判断，不问 owner「是否关闭」/,
+    /又没有要 owner 拍板的遗留时，直接输出 <close task="任务号"\/>，不问也不解释/,
+    /遗留确实要 owner 拍板[\s\S]*先不关：把那件事本身连同建议放进待决定清单，问的是那件事，不是「是否关闭」/,
+    /force 只在 owner 说话的一轮、且这个任务被拦下过时有效/,
   ]) assert.match(sys, re);
   // 旧的、与默认策略矛盾的条文已经删掉
-  for (const re of [/你不许自己关闭任务/, /没有遗留时也问一句/, /回复尽量短/]) assert.doesNotMatch(sys, re);
+  for (const re of [/你不许自己关闭任务/, /没有遗留时也问一句/, /回复尽量短/, /「是否关闭」放进待决定清单/, /问是否关闭的消息/, /状态是 done 的这个任务/]) assert.doesNotMatch(sys, re);
   // 关掉合并后清理 worktree 的开关：提示词里不再说系统会清理
   router.cfg.router.merge = { cleanWorktree: false };
   const off = await router.launchSpec('c1');
@@ -533,7 +567,7 @@ test('任务概况统计待关闭；待关闭超过设定时间的记进 remind�
   const d = buildDigest({ tasks, now, since: now - 600_000, remindAfterMs: 24 * H });
   assert.deepEqual([d.running, d.waiting, d.pending, d.finished], [1, 1, 3, 0]);
   assert.match(d.text, /进行中 1 · 等你回复 1 · 待关闭 3 · 最近完成 0/);
-  assert.match(d.text, /待关闭（在话题里回复「关闭」，或发 \/close 任务号）\n· fresh {2}标题fresh（✓，已结束 2 小时 0 分钟）\n· stale {2}标题stale（✓，已结束 25 小时 0 分钟，一直没关）/);
+  assert.match(d.text, /待关闭（不要了可以发 \/close 任务号）\n· fresh {2}标题fresh（✓，已结束 2 小时 0 分钟）\n· stale {2}标题stale（✓，已结束 25 小时 0 分钟，一直没关）/);
   assert.doesNotMatch(d.text, /· closed/);
   assert.deepEqual(d.remind, ['stale']);
   // 提醒过之后 remind 清空，hash 随之变化一次，之后保持不变
@@ -592,7 +626,7 @@ test('守护进程：/close 指令、/clean 不绕过确认、state.json 里的�
     assert.deepEqual(pins, [`+${a.anchor}`]);
     assert.equal(isOpen(a), true);
     await say('/status');
-    assert.match(last(), /待关闭 1[\s\S]*待关闭（在话题里回复「关闭」，或发 \/close 任务号）\n· fix-a/);
+    assert.match(last(), /待关闭 1[\s\S]*待关闭（不要了可以发 \/close 任务号）\n· fix-a/);
     await say('/close');
     assert.match(last(), /^待关闭的任务：\n· fix-a {2}标题fix-a\n/);
     // 提问人发 /close：不处理（干活群里别人说话一律不理）
