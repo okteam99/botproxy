@@ -8,7 +8,8 @@ import { paths, log, HOME, MODEL_DEFAULTS, RESUME_CHECK_DEFAULTS } from './confi
 const PREVIEW_BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
 import { repoInfo, createWorktree, summarize, removeWorktree } from './worktree.mjs';
 import { prefixFingerprint, fileDigest, promptChangeMin } from './session-prefix.mjs';
-import { LOOKUP_TOOLS, readOnlyViolation } from './readonly.mjs';
+import { LOOKUP_TOOLS } from './readonly.mjs';
+import { lookupCheck, lookupHookSettings } from './lookup-guard.mjs';
 import { isOpen, isActive, closeBlockers, migrateClosed } from './close.mjs';
 
 const APPROVE_MCP = fileURLToPath(new URL('./approve-mcp.mjs', import.meta.url));
@@ -578,10 +579,10 @@ export class Workers {
 
   /** 查询小兵中途的确认请求：只读的直接放行，其余拒绝并说明原因；都不经过 router。 */
   lookupApproval(lookup, tool, input) {
-    const why = readOnlyViolation(tool, input);
-    if (!why) return { allow: true };
-    log(`lookup ${lookup.id} denied ${tool}: ${why}`);
-    return { allow: false, message: `这是只读查询，这个操作被拒绝：${why}。只能读文件、搜索、上网查、执行查看类命令（ls / cat / rg / grep / find / git status、log、diff、show 等）；换一种只读的办法，做不到就在结果里说明还差什么。` };
+    const message = lookupCheck(tool, input, { cwd: lookup.cwd, home: HOME }); // 只读，并且和任务一样拦读密钥文件
+    if (!message) return { allow: true };
+    log(`lookup ${lookup.id} denied ${tool}: ${message.slice(0, 200)}`);
+    return { allow: false, message };
   }
 
   /**
@@ -601,7 +602,7 @@ export class Workers {
     // 权限：读、搜索、上网直接放行；Bash 每条命令都经确认通道由 lookupApproval 判定。不读用户和项目的设置文件，免得里面放行了写操作
     const args = ['-p', '--output-format', 'stream-json', '--verbose',
       '--tools', LOOKUP_TOOLS.join(','), '--allowedTools', LOOKUP_TOOLS.filter((t) => t !== 'Bash').join(','),
-      '--strict-mcp-config', '--setting-sources', '', '--add-dir', path.join(HOME, 'files'),
+      '--strict-mcp-config', '--setting-sources', '', '--settings', lookupHookSettings(HOME), '--add-dir', path.join(HOME, 'files'),
       ...this.approvalArgs(id)];
     if (lc.model) args.push('--model', lc.model);
     const child = spawn('claude', args, {

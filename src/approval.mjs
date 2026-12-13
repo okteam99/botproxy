@@ -7,6 +7,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { READONLY_COMMANDS, sedInfo, awkInfo } from './readonly.mjs';
+import { fileArgs, stripJqFilters, jqSimple } from './file-args.mjs';
 
 const SEV = { allow: 0, unsure: 1, escalate: 2 };
 const A = (reason = '', write = false) => ({ v: 'allow', reason, write });
@@ -365,7 +366,8 @@ function stripGitMessages(raw) {
 function rawHard(raw0, c) {
   const raw = stripGitMessages(raw0);
   for (const [re, why] of RAW_HARD) if (re.test(raw)) return why;
-  for (const w of raw.split(/[\s"'`=()<>|;&,]+/)) {
+  const words = c.jqOk ? stripJqFilters(raw, quotedAt) : raw; // jq .env 里的 .env 是过滤表达式，不是文件
+  for (const w of words.split(/[\s"'`=()<>|;&,]+/)) {
     if (!w) continue;
     const why = secretReason(w, c, { loose: true });
     if (why) return why;
@@ -1035,14 +1037,18 @@ function recordVars(words0, st) {
 function segSecret(seg, st) {
   const msg = gitMessageWords(seg.words);
   const items = [...seg.words.map((x, k) => [x, k, k]), ...seg.redirects.map((r, k) => [r.target, -1, `r${k}`])];
+  // 当文件读的参数（cat credentials）和 < 的来源：裸文件名也按密钥文件名查；jq 的字段路径过滤表达式（jq .env）不是文件
+  const fa = fileArgs(seg.words, seg.words.findIndex((x) => !SHELL_KW.has(x) && !/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(x)));
   for (const [x, k, id] of items) {
-    if (!x || msg.has(k)) continue;
+    if (!x || msg.has(k) || (k >= 0 && k === fa.jqPath && st.c.jqOk)) continue;
+    const asFile = k < 0 ? seg.redirects[id.slice(1)]?.op === '<' : fa.files.has(k);
     const cands = seg.lits?.has(id) ? [x] : expandVars(x, st, { unknown: true });
     if (cands.cut) return `「${x}」里变量的取值太多，看不出读写的是哪个文件`;
     for (const y of cands) {
       const v = y.startsWith('-') ? y.slice(y.indexOf('=') + 1) : y; // --file=路径 看等号后面
       if (!v) continue;
       let why = secretReason(v, st.c);
+      if (!why && asFile && !v.includes('/') && SECRET_FILE.test(v.toLowerCase())) why = `访问密钥或凭据文件（${v}）`;
       if (!why) why = secretReason(resolveLit(v, st.cwd, st.c), st.c, { place: true });
       // 没加引号的通配符，或变量的值里带通配符（不加引号的 $f 也会被 shell 展开）
       if (!why && k >= 0 && (seg.globs?.has(k) || (y !== x && /[*?[]/.test(y)))) why = globSecret(y, st);
@@ -1277,9 +1283,13 @@ export function classifyApproval(tool, input, ctx) {
   const i = input || {};
   const done = (r) => ({ verdict: r.v, reason: String(r.reason || '').slice(0, 400) });
   try {
-    if (tool === 'Bash') return done(classifyBash(i.command, c, c.cwd));
+    if (tool === 'Bash') {
+      const cmd = String(i.command ?? '');
+      c.jqOk = jqSimple(cmd, parseShell(cmd)); // 只有简单的命令里，jq 的字段路径过滤表达式（jq .env）才不当文件查
+      return done(classifyBash(i.command, c, c.cwd));
+    }
     if (SAFE_TOOLS.has(tool)) {
-      for (const p of [i.file_path, i.path, i.notebook_path]) {
+      for (const p of [i.file_path, i.path, i.notebook_path, tool === 'Grep' && i.glob]) { // Grep 的 glob 选定要搜的文件（.env）
         const why = p && secretReason(p, c);
         if (why) return done(E(why));
       }
