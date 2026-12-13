@@ -113,7 +113,7 @@ ${MEMORY_PROMPT}
 - 不要在任务里再派任务：由任务事件触发的这一轮（任务结束、任务没有启动、确认请求、进度检查、任务可能有问题、合并结果）里不许输出 <task>，包括 resume。你认为确实需要接着做一步时，在 <reply> 里说明想做什么并问用户，他同意后（那时是用户消息触发的一轮）再派；用户针对某个任务的回复优先用 <task resume="…"> 接着原任务做，不另开新任务。
 - 话题与通知：每个任务在群里有自己的话题，话题里是这个任务的完整记录。任务事件（任务结束、需要用户决定的确认）触发的 <reply> 会发在项目群的主聊天流里并 @ 用户，同时抄一份到话题；进度汇报只进话题、不 @。所以这类 <reply> 要让用户不点进话题也能看懂：开头不用重复任务名（系统会加），但要把结论和需要他决定的事写全。以「[用户回复了任务 某任务号 的通知]」或「[用户在任务 某任务号 的话题里说]」开头的输入，是用户针对那个任务说的话：默认说的就是这个任务——回答它的待确认请求，或是追问、让它接着改（用 <task resume="某任务号">，它会留在同一个话题里）。不带这些前缀的用户消息是新的需求或总体问题。收到明显与该任务无关的新需求时，照常派新任务，并在回复里说一声。
 ${f.progressDirect && f.digestDirect ? PROGRESS_DIRECT : PROGRESS_LEGACY}
-${f.merge ? MERGE_RULE + '\n' : ''}- 连发的消息：以「[用户连发了 N 条消息 …]」开头的输入，是用户在你处理上一轮时连着发的几条，合在一起交给你：通读之后一次回复，后面的话可能是在补充或更正前面的。
+${f.merge ? MERGE_RULE + '\n' : ''}- 连发的消息：以「[用户连发了 N 条消息 …]」开头的输入，是用户接连发的几条（几秒内接着发的，或在你处理上一轮时发的），合在一起交给你：通读之后一次回复，后面的话可能是在补充或更正前面的。
 - 等用户决定的事：任务结束后如果还有事需要用户拍板（要不要合并分支、选哪个方案、要不要继续下一步），转述结果的同时输出 <waiting task="任务号">一句话写明等用户决定什么</waiting>。系统据此在「任务概况」里统计「等你确认」；用户在该话题里回复后自动清除。没有需要用户决定的事就不要输出。
 - 关闭任务：子代理跑完不等于这件事了结。任务结束后进入「待关闭」（【任务状态】里标着「待关闭」和系统查到的未了结的事），它的话题保持 Pin，直到关闭。
   · 任务结束转述结果时，说明还有哪些没了结的事：分支没合并、合并了没推送、worktree 里有没提交的改动、等用户决定的问题、子代理汇报里「发现但没改」的遗留；然后问用户是否关闭这个任务。没有遗留时也问一句。「是否关闭」这一问不要写进 <waiting>。
@@ -260,6 +260,18 @@ export function mergeInputs(items) {
   return { input, ctx: { ...last, msgIds: items.map((it) => it.ctx.msgId), mentions, realOwner: items.every((it) => it.ctx.realOwner) ? last.realOwner : false } };
 }
 
+/** 先等一等再交给 router 的输入：用户发来的消息（有消息 id）。表情回应（没有消息 id）、/ 开头的指令、任务与系统事件都不等。 */
+const holdable = (ctx) => isUserTurn(ctx) && Boolean(ctx.msgId) && !String(ctx.userText ?? '').trimStart().startsWith('/');
+/** 等待按「群 + 说话人」分开：不同人的消息各等各的。 */
+const holdKey = (item) => `${item.chatId}\n${item.ctx.senderId || ''}`;
+/** 最多等这么久，超时就按 null 处理（不抛错）。 */
+const within = (promise, ms) => {
+  let timer;
+  return Promise.race([Promise.resolve(promise), new Promise((r) => { timer = setTimeout(() => r(null), ms); })]).finally(() => clearTimeout(timer));
+};
+/** 等待结束时核对一条消息（撤回 / 编辑）最多等多久。 */
+const PEEK_MS = 1000;
+
 /** 查询指令的一行摘要。 */
 const brief = (text, n = 60) => { const t = String(text || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
 
@@ -280,6 +292,9 @@ export class Router {
     this.merging = new Map(); // 合并号 -> 正在进行的合并
     this.mergeBranch = mergeBranch; // 测试里可以换成假的
     this.runSmall = runSmall;
+    this.holds = new Map(); // `${chatId}\n${senderId}` -> 先等一等的用户消息 { key, chatId, entries, first, timer }
+    this.releasing = new Set(); // 等完了、正在核对撤回 / 编辑的那几批
+    this.peek = null; // async (msgId) => 消息现在的状态 { deleted, updated, text }（由 daemon 接上；没接就不核对）
     // 任务关闭（用户确认，或只读 / 已取消的自动关闭）后才取消 Pin
     workers.onClosed = (t) => this.pin(t.chatId, t.anchor, false);
     // 排队的任务有了名额自动启动 / 启动失败
@@ -300,43 +315,221 @@ export class Router {
    *
    * 同一个群里一次只处理一轮。排队规则：用户消息排到还没开始处理的任务事件前面（router.userFirst）；
    * 处理一轮期间用户连发的几条，下一轮合成一条输入一起处理（router.coalesce）。
+   * 用户发来的消息先等 router.debounceMs 再排进队列（见 hold）；opts.now = 不等（重启后重放的输入）。
+   *   ctx.userText 用户这条消息的原文（daemon 加上下文之前的那段）：消息被改过时按它换成新内容；以 / 开头的不等
    */
-  enqueue(chatId, input, ctx = {}) {
+  enqueue(chatId, input, ctx = {}, opts = {}) {
     // 先落盘再处理：进程在处理途中被重启或崩溃时，这条输入不会丢，启动后重放
     const item = { id: randomUUID(), chatId, input, ctx, at: Date.now() };
     (this.state.data.inbox ||= []).push(item);
     this.state.save();
     if (this.stopping) return Promise.resolve(); // 正在退出：留给重启后的进程处理
+    if (!opts.now && this.holdCfg.ms > 0 && holdable(ctx)) return this.hold(item);
+    // 不等的用户输入（/ 指令、表情回应）碰上同一个人还在等的消息：跟在后面一起放行，保持先后
+    const key = holdKey(item);
+    const h = !opts.now && isUserTurn(ctx) && (this.holds.get(key) || [...this.releasing].filter((r) => r.key === key).pop());
+    if (h) {
+      const entry = this.track(item);
+      h.entries.push(entry);
+      this.release(h); // 正在核对的那批不用再放一次，核对完会连它一起排进队列
+      return entry.done;
+    }
     return this.run(item);
   }
 
   run(item) {
-    const lane = this.lanes.get(item.chatId) || { items: [], running: null };
-    this.lanes.set(item.chatId, lane);
+    const entry = this.track(item);
+    this.place(entry);
+    this.pump(item.chatId);
+    return entry.done;
+  }
+
+  /** 一条输入的排队项：处理完（或撤回、退出时丢下）时 done 兑现。 */
+  track(item) {
     const entry = { item };
     entry.done = new Promise((resolve) => { entry.resolve = resolve; });
     this.inflight++;
-    // 用户消息插到第一个还没开始处理的任务事件前面，用户消息之间保持先后
+    return entry;
+  }
+
+  /** 排进这个群的队列（不触发处理）：用户消息插到第一个还没开始处理的任务事件前面，用户消息之间保持先后。 */
+  place(entry) {
+    const { item } = entry;
+    const lane = this.lanes.get(item.chatId) || { items: [], running: null };
+    this.lanes.set(item.chatId, lane);
     let at = lane.items.length;
     if (this.cfg.router?.userFirst !== false && isUserTurn(item.ctx)) {
       const i = lane.items.findIndex((e) => !isUserTurn(e.item.ctx));
       if (i >= 0) at = i;
     }
     lane.items.splice(at, 0, entry);
-    this.pump(item.chatId);
+  }
+
+  get holdCfg() {
+    const r = this.cfg.router || {};
+    const ms = Math.max(0, Number(r.debounceMs) || 0);
+    return { ms, maxMs: Math.max(ms, Number(r.debounceMaxMs) || 0) };
+  }
+
+  /**
+   * 用户发来的消息先等 router.debounceMs 再交给 router：用户常连发几条短消息（后面的在补充、更正前面的），或发完马上撤回、编辑。
+   * 等待期间同一个人在同一个群里又发来的合成一轮（排进队列后由 pump 按 router.coalesce 合并），每来一条重新计时，
+   * 从第一条算起总共最多等 router.debounceMaxMs。等待期间趁空把常驻 router 进程起好（warmUp）。
+   */
+  hold(item) {
+    const entry = this.track(item);
+    const key = holdKey(item);
+    let h = this.holds.get(key);
+    if (!h) {
+      h = { key, chatId: item.chatId, entries: [], first: Date.now(), timer: null };
+      this.holds.set(key, h);
+      this.warmUp(item.chatId);
+    }
+    h.entries.push(entry);
+    const { ms, maxMs } = this.holdCfg;
+    clearTimeout(h.timer);
+    h.timer = setTimeout(() => this.release(h), Math.max(0, Math.min(ms, h.first + maxMs - Date.now())));
     return entry.done;
+  }
+
+  /** 等完了：先核对这几条有没有被撤回、改过，再把还在的排进队列。 */
+  async release(h) {
+    clearTimeout(h.timer);
+    if (this.holds.get(h.key) !== h) return; // 已经全撤回，或正在退出
+    this.holds.delete(h.key);
+    // 同一个人的上一批还在核对：等它排进队列后再排，保持先后（核对快慢不定）
+    const prev = [...this.releasing].filter((r) => r.key === h.key).pop();
+    let settle;
+    h.settled = new Promise((r) => { settle = r; });
+    this.releasing.add(h);
+    try {
+      try { await this.recheck(h); } catch (e) { log('recheck messages failed:', e.message); }
+      if (prev) await prev.settled;
+    } finally {
+      this.releasing.delete(h);
+      const now = Date.now();
+      for (const e of h.entries.splice(0)) {
+        if (this.stopping) { this.drop(e, true); continue; } // 留在磁盘上，重启后重放
+        e.item.heldUntil = now;
+        this.place(e);
+      }
+      this.pump(h.chatId);
+      settle();
+    }
+  }
+
+  /**
+   * 核对等待中的几条消息现在的状态：撤回了就不处理，改过就换成改后的内容。
+   * 飞书的撤回事件没订阅、或者编辑根本没有事件时，靠这一步发现。每条最多等 PEEK_MS，查不到按原样处理。
+   */
+  async recheck(h) {
+    if (!this.peek) return;
+    await Promise.all(h.entries.map(async (e) => {
+      const id = e.item.ctx.msgId;
+      if (!id) return; // 表情回应之类：没有消息可查
+      let st = null;
+      try { st = await within(this.peek(id), PEEK_MS); } catch (err) { log(`check message ${id} failed:`, err?.response?.data?.msg || err.message); }
+      if (st?.deleted) this.recall(id, 'found recalled when checked');
+      else if (st?.updated && typeof st.text === 'string' && st.text.trim()) this.edit(id, st.text);
+    }));
+  }
+
+  /**
+   * 还没开始处理的那条用户消息（等待中、核对中或排队中），连同它所在的列表。
+   * 只认用户说话的输入：查询、合并结果等事件的 ctx 沿用发起那一轮的 msgId，不能被当成那条消息撤掉。
+   */
+  findWaiting(msgId) {
+    if (!msgId) return null;
+    const is = (e) => e.item.ctx.msgId === msgId && isUserTurn(e.item.ctx);
+    for (const hold of [...this.holds.values(), ...this.releasing]) {
+      const entry = hold.entries.find(is);
+      if (entry) return { entry, list: hold.entries, hold };
+    }
+    for (const lane of this.lanes.values()) {
+      const entry = lane.items.find(is);
+      if (entry) return { entry, list: lane.items };
+    }
+    return null;
+  }
+
+  /**
+   * 用户撤回了一条消息：还没开始处理（等待中、核对中或排队中）就不处理了；等待中合在一起的几条全撤回了，这一轮整个取消。
+   * 返回 true = 撤掉了；false = 没找到（已经开始处理或处理完了，或者这条没交给 router）。
+   */
+  recall(msgId, why = 'recalled') {
+    const hit = this.findWaiting(msgId);
+    if (!hit) return false;
+    hit.list.splice(hit.list.indexOf(hit.entry), 1);
+    this.drop(hit.entry);
+    if (hit.hold && !hit.hold.entries.length && this.holds.get(hit.hold.key) === hit.hold) {
+      clearTimeout(hit.hold.timer);
+      this.holds.delete(hit.hold.key);
+      this.pump(hit.hold.chatId); // 为它停着的任务事件可以开始了
+    }
+    log(`message ${msgId} ${why} before processing: dropped`);
+    return true;
+  }
+
+  /** 用户改了一条还没开始处理的消息：只把他说的那段换成新内容，前面的说明和后面附的上下文不动。返回 true = 已是新内容。 */
+  edit(msgId, text) {
+    const hit = this.findWaiting(msgId);
+    if (!hit) return false;
+    const { item } = hit.entry;
+    const old = item.ctx.userText;
+    if (old === text) return true;
+    // 输入的第一行是说明（[用户消息] 之类），原文紧跟在第一个换行后面
+    const at = old ? item.input.indexOf('\n' + old) : -1;
+    if (at < 0) { log(`message ${msgId} was edited but its text can't be located in the input; keeping the original`); return false; }
+    item.input = item.input.slice(0, at + 1) + text + item.input.slice(at + 1 + old.length);
+    item.ctx.userText = text;
+    this.state.save();
+    log(`message ${msgId} edited before processing: using the new text`);
+    return true;
+  }
+
+  /** 这条输入不处理了：撤回的从磁盘上删掉；退出时丢下的留在磁盘上（keep），重启后重放。 */
+  drop(entry, keep = false) {
+    if (entry.dropped) return;
+    entry.dropped = true;
+    this.inflight--;
+    if (!keep) {
+      this.state.data.inbox = (this.state.data.inbox || []).filter((x) => x.id !== entry.item.id);
+      this.state.save();
+    }
+    entry.resolve();
+  }
+
+  /**
+   * 等用户消息的这段时间先把这个群的常驻 router 进程起好（进程启动、读会话和等待同时进行），这一轮就不用再等起进程。
+   * 只在这个群空闲、已有会话、常驻方式可用时做；起进程本身只占几毫秒（不等它就绪），这期间占住队列，免得和别的轮次同时起进程。
+   */
+  warmUp(chatId) {
+    const pc = this.persistCfg;
+    // 这一轮要换新会话（handover）时不预热：起好的进程接的是旧会话，马上又得重起
+    if (!pc.enabled || !this.persistOk(chatId) || !this.state.data.sessions[chatId] || (this.state.data.handover || {})[chatId]) return;
+    const lane = this.lanes.get(chatId) || { items: [], running: null };
+    this.lanes.set(chatId, lane);
+    if (lane.running || lane.items.length || this.stopping) return;
+    lane.running = Promise.resolve()
+      .then(() => this.launchSpec(chatId))
+      .then((spec) => this.askPersistent(chatId, spec, '', { warmOnly: true }))
+      .catch((e) => log(`router warm-up for ${chatId} failed:`, e.message))
+      .finally(() => { lane.running = null; this.pump(chatId); });
   }
 
   /** 这个群空着就取下一轮来处理。 */
   pump(chatId) {
     const lane = this.lanes.get(chatId);
     if (!lane || lane.running || this.stopping || !lane.items.length) return;
+    // 这个群还有用户消息在等（或正在核对）时，任务事件先不开始：等那几条放进来排到前面（router.userFirst），放行时会再叫一次
+    if (!isUserTurn(lane.items[0].item.ctx) && this.cfg.router?.userFirst !== false
+      && [...this.holds.values(), ...this.releasing].some((h) => h.chatId === chatId)) return;
     const batch = [lane.items.shift()];
     if (this.cfg.router?.coalesce !== false) {
       while (lane.items.length && sameLane(batch[0].item, lane.items[0].item)) batch.push(lane.items.shift());
     }
     const { input, ctx } = mergeInputs(batch.map((e) => e.item));
-    const meta = { at: batch[0].item.at, n: batch.length };
+    const meta = { at: batch[0].item.at, n: batch.length, holdMs: batch[0].item.heldUntil ? batch[0].item.heldUntil - batch[0].item.at : 0 };
     lane.running = Promise.resolve()
       .then(() => this.turn(chatId, input, ctx, meta))
       .catch((e) => log('router turn error', e))
@@ -385,13 +578,16 @@ export class Router {
       // 确认请求随旧进程里的子任务一起没了，不重放
       if (/^\[(任务请求确认|进度检查|概况检查|任务可能有问题)/.test(it.input)) continue;
       log(`replaying unprocessed input for chat=${it.chatId}`);
-      this.enqueue(it.chatId, `[系统：下面这条输入在 bot 重启前没处理完，用户没有收到任何回复，现在重新交给你。请完整地重新回复；需要派任务时先看【任务状态】，那个任务已经在里面就不要重复派]\n${it.input}`, it.ctx);
+      this.enqueue(it.chatId, `[系统：下面这条输入在 bot 重启前没处理完，用户没有收到任何回复，现在重新交给你。请完整地重新回复；需要派任务时先看【任务状态】，那个任务已经在里面就不要重复派]\n${it.input}`, it.ctx, { now: true });
     }
   }
 
   /** 退出前：不再开始新的轮次，等正在进行的轮次和合并做完，收掉常驻进程。排队中没开始的输入留在磁盘上，重启后重放。 */
   async drain() {
     this.stopping = true;
+    // 还在等的用户消息同样留在磁盘上（正在核对的那批核对完看到 stopping 也会留下）
+    for (const h of this.holds.values()) { clearTimeout(h.timer); for (const e of h.entries.splice(0)) this.drop(e, true); }
+    this.holds.clear();
     await Promise.allSettled([...this.lanes.values()].map((l) => l.running).filter(Boolean));
     for (const lane of this.lanes.values()) for (const e of lane.items.splice(0)) { this.inflight--; e.resolve(); }
     await Promise.allSettled([...this.merging.values()].map((m) => m.done));
@@ -565,17 +761,24 @@ export class Router {
       log(`router process started for ${chatId} (pid ${session.pid}, ${sid ? 'resumed' : 'new session'})`);
     }
     clearTimeout(p.timer);
+    if (io.warmOnly) { this.idleClose(chatId, p); return null; } // 只是预先起好进程（warmUp）：不喂输入，没人用时照样到点退出
     const r = await p.session.send(input, { timeoutSec: this.cfg.router.timeoutSec, onText: io.onText });
     if (p.fresh) { this.state.data.sessions[chatId] = p.fresh; p.fresh = ''; this.state.save(); }
     this.persistFails.delete(chatId);
-    // 空闲一段时间后退出，释放资源；下次用时再起
+    this.idleClose(chatId, p);
+    return { ...r, mode: r.fresh ? 'persistent-start' : 'persistent' };
+  }
+
+  /** 常驻进程空闲 idleMin 分钟后退出，释放资源；下次用时再起。 */
+  idleClose(chatId, p) {
+    const pc = this.persistCfg;
+    clearTimeout(p.timer);
     p.timer = setTimeout(() => {
       if (this.procs.get(chatId) !== p || p.session.turn) return;
       log(`router process for ${chatId} idle for ${pc.idleMin} min, closing`);
       this.dropProc(chatId);
     }, pc.idleMin * 60_000);
     p.timer.unref();
-    return { ...r, mode: r.fresh ? 'persistent-start' : 'persistent' };
   }
 
   persistOk(chatId) {
@@ -740,7 +943,7 @@ export class Router {
 
   /**
    * 耗时记录：每轮一行，以 turn-timing 开头，后面是 JSON，长期留在日志里（`botproxy timing` 汇总）。
-   *   waitMs 排队等待；firstMs 交给进程到模型的首个输出（含起进程、读会话）；genMs 生成；askMs 整个模型调用；
+   *   holdMs 用户消息先等一等（router.debounceMs，看还有没有接着发的）；waitMs 排队等待（不含 holdMs）；firstMs 交给进程到模型的首个输出（含起进程、读会话）；genMs 生成；askMs 整个模型调用；
    *   applyMs 执行标签与发送；replyMs 输入到达到第一条回复发出；totalMs 输入到达到这一轮结束。
    */
   logTiming(chatId, input, ctx, meta, t) {
@@ -750,7 +953,7 @@ export class Router {
     const m = t.io;
     log('turn-timing', JSON.stringify({
       chat: chatId, kind: ctx.kind || 'user', n: meta.n || 1, mode: t.failed ? 'failed' : (m.mode || ''),
-      waitMs: t.start - at, firstMs: m.firstMs ?? null, genMs: m.genMs ?? null, askMs: t.askMs, applyMs: Math.max(0, end - t.start - t.askMs),
+      holdMs: meta.holdMs || 0, waitMs: Math.max(0, t.start - at - (meta.holdMs || 0)), firstMs: m.firstMs ?? null, genMs: m.genMs ?? null, askMs: t.askMs, applyMs: Math.max(0, end - t.start - t.askMs),
       replyMs: t.firstSendAt ? t.firstSendAt - at : null, totalMs: end - at, ctx: m.ctxTokens || null, inChars: input.length, outChars: t.out,
     }));
   }

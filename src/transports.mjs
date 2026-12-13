@@ -126,6 +126,27 @@ export async function feishuTransport(cfg, lark) {
   const startedAt = Date.now();
   let loggedThreadKeys = false;
   const names = new Map(); // chatId -> Map(open_id -> 显示名)
+  /** 消息文字里 @ 人的占位符去掉（@ 了谁另外传）。 */
+  const clean = (text) => text.replace(/@_user_\d+/g, '').replace(/@_all/g, '').trim();
+  /** 把消息里的图片和文件下载到本机，返回接在文字后面的几行说明（每行以换行开头），大总管按路径去读。 */
+  const fetchFiles = async (messageId, files) => {
+    let out = '';
+    for (const [i, f] of files.entries()) {
+      try {
+        fs.mkdirSync(FILES_DIR, { recursive: true });
+        const safe = f.name ? `-${path.basename(f.name).replace(/[^\w.\-\u4e00-\u9fa5]/g, '_').slice(-80)}` : '';
+        let dest = path.join(FILES_DIR, `${messageId}-${i}${safe}`);
+        const res = await client.im.v1.messageResource.get({ path: { message_id: messageId, file_key: f.key }, params: { type: f.type } });
+        await res.writeFile(dest);
+        dest = withExt(dest);
+        out += `\n[用户发来${f.type === 'image' ? '图片' : '文件'}：${dest}]`;
+      } catch (e) {
+        log('download attachment failed:', e?.response?.data?.msg || e.message);
+        out += `\n[用户发来一${f.type === 'image' ? '张图片' : '个文件'}，但下载失败：${e?.response?.data?.msg || e.message}]`;
+      }
+    }
+    return out;
+  };
 
   return {
     name: 'feishu',
@@ -138,6 +159,12 @@ export async function feishuTransport(cfg, lark) {
           const senderId = data?.user_id?.open_id;
           if (!emoji || !senderId || data.operator_type !== 'user' || !data.message_id) return;
           setImmediate(() => onMessage({ reaction: emoji, parentId: data.message_id, senderId }));
+        },
+        // 消息被撤回（需要在后台订阅这个事件）：还没开始处理的就不处理了。没订阅时，等待结束前的核对（messageState）同样能发现撤回
+        'im.message.recalled_v1': async (data) => {
+          if (!data?.message_id) return;
+          log(`recall event: ${data.message_id} by ${data.recall_type}`);
+          setImmediate(() => onMessage({ recalled: true, messageId: data.message_id, chatId: data.chat_id }));
         },
         'im.message.receive_v1': async (data) => {
           // 飞书 3 秒内没收到确认会重发：这里立即返回，处理放到后面。
@@ -162,27 +189,13 @@ export async function feishuTransport(cfg, lark) {
             setImmediate(() => this.send(message.chat_id, '这种消息我还看不了：目前支持文字、图片、文件和图文混排。').catch(() => {}));
             return;
           }
-          let text = got.text.replace(/@_user_\d+/g, '').replace(/@_all/g, '').trim();
+          let text = clean(got.text);
           // 只 @ 了 bot、没说话：也要响应（让它看上下文判断要做什么）
           if (!text && !got.files.length && mentioned) text = '（只 @ 了你，没有说别的。看引用的消息和群里最近的聊天记录，判断大家想让你做什么，然后去做或回答）';
           if (!text && !got.files.length) return;
           setImmediate(async () => {
             // 图片和文件先下载到本机，把路径告诉大总管
-            for (const [i, f] of got.files.entries()) {
-              try {
-                fs.mkdirSync(FILES_DIR, { recursive: true });
-                const safe = f.name ? `-${path.basename(f.name).replace(/[^\w.\-\u4e00-\u9fa5]/g, '_').slice(-80)}` : '';
-                let dest = path.join(FILES_DIR, `${message.message_id}-${i}${safe}`);
-                const res = await client.im.v1.messageResource.get({ path: { message_id: message.message_id, file_key: f.key }, params: { type: f.type } });
-                await res.writeFile(dest);
-                dest = withExt(dest);
-                text += `\n[用户发来${f.type === 'image' ? '图片' : '文件'}：${dest}]`;
-              } catch (e) {
-                log('download attachment failed:', e?.response?.data?.msg || e.message);
-                text += `\n[用户发来一${f.type === 'image' ? '张图片' : '个文件'}，但下载失败：${e?.response?.data?.msg || e.message}]`;
-              }
-            }
-            text = text.trim();
+            text = (text + await fetchFiles(message.message_id, got.files)).trim();
             // 这条消息是「回复 / 引用」另一条消息：把被引用的内容取回来，「看这个」才知道看的是什么
             let quoted;
             if (message.parent_id) {
@@ -334,6 +347,26 @@ export async function feishuTransport(cfg, lark) {
     },
     async unreact(messageId, reactionId) {
       await client.im.v1.messageReaction.delete({ path: { message_id: messageId, reaction_id: reactionId } });
+    },
+    /**
+     * 一条消息现在的状态（用户消息等待结束时核对用）：{ deleted: true } 撤回或删除了；{ updated: true, text } 改过，
+     * text 按收消息时的规则整理（去掉 @ 占位、下载附件）；{ updated: false } 没变；null 查不到。
+     * 和取被引用的消息是同一个接口（im:message 或 im:message:readonly；群消息另需 im:message.group_msg）。飞书没有「消息被编辑」的事件，只能这样查。
+     */
+    async messageState(messageId) {
+      let res;
+      try { res = await client.im.v1.message.get({ path: { message_id: messageId } }); } catch (e) {
+        if (e?.response?.data?.code === 230110) return { deleted: true }; // 消息已被删除
+        throw e;
+      }
+      if (res?.code === 230110) return { deleted: true };
+      const item = res?.data?.items?.[0];
+      if (!item) return null;
+      if (item.deleted) return { deleted: true };
+      if (!item.updated) return { updated: false };
+      const got = extractContent({ message_type: item.msg_type, content: item.body?.content });
+      if (!got) return { updated: true };
+      return { updated: true, text: (clean(got.text) + await fetchFiles(messageId, got.files)).trim() };
     },
     /** 解散一个群（bot 是群主才行）。 */
     async disbandGroup(chatId) {

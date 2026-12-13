@@ -59,7 +59,7 @@ botproxy 是一个本机常驻进程：飞书长连接收消息 → router（无
    🔴 权限是随版本生效的：之后任何时候补开权限，都要再「创建版本 → 发布」一次，否则不生效。
 4. **拿凭据**：「凭证与基础信息」页有 App ID 和 App Secret。运行 `init`，请用户自己把这两项填进 `~/.config/botproxy/config.json` 的 `feishu.appId` / `feishu.appSecret`，填好告诉你。不要让用户把 Secret 贴进对话；如果已经贴了，由你写进配置文件，不要回显。
 5. **启动**：运行 `start`。这一步要先于下一步：飞书保存「长连接」方式时要求应用已经有在线的连接。
-6. **订阅事件**：「事件与回调」→ 订阅方式选「使用长连接接收事件」→ 添加事件 `im.message.receive_v1` 和 `im.message.reaction.created_v1`（消息被表情回复，可选：有了它，用户点个 OK 表情就算回复）。其中 `im.message.receive_v1`（接收消息）。
+6. **订阅事件**：「事件与回调」→ 订阅方式选「使用长连接接收事件」→ 添加事件 `im.message.receive_v1` 和 `im.message.reaction.created_v1`（消息被表情回复，可选：有了它，用户点个 OK 表情就算回复），也可以加 `im.message.recalled_v1`（消息被撤回，可选：撤回的消息还没处理就不处理）。其中 `im.message.receive_v1`（接收消息）。
 7. **发布**：「版本管理与发布」→ 创建版本 → 发布。企业有审核的话等管理员通过。
 8. **登记本人**：请用户在飞书里搜到这个 bot，随便发一条消息。bot 会回复他的 open_id（`ou_` 开头）。请用户把它发给你，你写进配置的 `feishu.allowedOpenIds`，然后 `restart`。在这之前 bot 不执行任何东西。
 9. **完成**：告诉用户现在私聊 bot，说想处理哪个项目（本机目录或 GitHub 地址），bot 会建好项目群并发群名片，之后在群里说要做什么。
@@ -127,6 +127,7 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
 | `router.timing` | `true` | 每一轮在日志里记一行 `turn-timing`（排队、首个输出、生成、执行与发送、输入类型），`botproxy timing` 汇总 |
 | `router.streamReplies` | `true` | `<reply>` 写完就发；`false` = 整轮结束后一起发 |
 | `router.userFirst` / `router.coalesce` | `true` | 用户消息优先、连发合并；`false` = 严格按到达顺序、一条一轮 |
+| `router.debounceMs` / `router.debounceMaxMs` | `2000` / `8000` | 用户消息先等 2 秒再交给 router：期间同一个人接着发的合成一轮（每来一条重新计时，从第一条算起最多等 8 秒），撤回的不处理、改过的按新内容。/ 指令、表情、任务事件不等；`0` = 不等。等待期间先把常驻进程起好 |
 | `router.persistent.enabled` | `true` | 每个群一个常驻的 router 进程（省掉每轮起进程、读会话的约 1 秒）。空闲 `idleMin`（10）分钟退出；崩溃、卡住（`stallSec` 120 秒没有输出）、超时会重启并接上原会话；连续失败 `maxFailures`（3）次后这个群退回每轮一个进程，`cooldownMin`（30）分钟后再试。`false` = 每轮一个进程 |
 | `router.rotate.maxContextTokens` | `120000` | 会话上下文超过这个数就写一份摘要、换新会话（会话越长每轮越慢）。`0` = 不换 |
 | `router.merge.enabled` / `router.merge.verify` | `true` / `{}` | `<merge>` 由系统合并；`verify` 是「项目目录 → 验证命令」，非快进合并推送前必须通过 |
