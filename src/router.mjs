@@ -1,15 +1,17 @@
 import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
-import { paths, log, HOME } from './config.mjs';
+import { paths, log, HOME, MODEL_DEFAULTS, ROTATE_DEFAULTS } from './config.mjs';
 const FILES_DIR = `${HOME}/files`;
 import path from 'node:path';
 import fs from 'node:fs';
 import { parseRouterOutput, slugify, replyStreamer, topLevel } from './parse.mjs';
+import { findTranscript, transcriptTail, promptChangeMin } from './session-prefix.mjs';
 import { rulesBlock, applyMemory, MEMORY_PROMPT } from './memory.mjs';
+import { tagSent, reactionCovers } from './sent.mjs';
 import { runClaudeStream, ClaudeSession, supportsSnapshotFlag } from './claude-proc.mjs';
 import { mergeBranch } from './merge.mjs';
 import { PROGRESS_PROMPT, progressInput, parseProgress } from './observer.mjs';
-import { isOpen, closeBlockers, isCloseQuestion } from './close.mjs';
+import { isOpen, isActive, closeBlockers, isCloseQuestion } from './close.mjs';
 
 /** 配置里各项开关的实际取值（缺的按缺省）。提示词和流程都按它分支，关掉某项就退回旧的做法和旧的说法。 */
 export const features = (cfg) => ({
@@ -56,6 +58,13 @@ const MERGE_RULE = `- 合并：把任务分支合并进项目主目录由系统�
   · 不是快进的合并要先通过这个项目配置的验证命令才会推送；没配验证命令时系统只合并不推送，并在结果里说明，照实告诉用户。
   · <merge> 只在两种轮次里有效：owner / 副 owner 说话的那一轮；或「[任务结束 …]」那一轮（只能合并刚结束的这个任务，且它的状态是 done——用于 owner 的规则写明「改完默认合并」的项目）。其他轮次里输出会被丢弃。`;
 
+// <task model="…">：平常由系统按 mode 选（worker.models），router 只在用户点名或活明显很难时写
+const MODEL_RULE = (cfg) => {
+  const m = { ...MODEL_DEFAULTS, ...(cfg.worker?.models || {}) };
+  const name = (x) => x || 'claude 默认模型';
+  return `- model 可选，只对 claude 引擎有效：系统按 mode 自动选模型（只读任务用 ${name(m.read)}，改代码的用 ${name(m.write)}），平常不用写。用户点名要哪个模型就照他说的写（如 model="sonnet"）；明显很难的活（大范围重构、疑难 bug、核心流程改造）才写 model="fable"。续接任务不写 model 就沿用上次的模型。`;
+};
+
 const SYSTEM_PROMPT = (cfg, f = features(cfg)) => `你是用户的飞书 bot 背后的路由器（router）。用户通过飞书和你对话。
 ${f.tools ? HEAD_TOOLS : HEAD_NO_TOOLS(f)}
 项目目录见每条输入末尾的【当前项目】，${f.tools ? '工具里的路径用绝对路径' : '标签里的路径用绝对路径'}。你做三件事：
@@ -85,9 +94,12 @@ ${f.autoApprove ? '' : '<allow req="r5" notify="一句话告诉用户它做了�
 - mode 必填：只是查看、分析、回答问题的任务用 mode="read"（在项目目录里直接跑，不能改文件）；要改文件的用 mode="write"。write 任务在 git 仓库里会自动得到一个独立的 worktree 和新分支，所以同一个项目可以同时跑多个 write 任务而不互相覆盖。
 - write 任务结束时结果末尾的「[工作区]」写着分支、提交数和 worktree 位置：改动只在那个分支上，还没有合并进主目录，转述时要告诉用户分支名，并问要不要合并${f.merge ? '（【owner 定下的规则】写明这个项目改完默认合并的，不用问，直接按「合并」一条处理）' : ''}。${f.merge ? '用户要合并时输出 <merge task="任务号"/>，见下面「合并」一条' : '用户要合并时派一个 write 任务去做，或按用户的意思处理'}；用户说不要了，提醒他可以发 /clean <任务号> 清理。
 - engine 可选 claude 或 codex，缺省 ${cfg.worker.defaultEngine}；用户点名才换。
+${MODEL_RULE(cfg)}
 - 要在某个已结束的任务基础上继续（追问、接着改），用 <task resume="fix-login-crash" title="…">后续指令</task>，它会接上那个子代理的会话，不需要 cwd。
 - 派任务的同时一定带一条 <reply> 告诉用户派了什么。互不相关的事可以一次派多个任务。
 - 任务在后台运行，你不用等。每条输入末尾的【任务状态】是当前事实，运行中的任务会列出最近执行的几步；用户问进度就按它回答，不要编造。
+- 排队：同时运行的任务有上限（同一项目 ${cfg.worker.maxPerProject} 个，所有项目合计 ${cfg.worker.maxConcurrent} 个）。超过时新派的任务进入排队：【任务状态】里标「queued·排队中」和前面还有几个，系统会在群里发「⏳ … 排队中」，有名额时按先后顺序自动启动并在它的话题里说一声。排队中的任务已经派出去了，不要重复派；用户问起就照实说在排队、前面还有几个，不要说已经在做；用户不要了就输出 <cancel id="…"/>。
+- 以「[任务没有启动 …]」开头的输入不是用户说的，是系统告诉你刚派的（或排队中的）任务没有启动成功：这件事一点都没做。用 <reply> 照实告诉用户哪个任务没启动、原因是什么，以及接下来可以怎么办（比如等前面的任务结束再派、调整后重派），问他要不要重派；不要说任务在进行。这一轮不许派 <task>。
 - 后台查询：<lookup> 派出一个只读的查询小兵（能读文件、看图片、搜索代码、上网查资料、执行查看类命令，不能改任何东西），它在后台跑，你这一轮立刻结束，不用等它。它不是任务：没有任务号、不开话题；互不相关的几件事可以一次派多个。小兵看不到这段对话，指令必须自带全部背景（哪个项目、相关的文件或关键词、用户原话里的要点）和「查完汇报什么」。cwd 缺省是【当前项目】，没有绑定项目时必须写，且必须在 ${cfg.worker.workspaceRoot} 之下。派出去的同时带一条简短的 <reply> 告诉用户在查（比如「我查一下」）。每条输入末尾的【后台查询】列着正在跑的查询，同一件事不要重复派。
 - 以「[查询结果 …]」开头的输入不是用户说的，是查询小兵的结果：用用户看得懂的话转述给用户（结论和依据，不贴大段原文）；结果不足以回答时可以再派 <lookup> 追查；状态不是 done（failed、timeout、未启动、中断）时照实告诉用户。这一轮不许派 <task>：查下来需要动手改的，在 <reply> 里说明并问用户，他同意后再派。
 - 以「[任务结束 …]」开头的输入不是用户说的，是系统告诉你某个任务的结果：把要点转述给用户（结论、改了什么、有没有失败），需要用户决定的事明确问出来。
@@ -99,10 +111,10 @@ ${f.autoApprove ? APPROVAL_AUTO : APPROVAL_LEGACY}
 - 副 owner：owner 可以指定别人做副 owner，副 owner 说的话和 owner 一样算数（派活、确认都行），只是不能再指定或撤销副 owner。owner 说「把 @某人 设为副 owner」「让 @某人 也能让你干活」这类话时（输入末尾的「[这条消息里 @ 了：…]」是他 @ 的人），输出 <deputy action="add" name="那个人的名字"/>；要撤销用 action="remove"。系统会核对说话的是不是 owner 本人并回复结果，你不用再配 <reply>。没 @ 人时请他 @ 一下。也可以用指令：/deputy @某人、/deputy remove @某人、/deputy 查看。
 ${MEMORY_PROMPT}
 - 任务要少：用户的一个需求派一个任务，不要拆成几个并行任务；需要分工或并行时，在指令里让子代理用它自己的 subagent 完成。只有用户明确提出的、互不相干的几件事才各派一个任务。
-- 不要在任务里再派任务：由任务事件触发的这一轮（任务结束、确认请求、进度检查、任务可能有问题、合并结果）里不许输出 <task>，包括 resume。你认为确实需要接着做一步时，在 <reply> 里说明想做什么并问用户，他同意后（那时是用户消息触发的一轮）再派；用户针对某个任务的回复优先用 <task resume="…"> 接着原任务做，不另开新任务。
+- 不要在任务里再派任务：由任务事件触发的这一轮（任务结束、任务没有启动、确认请求、进度检查、任务可能有问题、合并结果）里不许输出 <task>，包括 resume。你认为确实需要接着做一步时，在 <reply> 里说明想做什么并问用户，他同意后（那时是用户消息触发的一轮）再派；用户针对某个任务的回复优先用 <task resume="…"> 接着原任务做，不另开新任务。
 - 话题与通知：每个任务在群里有自己的话题，话题里是这个任务的完整记录。任务事件（任务结束、需要用户决定的确认）触发的 <reply> 会发在项目群的主聊天流里并 @ 用户，同时抄一份到话题；进度汇报只进话题、不 @。所以这类 <reply> 要让用户不点进话题也能看懂：开头不用重复任务名（系统会加），但要把结论和需要他决定的事写全。以「[用户回复了任务 某任务号 的通知]」或「[用户在任务 某任务号 的话题里说]」开头的输入，是用户针对那个任务说的话：默认说的就是这个任务——回答它的待确认请求，或是追问、让它接着改（用 <task resume="某任务号">，它会留在同一个话题里）。不带这些前缀的用户消息是新的需求或总体问题。收到明显与该任务无关的新需求时，照常派新任务，并在回复里说一声。
 ${f.progressDirect && f.digestDirect ? PROGRESS_DIRECT : PROGRESS_LEGACY}
-${f.merge ? MERGE_RULE + '\n' : ''}- 连发的消息：以「[用户连发了 N 条消息 …]」开头的输入，是用户在你处理上一轮时连着发的几条，合在一起交给你：通读之后一次回复，后面的话可能是在补充或更正前面的。
+${f.merge ? MERGE_RULE + '\n' : ''}- 连发的消息：以「[用户连发了 N 条消息 …]」开头的输入，是用户接连发的几条（几秒内接着发的，或在你处理上一轮时发的），合在一起交给你：通读之后一次回复，后面的话可能是在补充或更正前面的。
 - 等用户决定的事：任务结束后如果还有事需要用户拍板（要不要合并分支、选哪个方案、要不要继续下一步），转述结果的同时输出 <waiting task="任务号">一句话写明等用户决定什么</waiting>。系统据此在「任务概况」里统计「等你确认」；用户在该话题里回复后自动清除。没有需要用户决定的事就不要输出。
 - 关闭任务：子代理跑完不等于这件事了结。任务结束后进入「待关闭」（【任务状态】里标着「待关闭」和系统查到的未了结的事），它的话题保持 Pin，直到关闭。
   · 任务结束转述结果时，说明还有哪些没了结的事：分支没合并、合并了没推送、worktree 里有没提交的改动、等用户决定的问题、子代理汇报里「发现但没改」的遗留；然后问用户是否关闭这个任务。没有遗留时也问一句。「是否关闭」这一问不要写进 <waiting>。
@@ -137,6 +149,12 @@ export function runClaude(args, input, timeoutSec) {
 const SUMMARY_REQUEST = `[系统：这不是用户说的。这段对话太长了，接下来要换一个新的会话接着做，请为新会话写一份交接摘要。]
 写清楚：用户是谁、在做什么项目、长期的偏好和约定；最近在谈的事和各自的结论；还没了结的事（等用户答复的问题、说好要做但还没派的活、要等的结果）；最近几轮对话的要点（谁说了什么、你答了什么）。
 任务的实时状态和 owner 的规则每一轮都会另外给，不用抄。不超过 1500 字。只输出 <summary>…</summary>，不要输出任何别的标签。`;
+
+// 会话前缀变了时写摘要：不续接旧会话（那样要按新前缀把整段历史重写一遍缓存），由小模型单独读旧会话记录的末尾来写
+const TRANSCRIPT_SUMMARY_PROMPT = `你在为一个飞书 bot 的「大总管」会话写交接摘要。大总管代表用户和他对话，把要查的、要改的事派给后台的查询和任务。这个会话要换成新的会话接着做，新会话看不到旧对话，只能看到你写的摘要。
+输入是旧会话最后一段对话的记录，按时间顺序：「〔输入〕」是大总管收到的消息（用户说的话，或系统发来的任务结束、确认请求等事件），「〔回复〕」是大总管的输出（<reply> 是发给用户的话，<task>、<lookup> 等是派出的活）。记录可能从中间开始，单条过长的已截断。
+写清楚：用户是谁、在做什么项目、长期的偏好和约定；最近在谈的事和各自的结论；还没了结的事（等用户答复的问题、说好要做但还没派的活、要等的结果）；最近几轮对话的要点（谁说了什么、大总管答了什么）。
+只根据记录写，记录里没有的不要编。任务的实时状态和 owner 的规则新会话每一轮都会另外给，不用抄。不超过 1500 字。只输出 <summary>…</summary>，不要输出任何别的内容。`;
 
 /** 小模型判断（不带工具、带超时）：确认处理层、进度检查、概况观察员都用它。 */
 export function runSmall(systemPrompt, input, { model = 'haiku', timeoutSec = 60 } = {}) {
@@ -243,6 +261,18 @@ export function mergeInputs(items) {
   return { input, ctx: { ...last, msgIds: items.map((it) => it.ctx.msgId), mentions, realOwner: items.every((it) => it.ctx.realOwner) ? last.realOwner : false } };
 }
 
+/** 先等一等再交给 router 的输入：用户发来的消息（有消息 id）。表情回应（没有消息 id）、/ 开头的指令、任务与系统事件都不等。 */
+const holdable = (ctx) => isUserTurn(ctx) && Boolean(ctx.msgId) && !String(ctx.userText ?? '').trimStart().startsWith('/');
+/** 等待按「群 + 说话人」分开：不同人的消息各等各的。 */
+const holdKey = (item) => `${item.chatId}\n${item.ctx.senderId || ''}`;
+/** 最多等这么久，超时就按 null 处理（不抛错）。 */
+const within = (promise, ms) => {
+  let timer;
+  return Promise.race([Promise.resolve(promise), new Promise((r) => { timer = setTimeout(() => r(null), ms); })]).finally(() => clearTimeout(timer));
+};
+/** 等待结束时核对一条消息（撤回 / 编辑）最多等多久。 */
+const PEEK_MS = 1000;
+
 /** 查询指令的一行摘要。 */
 const brief = (text, n = 60) => { const t = String(text || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
 
@@ -263,8 +293,14 @@ export class Router {
     this.merging = new Map(); // 合并号 -> 正在进行的合并
     this.mergeBranch = mergeBranch; // 测试里可以换成假的
     this.runSmall = runSmall;
+    this.holds = new Map(); // `${chatId}\n${senderId}` -> 先等一等的用户消息 { key, chatId, entries, first, timer }
+    this.releasing = new Set(); // 等完了、正在核对撤回 / 编辑的那几批
+    this.peek = null; // async (msgId) => 消息现在的状态 { deleted, updated, text }（由 daemon 接上；没接就不核对）
     // 任务关闭（用户确认，或只读 / 已取消的自动关闭）后才取消 Pin
     workers.onClosed = (t) => this.pin(t.chatId, t.anchor, false);
+    // 排队的任务有了名额自动启动 / 启动失败
+    workers.onQueueStart = (t, waitedMs) => this.queueStarted(t, waitedMs);
+    workers.onStartFailed = (t, reason, waitedMs) => this.startFailed(t.chatId, [{ id: t.id, title: t.title, reason, waitedMs }], { taskId: t.id }, t.anchor);
   }
 
   /**
@@ -280,43 +316,221 @@ export class Router {
    *
    * 同一个群里一次只处理一轮。排队规则：用户消息排到还没开始处理的任务事件前面（router.userFirst）；
    * 处理一轮期间用户连发的几条，下一轮合成一条输入一起处理（router.coalesce）。
+   * 用户发来的消息先等 router.debounceMs 再排进队列（见 hold）；opts.now = 不等（重启后重放的输入）。
+   *   ctx.userText 用户这条消息的原文（daemon 加上下文之前的那段）：消息被改过时按它换成新内容；以 / 开头的不等
    */
-  enqueue(chatId, input, ctx = {}) {
+  enqueue(chatId, input, ctx = {}, opts = {}) {
     // 先落盘再处理：进程在处理途中被重启或崩溃时，这条输入不会丢，启动后重放
     const item = { id: randomUUID(), chatId, input, ctx, at: Date.now() };
     (this.state.data.inbox ||= []).push(item);
     this.state.save();
     if (this.stopping) return Promise.resolve(); // 正在退出：留给重启后的进程处理
+    if (!opts.now && this.holdCfg.ms > 0 && holdable(ctx)) return this.hold(item);
+    // 不等的用户输入（/ 指令、表情回应）碰上同一个人还在等的消息：跟在后面一起放行，保持先后
+    const key = holdKey(item);
+    const h = !opts.now && isUserTurn(ctx) && (this.holds.get(key) || [...this.releasing].filter((r) => r.key === key).pop());
+    if (h) {
+      const entry = this.track(item);
+      h.entries.push(entry);
+      this.release(h); // 正在核对的那批不用再放一次，核对完会连它一起排进队列
+      return entry.done;
+    }
     return this.run(item);
   }
 
   run(item) {
-    const lane = this.lanes.get(item.chatId) || { items: [], running: null };
-    this.lanes.set(item.chatId, lane);
+    const entry = this.track(item);
+    this.place(entry);
+    this.pump(item.chatId);
+    return entry.done;
+  }
+
+  /** 一条输入的排队项：处理完（或撤回、退出时丢下）时 done 兑现。 */
+  track(item) {
     const entry = { item };
     entry.done = new Promise((resolve) => { entry.resolve = resolve; });
     this.inflight++;
-    // 用户消息插到第一个还没开始处理的任务事件前面，用户消息之间保持先后
+    return entry;
+  }
+
+  /** 排进这个群的队列（不触发处理）：用户消息插到第一个还没开始处理的任务事件前面，用户消息之间保持先后。 */
+  place(entry) {
+    const { item } = entry;
+    const lane = this.lanes.get(item.chatId) || { items: [], running: null };
+    this.lanes.set(item.chatId, lane);
     let at = lane.items.length;
     if (this.cfg.router?.userFirst !== false && isUserTurn(item.ctx)) {
       const i = lane.items.findIndex((e) => !isUserTurn(e.item.ctx));
       if (i >= 0) at = i;
     }
     lane.items.splice(at, 0, entry);
-    this.pump(item.chatId);
+  }
+
+  get holdCfg() {
+    const r = this.cfg.router || {};
+    const ms = Math.max(0, Number(r.debounceMs) || 0);
+    return { ms, maxMs: Math.max(ms, Number(r.debounceMaxMs) || 0) };
+  }
+
+  /**
+   * 用户发来的消息先等 router.debounceMs 再交给 router：用户常连发几条短消息（后面的在补充、更正前面的），或发完马上撤回、编辑。
+   * 等待期间同一个人在同一个群里又发来的合成一轮（排进队列后由 pump 按 router.coalesce 合并），每来一条重新计时，
+   * 从第一条算起总共最多等 router.debounceMaxMs。等待期间趁空把常驻 router 进程起好（warmUp）。
+   */
+  hold(item) {
+    const entry = this.track(item);
+    const key = holdKey(item);
+    let h = this.holds.get(key);
+    if (!h) {
+      h = { key, chatId: item.chatId, entries: [], first: Date.now(), timer: null };
+      this.holds.set(key, h);
+      this.warmUp(item.chatId);
+    }
+    h.entries.push(entry);
+    const { ms, maxMs } = this.holdCfg;
+    clearTimeout(h.timer);
+    h.timer = setTimeout(() => this.release(h), Math.max(0, Math.min(ms, h.first + maxMs - Date.now())));
     return entry.done;
+  }
+
+  /** 等完了：先核对这几条有没有被撤回、改过，再把还在的排进队列。 */
+  async release(h) {
+    clearTimeout(h.timer);
+    if (this.holds.get(h.key) !== h) return; // 已经全撤回，或正在退出
+    this.holds.delete(h.key);
+    // 同一个人的上一批还在核对：等它排进队列后再排，保持先后（核对快慢不定）
+    const prev = [...this.releasing].filter((r) => r.key === h.key).pop();
+    let settle;
+    h.settled = new Promise((r) => { settle = r; });
+    this.releasing.add(h);
+    try {
+      try { await this.recheck(h); } catch (e) { log('recheck messages failed:', e.message); }
+      if (prev) await prev.settled;
+    } finally {
+      this.releasing.delete(h);
+      const now = Date.now();
+      for (const e of h.entries.splice(0)) {
+        if (this.stopping) { this.drop(e, true); continue; } // 留在磁盘上，重启后重放
+        e.item.heldUntil = now;
+        this.place(e);
+      }
+      this.pump(h.chatId);
+      settle();
+    }
+  }
+
+  /**
+   * 核对等待中的几条消息现在的状态：撤回了就不处理，改过就换成改后的内容。
+   * 飞书的撤回事件没订阅、或者编辑根本没有事件时，靠这一步发现。每条最多等 PEEK_MS，查不到按原样处理。
+   */
+  async recheck(h) {
+    if (!this.peek) return;
+    await Promise.all(h.entries.map(async (e) => {
+      const id = e.item.ctx.msgId;
+      if (!id) return; // 表情回应之类：没有消息可查
+      let st = null;
+      try { st = await within(this.peek(id), PEEK_MS); } catch (err) { log(`check message ${id} failed:`, err?.response?.data?.msg || err.message); }
+      if (st?.deleted) this.recall(id, 'found recalled when checked');
+      else if (st?.updated && typeof st.text === 'string' && st.text.trim()) this.edit(id, st.text);
+    }));
+  }
+
+  /**
+   * 还没开始处理的那条用户消息（等待中、核对中或排队中），连同它所在的列表。
+   * 只认用户说话的输入：查询、合并结果等事件的 ctx 沿用发起那一轮的 msgId，不能被当成那条消息撤掉。
+   */
+  findWaiting(msgId) {
+    if (!msgId) return null;
+    const is = (e) => e.item.ctx.msgId === msgId && isUserTurn(e.item.ctx);
+    for (const hold of [...this.holds.values(), ...this.releasing]) {
+      const entry = hold.entries.find(is);
+      if (entry) return { entry, list: hold.entries, hold };
+    }
+    for (const lane of this.lanes.values()) {
+      const entry = lane.items.find(is);
+      if (entry) return { entry, list: lane.items };
+    }
+    return null;
+  }
+
+  /**
+   * 用户撤回了一条消息：还没开始处理（等待中、核对中或排队中）就不处理了；等待中合在一起的几条全撤回了，这一轮整个取消。
+   * 返回 true = 撤掉了；false = 没找到（已经开始处理或处理完了，或者这条没交给 router）。
+   */
+  recall(msgId, why = 'recalled') {
+    const hit = this.findWaiting(msgId);
+    if (!hit) return false;
+    hit.list.splice(hit.list.indexOf(hit.entry), 1);
+    this.drop(hit.entry);
+    if (hit.hold && !hit.hold.entries.length && this.holds.get(hit.hold.key) === hit.hold) {
+      clearTimeout(hit.hold.timer);
+      this.holds.delete(hit.hold.key);
+      this.pump(hit.hold.chatId); // 为它停着的任务事件可以开始了
+    }
+    log(`message ${msgId} ${why} before processing: dropped`);
+    return true;
+  }
+
+  /** 用户改了一条还没开始处理的消息：只把他说的那段换成新内容，前面的说明和后面附的上下文不动。返回 true = 已是新内容。 */
+  edit(msgId, text) {
+    const hit = this.findWaiting(msgId);
+    if (!hit) return false;
+    const { item } = hit.entry;
+    const old = item.ctx.userText;
+    if (old === text) return true;
+    // 输入的第一行是说明（[用户消息] 之类），原文紧跟在第一个换行后面
+    const at = old ? item.input.indexOf('\n' + old) : -1;
+    if (at < 0) { log(`message ${msgId} was edited but its text can't be located in the input; keeping the original`); return false; }
+    item.input = item.input.slice(0, at + 1) + text + item.input.slice(at + 1 + old.length);
+    item.ctx.userText = text;
+    this.state.save();
+    log(`message ${msgId} edited before processing: using the new text`);
+    return true;
+  }
+
+  /** 这条输入不处理了：撤回的从磁盘上删掉；退出时丢下的留在磁盘上（keep），重启后重放。 */
+  drop(entry, keep = false) {
+    if (entry.dropped) return;
+    entry.dropped = true;
+    this.inflight--;
+    if (!keep) {
+      this.state.data.inbox = (this.state.data.inbox || []).filter((x) => x.id !== entry.item.id);
+      this.state.save();
+    }
+    entry.resolve();
+  }
+
+  /**
+   * 等用户消息的这段时间先把这个群的常驻 router 进程起好（进程启动、读会话和等待同时进行），这一轮就不用再等起进程。
+   * 只在这个群空闲、已有会话、常驻方式可用时做；起进程本身只占几毫秒（不等它就绪），这期间占住队列，免得和别的轮次同时起进程。
+   */
+  warmUp(chatId) {
+    const pc = this.persistCfg;
+    // 这一轮要换新会话（handover）时不预热：起好的进程接的是旧会话，马上又得重起
+    if (!pc.enabled || !this.persistOk(chatId) || !this.state.data.sessions[chatId] || (this.state.data.handover || {})[chatId]) return;
+    const lane = this.lanes.get(chatId) || { items: [], running: null };
+    this.lanes.set(chatId, lane);
+    if (lane.running || lane.items.length || this.stopping) return;
+    lane.running = Promise.resolve()
+      .then(() => this.launchSpec(chatId))
+      .then((spec) => this.askPersistent(chatId, spec, '', { warmOnly: true }))
+      .catch((e) => log(`router warm-up for ${chatId} failed:`, e.message))
+      .finally(() => { lane.running = null; this.pump(chatId); });
   }
 
   /** 这个群空着就取下一轮来处理。 */
   pump(chatId) {
     const lane = this.lanes.get(chatId);
     if (!lane || lane.running || this.stopping || !lane.items.length) return;
+    // 这个群还有用户消息在等（或正在核对）时，任务事件先不开始：等那几条放进来排到前面（router.userFirst），放行时会再叫一次
+    if (!isUserTurn(lane.items[0].item.ctx) && this.cfg.router?.userFirst !== false
+      && [...this.holds.values(), ...this.releasing].some((h) => h.chatId === chatId)) return;
     const batch = [lane.items.shift()];
     if (this.cfg.router?.coalesce !== false) {
       while (lane.items.length && sameLane(batch[0].item, lane.items[0].item)) batch.push(lane.items.shift());
     }
     const { input, ctx } = mergeInputs(batch.map((e) => e.item));
-    const meta = { at: batch[0].item.at, n: batch.length };
+    const meta = { at: batch[0].item.at, n: batch.length, holdMs: batch[0].item.heldUntil ? batch[0].item.heldUntil - batch[0].item.at : 0 };
     lane.running = Promise.resolve()
       .then(() => this.turn(chatId, input, ctx, meta))
       .catch((e) => log('router turn error', e))
@@ -340,6 +554,8 @@ export class Router {
     this.state.save();
     // 上次退出时还在跑、启动时直接关闭的只读任务：把它们的 Pin 取消
     for (const t of this.workers.closedAtStart || []) this.pin(t.chatId, t.anchor, false);
+    // 上次退出时还在排队的任务：现在有名额了，按先后顺序启动（排在退出时才记下的 pendingStarts 前面）
+    this.workers.drainQueue?.();
     for (const p of starts) await this.startTasks(p.chatId, p.tasks, p.ctx, p.home).catch((e) => log('recover start error', e));
     // 旧进程里没查完的后台查询：只读、可以重跑，自动重新派一次；已经重派过还被打断的，改为告诉用户
     for (const rec of Object.values(this.state.data.lookups || {})) {
@@ -363,13 +579,16 @@ export class Router {
       // 确认请求随旧进程里的子任务一起没了，不重放
       if (/^\[(任务请求确认|进度检查|概况检查|任务可能有问题)/.test(it.input)) continue;
       log(`replaying unprocessed input for chat=${it.chatId}`);
-      this.enqueue(it.chatId, `[系统：下面这条输入在 bot 重启前没处理完，用户没有收到任何回复，现在重新交给你。请完整地重新回复；需要派任务时先看【任务状态】，那个任务已经在里面就不要重复派]\n${it.input}`, it.ctx);
+      this.enqueue(it.chatId, `[系统：下面这条输入在 bot 重启前没处理完，用户没有收到任何回复，现在重新交给你。请完整地重新回复；需要派任务时先看【任务状态】，那个任务已经在里面就不要重复派]\n${it.input}`, it.ctx, { now: true });
     }
   }
 
   /** 退出前：不再开始新的轮次，等正在进行的轮次和合并做完，收掉常驻进程。排队中没开始的输入留在磁盘上，重启后重放。 */
   async drain() {
     this.stopping = true;
+    // 还在等的用户消息同样留在磁盘上（正在核对的那批核对完看到 stopping 也会留下）
+    for (const h of this.holds.values()) { clearTimeout(h.timer); for (const e of h.entries.splice(0)) this.drop(e, true); }
+    this.holds.clear();
     await Promise.allSettled([...this.lanes.values()].map((l) => l.running).filter(Boolean));
     for (const lane of this.lanes.values()) for (const e of lane.items.splice(0)) { this.inflight--; e.resolve(); }
     await Promise.allSettled([...this.merging.values()].map((m) => m.done));
@@ -404,7 +623,12 @@ export class Router {
 
   statusBlock(chatId) {
     const fmt = (t) => {
-      const sec = Math.round(((t.endedAt || Date.now()) - t.startedAt) / 1000);
+      if (t.status === 'queued') {
+        const wait = Math.round((Date.now() - (t.queuedAt || Date.now())) / 1000);
+        return `- ${t.id} [queued·排队中，前面还有 ${this.workers.queueAhead(t)} 个；${t.queueReason || '超过并发上限'}，有名额时自动启动，不用重派] ${t.mode || 'write'} ${t.engine} ${t.project} 「${t.title}」 已排队 ${wait}s`;
+      }
+      // 没启动就结束的（排队中取消、排队后启动失败）：从进入排队算起
+      const sec = Math.round(((t.endedAt || Date.now()) - (t.startedAt || t.queuedAt || Date.now())) / 1000);
       const steps = t.status === 'running' && t.steps?.length ? `；已执行 ${t.stepCount} 步，最近：${t.steps.join(' → ')}` : '';
       const wt = t.worktree ? ` 分支 ${t.worktree.branch}${t.worktreeRemoved ? '（worktree 已清理）' : ''}` : '';
       // 跑完 ≠ 关闭：待关闭的任务标出来，连同系统查到的未了结的事
@@ -413,7 +637,8 @@ export class Router {
         const left = closeBlockers(t);
         close = `·待关闭（未了结：${left.length ? left.join('；') : '没有'}${t.closeRefusedAt ? `；上次关闭被拦下，清单已发给用户，他仍坚持时用 force="true"` : ''}）`;
       } else if (t.closedAt) close = '·已关闭';
-      return `- ${t.id} [${t.status}${close}] ${t.mode || 'write'} ${t.engine} ${t.project || t.cwd}${wt} 「${t.title}」 ${sec}s${steps}`;
+      const never = t.startError ? `·没有启动：${String(t.startError).slice(0, 120)}` : !t.startedAt ? '·没有启动' : '';
+      return `- ${t.id} [${t.status}${never}${close}] ${t.mode || 'write'} ${t.engine} ${t.project || t.cwd}${wt} 「${t.title}」 ${sec}s${steps}`;
     };
     const list = this.workers.recent(chatId);
     const pend = this.workers.pendingApprovals(chatId).map((a) => `- ${a.req}（任务 ${a.taskId}）${describeApproval(a)}`);
@@ -472,6 +697,7 @@ export class Router {
    */
   async ask(chatId, input, io = {}) {
     const spec = await this.launchSpec(chatId);
+    await this.rotateOnPromptChange(chatId, spec);
     input = this.handover(chatId) + input;
     let r = null;
     if (this.persistCfg.enabled && this.persistOk(chatId)) {
@@ -536,17 +762,24 @@ export class Router {
       log(`router process started for ${chatId} (pid ${session.pid}, ${sid ? 'resumed' : 'new session'})`);
     }
     clearTimeout(p.timer);
+    if (io.warmOnly) { this.idleClose(chatId, p); return null; } // 只是预先起好进程（warmUp）：不喂输入，没人用时照样到点退出
     const r = await p.session.send(input, { timeoutSec: this.cfg.router.timeoutSec, onText: io.onText });
     if (p.fresh) { this.state.data.sessions[chatId] = p.fresh; p.fresh = ''; this.state.save(); }
     this.persistFails.delete(chatId);
-    // 空闲一段时间后退出，释放资源；下次用时再起
+    this.idleClose(chatId, p);
+    return { ...r, mode: r.fresh ? 'persistent-start' : 'persistent' };
+  }
+
+  /** 常驻进程空闲 idleMin 分钟后退出，释放资源；下次用时再起。 */
+  idleClose(chatId, p) {
+    const pc = this.persistCfg;
+    clearTimeout(p.timer);
     p.timer = setTimeout(() => {
       if (this.procs.get(chatId) !== p || p.session.turn) return;
       log(`router process for ${chatId} idle for ${pc.idleMin} min, closing`);
       this.dropProc(chatId);
     }, pc.idleMin * 60_000);
     p.timer.unref();
-    return { ...r, mode: r.fresh ? 'persistent-start' : 'persistent' };
   }
 
   persistOk(chatId) {
@@ -588,11 +821,14 @@ export class Router {
     if (io.meta) Object.assign(io.meta, { mode: r.mode, ctxTokens: r.ctxTokens || 0, ...(r.timing || {}) });
     const sid = this.state.data.sessions[chatId];
     const stats = ((this.state.data.sessionStats ||= {})[chatId] ||= { sid, turns: 0, ctx: 0 });
-    if (stats.sid !== sid) Object.assign(stats, { sid, turns: 0, ctx: 0 });
+    if (stats.sid !== sid) Object.assign(stats, { sid, turns: 0, ctx: 0, base: 0 });
     stats.turns++;
     if (r.ctxTokens) stats.ctx = r.ctxTokens;
+    if (stats.turns === 1 && r.ctxTokens) stats.base = r.ctxTokens; // 第一轮的上下文≈固定前缀（提示词、工具、项目说明）：之后多出来的才是对话
+    stats.fp = spec.key; // 这个会话这一轮用的前缀指纹：下一轮（包括重启之后）续接前和它比
     const h = (this.state.data.handover || {})[chatId];
     if (h && sid && sid !== h.from) delete this.state.data.handover[chatId]; // 新会话的第一轮已经带着摘要成功了
+    this.state.save();
     const max = this.cfg.router.rotate?.maxContextTokens || 0;
     if (max && stats.ctx > max && sid && !this.summarizing.has(chatId) && !(this.state.data.handover || {})[chatId]) {
       this.summarize(chatId, sid, spec).catch((e) => log('session summary error', e.message));
@@ -625,8 +861,9 @@ export class Router {
   handover(chatId) {
     const h = (this.state.data.handover || {})[chatId];
     if (!h) return '';
+    const prompt = h.why === 'prompt';
     if (h.from === this.state.data.sessions[chatId]) {
-      log(`router session for ${chatId} is too long, switching to a new session with a summary`);
+      log(`router session for ${chatId} ${prompt ? 'has a changed prompt' : 'is too long'}, switching to a new session with a summary`);
       delete this.state.data.sessions[chatId];
       delete (this.state.data.sessionStats || {})[chatId];
       this.dropProc(chatId);
@@ -634,9 +871,66 @@ export class Router {
     }
     if (this.state.data.sessions[chatId]) { delete this.state.data.handover[chatId]; return ''; }
     const after = (this.state.data.sent?.[chatId] || []).filter((m) => m.at > h.at).map((m) => `${m.who}：${m.text}`).join('\n');
-    return `[系统：这个群之前的对话太长，已经换成新的会话。下面是之前对话的摘要。任务的当前情况以每条输入末尾的【任务状态】为准，owner 的规则见【owner 定下的规则】]\n${h.summary}`
+    const why = prompt ? 'bot 升级等原因让你的提示词或启动参数变了，接着用旧会话要把整段对话按新的提示词重新缓存一遍，很费 token' : '这个群之前的对话太长';
+    return `[系统：${why}，已经换成新的会话。下面是之前对话的摘要。任务的当前情况以每条输入末尾的【任务状态】为准，owner 的规则见【owner 定下的规则】]\n${h.summary}`
       + (after ? `\n\n[写摘要之后主聊天流里又有这些消息]\n${after}` : '')
       + '\n\n[摘要到此为止，下面是这一轮的输入]\n';
+  }
+
+  /**
+   * 会话前缀（launchSpec 的 key：系统提示词全文、工具、可访问目录、权限模式、模型、思考力度等启动参数）和这个会话上次用的不一样了，
+   * 续接就要按新前缀把整段历史重写一遍缓存。旧会话第一轮之后积累的对话（上下文减去第一轮的，第一轮≈固定前缀）超过
+   * rotate.promptChangeMinContext 时返回原因（要换新会话），否则返回 ''：前缀本身换不换会话都要重写，只有对话多了才值得换。
+   * 上次的指纹没记录（改版前的会话）按未知，照常续接；没记第一轮的按 0 算。
+   */
+  promptChangeReason(chatId, spec) {
+    const min = promptChangeMin(this.cfg.router.rotate, ROTATE_DEFAULTS.promptChangeMinContext);
+    const sid = this.state.data.sessions[chatId];
+    const stats = (this.state.data.sessionStats || {})[chatId];
+    if (!min || !sid || !stats || stats.sid !== sid || !stats.fp || stats.fp === spec.key) return '';
+    const talk = (stats.ctx || 0) - (stats.base || 0);
+    if (!(talk > min)) return '';
+    return `session prefix fingerprint ${String(stats.fp).slice(0, 12)} -> ${spec.key.slice(0, 12)}, old session ${sid} ~${stats.ctx} tokens, ~${talk} beyond its first turn (threshold ${min})`;
+  }
+
+  /** 前缀变了且旧会话不小：不续接，写好摘要记进 state.data.handover（why: 'prompt'），接着由 handover() 换新会话并带上摘要。 */
+  async rotateOnPromptChange(chatId, spec) {
+    const sid = this.state.data.sessions[chatId];
+    const h = (this.state.data.handover || {})[chatId];
+    if (h && h.from === sid) return; // 「会话过长」那条路已经备好摘要，这一轮本来就要换
+    const why = this.promptChangeReason(chatId, spec);
+    if (!why) return;
+    log(`router session for ${chatId} will not be resumed: ${why}`);
+    const at = Date.now();
+    const { summary, how } = await this.transcriptSummary(chatId, sid);
+    if (this.state.data.sessions[chatId] !== sid) return; // 期间已经换了会话（/new 等）
+    (this.state.data.handover ||= {})[chatId] = { from: sid, summary: summary.slice(0, 8000), at, why: 'prompt' };
+    this.state.save();
+    log(`session summary ready for ${chatId} (${how}, ${summary.length} chars)`);
+  }
+
+  /**
+   * 不续接旧会话写摘要：从 claude 的会话记录里取旧会话最后一段对话，交给便宜的小模型（rotate.summaryModel）写。
+   * 小模型是全新的一次调用，不带旧会话、不读也不写它的缓存，输入只有最后几万字对话。
+   * 小模型没写成就直接用那段对话的末尾；会话记录也找不到就用主聊天流里最近的消息。返回 { summary, how }。
+   */
+  async transcriptSummary(chatId, sid) {
+    const rc = { ...ROTATE_DEFAULTS, ...(this.cfg.router.rotate || {}) };
+    const file = findTranscript(sid, paths.routerCwd);
+    const dialogue = file ? transcriptTail(file) : '';
+    if (dialogue) {
+      const model = rc.summaryModel || 'haiku';
+      try {
+        // 这一步卡着这一轮的回复，超时不超过 60 秒
+        const out = await runSmall(TRANSCRIPT_SUMMARY_PROMPT, `[下面是旧会话最后一段对话的记录，请据此写交接摘要]\n${dialogue}`, { model, timeoutSec: Math.min(Number(rc.summaryTimeoutSec) || 120, 60) });
+        const s = ((out.match(/<summary>([\s\S]*?)<\/summary>/) || [])[1] || '').trim();
+        if (s) return { summary: s, how: `${model} read the transcript` };
+        log(`transcript summary for ${chatId}: no <summary> in the output`);
+      } catch (e) { log(`transcript summary failed for ${chatId}:`, e.message); }
+      return { summary: `（没能生成摘要。下面是旧会话最后几段对话的原文，可能从中间开始：）\n${dialogue.slice(-6000)}`, how: 'raw transcript tail' };
+    }
+    const recent = (this.state.data.sent?.[chatId] || []).map((m) => `${m.who}：${m.text}`).join('\n');
+    return { summary: `（没能生成摘要，也没找到旧会话的记录。主聊天流里最近的消息：）\n${recent || '（没有记录）'}`, how: 'recent chat messages' };
   }
 
   /** 处理一轮，并把这一轮的耗时分解记进日志。meta：{ at: 输入到达的时间, n: 合并了几条 }。 */
@@ -650,7 +944,7 @@ export class Router {
 
   /**
    * 耗时记录：每轮一行，以 turn-timing 开头，后面是 JSON，长期留在日志里（`botproxy timing` 汇总）。
-   *   waitMs 排队等待；firstMs 交给进程到模型的首个输出（含起进程、读会话）；genMs 生成；askMs 整个模型调用；
+   *   holdMs 用户消息先等一等（router.debounceMs，看还有没有接着发的）；waitMs 排队等待（不含 holdMs）；firstMs 交给进程到模型的首个输出（含起进程、读会话）；genMs 生成；askMs 整个模型调用；
    *   applyMs 执行标签与发送；replyMs 输入到达到第一条回复发出；totalMs 输入到达到这一轮结束。
    */
   logTiming(chatId, input, ctx, meta, t) {
@@ -660,7 +954,7 @@ export class Router {
     const m = t.io;
     log('turn-timing', JSON.stringify({
       chat: chatId, kind: ctx.kind || 'user', n: meta.n || 1, mode: t.failed ? 'failed' : (m.mode || ''),
-      waitMs: t.start - at, firstMs: m.firstMs ?? null, genMs: m.genMs ?? null, askMs: t.askMs, applyMs: Math.max(0, end - t.start - t.askMs),
+      holdMs: meta.holdMs || 0, waitMs: Math.max(0, t.start - at - (meta.holdMs || 0)), firstMs: m.firstMs ?? null, genMs: m.genMs ?? null, askMs: t.askMs, applyMs: Math.max(0, end - t.start - t.askMs),
       replyMs: t.firstSendAt ? t.firstSendAt - at : null, totalMs: end - at, ctx: m.ctxTokens || null, inChars: input.length, outChars: t.out,
     }));
   }
@@ -714,12 +1008,14 @@ export class Router {
     const threadLines = new Map(); // 话题锚点 -> 只进话题的几行
     const toThread = (anchor, line) => { if (anchor) threadLines.set(anchor, [...(threadLines.get(anchor) || []), line]); };
     const homeLines = [];
-    const notice = async (task, text) => {
+    // 确认请求触发的这一轮里问用户的那条通知（和它在话题里的那份）就是在问这个请求：点在上面的表情只算对它的答复
+    const askReq = ctx.kind === 'approval' ? ctx.approvalReq : undefined;
+    const notice = async (task, text, req) => {
       // 主聊天流 @ 用户；记下这条通知属于哪个任务，用户回复它时能对上
       // 咨询群里要拍板的确认 @ 主人，其余 @ 发起这个任务的人
       const mention = consult && ctx.kind === 'approval' ? this.cfg.feishu.allowedOpenIds[0] : (task.owner || ctx.mention);
       const id = await send(`【${task.id} ${task.title}】\n${text}`, { mention });
-      if (id) { (this.state.data.notices ||= {})[id] = task.id; this.state.save(); }
+      if (id) { (this.state.data.notices ||= {})[id] = task.id; if (req) tagSent(this.state.data, id, req); this.state.save(); }
       toThread(task.anchor, text);
     };
     // 一条回复按这一轮的去向发出去。now = 流式提前发（一写完就发）；否则攒到轮次结束和别的内容一起发。
@@ -734,7 +1030,7 @@ export class Router {
         const id = await send(text, { replyTo: ctx.userMsgId, quote: !ctx.userInThread });
         if (id) { (this.state.data.notices ||= {})[id] = ctxTask.id; this.state.save(); }
         toThread(ctxTask.anchor, text);
-      } else await notice(ctxTask, text); // 任务结束、要用户决定的确认
+      } else await notice(ctxTask, text, askReq); // 任务结束、要用户决定的确认
     };
     // 流式：一个 <reply> 写完就立刻发，不等整轮结束；其余标签照旧在轮次结束后执行
     const streamer = this.cfg.router?.streamReplies !== false ? replyStreamer() : null;
@@ -829,6 +1125,11 @@ export class Router {
         log(`dropped <allow req="${d.req}"> from a ${ctx.kind || 'non-owner'} turn: it takes the owner's own answer`);
         continue;
       }
+      // 表情只算对被点的那条消息的答复：不扩散到那条消息没问的确认请求
+      if (ctx.reaction && !reactionCovers(ctx.reaction, d.req, this.workers.approvals?.get?.(d.req)?.taskId, tasksById)) {
+        log(`dropped <${d.allow ? 'allow' : 'deny'} req="${d.req}"> from a reaction turn: the reacted message ${ctx.reaction.msgId} did not ask about it`);
+        continue;
+      }
       const a = this.workers.decide(d.req, d.allow, d.message, chatId);
       if (!a) continue;
       const t = tasksById[a.taskId];
@@ -843,7 +1144,8 @@ export class Router {
     // 这一轮是某个确认请求触发的，router 没有自己决定而是去问用户了：记为「等用户回复」
     if (ctx.approvalReq && reply) this.workers.markAsked(ctx.approvalReq);
     for (const id of cancels) {
-      const line = this.workers.cancel(id, chatId) ? `已取消 ${id}` : `${id} 不在运行，无法取消`;
+      const r = this.workers.cancel(id, chatId);
+      const line = r === 'queued' ? `已取消 ${id}（还在排队，没有开始）` : r ? `已取消 ${id}` : `${id} 不在运行，无法取消`;
       if (ctxTask) toThread(threadOf(id) || ctxTask.anchor, line); else homeLines.push(line);
     }
     // 关闭任务：只有 owner / 副 owner 的用户消息触发的轮次才算数；router 不能在任务事件、查询结果、概况、提问人的轮次里自己关
@@ -879,7 +1181,10 @@ export class Router {
         t.firstSendAt ||= Date.now();
       } catch (e) { await send(`图片没发出去（${m[1]}）：${e.message}`, ctxTask ? {} : homeOpts()); }
     }
-    for (const [anchor, lines] of threadLines) await send(lines.join('\n\n'), { replyTo: anchor });
+    for (const [anchor, lines] of threadLines) {
+      const id = await send(lines.join('\n\n'), { replyTo: anchor });
+      if (id && askReq && anchor === ctxTask?.anchor) tagSent(this.state.data, id, askReq);
+    }
 
     if (ctx.kind === 'digest') {
       if (reply) this.onDigest?.(chatId);
@@ -893,7 +1198,8 @@ export class Router {
     // 合并：交给系统脚本在后台做，这一轮不等结果
     if (merges.length) await this.startMerges(chatId, merges, ctx, homeOpts);
     // 查询结果、合并结果触发的这一轮和任务事件一样不许派任务（prompt 里也写了，这里兜底）：改成问用户
-    if (tasks.length && isFollowUp(ctx)) {
+    // 「任务没有启动」这一轮同样不许重派（否则一直起不来时会来回重试）
+    if (tasks.length && (isFollowUp(ctx) || ctx.kind === 'startfail')) {
       log(`router tried to start ${tasks.length} task(s) from a ${ctx.kind} result; asking the user instead`);
       const what = tasks.map((t) => `「${t.title || t.prompt.slice(0, 40)}」`).join('、');
       await send(`接下来我想派任务：${what}。要做的话说一声。`, ctxTask ? { replyTo: ctxTask.anchor } : homeOpts());
@@ -915,7 +1221,7 @@ export class Router {
     }
     // 解散这个群：只有主人说话的这一轮才算数
     if (/<disband\s*\/?>/.test(outer)) {
-      if (ctx.guest || (consult && !ctx.owner) || ['done', 'approval', 'progress', 'digest', 'lookup', 'merge', 'alert'].includes(ctx.kind)) log('dropped <disband/> from a non-owner turn');
+      if (ctx.guest || (consult && !ctx.owner) || ['done', 'approval', 'progress', 'digest', 'lookup', 'merge', 'alert', 'startfail'].includes(ctx.kind)) log('dropped <disband/> from a non-owner turn');
       else { await this.onDisband?.(chatId); return; }
     }
     if (!tasks.length) return;
@@ -931,7 +1237,7 @@ export class Router {
   /** 没了结的任务把它的起始消息 Pin；同一个话题里既没有任务在跑、也没有待关闭的了才取消。失败不影响任务。 */
   pin(chatId, anchor, on) {
     if (!this.pinner || !anchor) return;
-    if (!on && Object.values(this.state.data.tasks).some((t) => t.anchor === anchor && (t.status === 'running' || isOpen(t)))) return;
+    if (!on && Object.values(this.state.data.tasks).some((t) => t.anchor === anchor && (isActive(t) || isOpen(t)))) return;
     this.pinner(chatId, anchor, on).catch((e) => log('pin failed:', e.message));
   }
 
@@ -950,6 +1256,7 @@ export class Router {
   async startTasks(chatId, tasks, ctx = {}, home = null) {
     const tasksById = this.state.data.tasks;
     const threadOf = (taskId) => tasksById[taskId]?.anchor || null;
+    const failed = []; // 没启动的：轮次结束后作为一条「[任务没有启动 …]」事件交给 router
     for (const t of tasks) {
       let task;
       try {
@@ -959,27 +1266,71 @@ export class Router {
         task = this.workers.start({ chatId, ...t, owner, cwd: t.cwd || this.state.data.bindings[chatId] || '' });
       } catch (e) {
         await this.send(chatId, `✗ 任务「${t.title}」没有启动：${e.message}`, { replyTo: home });
+        failed.push({ title: t.title, reason: e.message });
         continue;
       }
-      const where = `${task.engine} · ${task.mode === 'read' ? '只读' : task.worktree ? `分支 ${task.worktree.branch}` : '直接改'} · ${task.project}`;
+      const queued = task.status === 'queued';
+      const where = this.whereOf(task);
       const prevAnchor = threadOf(t.resume);
+      // 续接时换了新会话（旧会话过大 / 空闲过久）：在开始那条消息里说明原因
+      const fresh = task.freshReason ? `\n${task.freshReason}，已换新会话并带上原任务的指令和上次的结果。` : '';
+      // 超过并发上限：没有启动而是在排队，有名额时自动启动
+      const wait = queued ? `\n⏳ 排队中：${task.queueReason}，前面还有 ${this.workers.queueAhead(task)} 个排队的任务。有名额时自动开始，不要了发 /cancel ${task.id}。` : '';
       if (prevAnchor) {
         // 续接的任务留在原来的话题里
         task.anchor = prevAnchor;
-        await this.send(chatId, `▶ ${task.id} 已开始（接着 ${t.resume}）：${task.title}`, { replyTo: prevAnchor });
+        await this.send(chatId, `${queued ? `⏳ ${task.id} 排队中` : `▶ ${task.id} 已开始`}（接着 ${t.resume}${task.model ? `，${task.model}` : ''}）：${task.title}${fresh}${wait}`, { replyTo: prevAnchor });
+        // 这次续接的新指令也完整发在话题里（太长时由发送那一层按单条上限拆成几条）
+        if (String(t.prompt || '').trim()) await this.send(chatId, `这次交给子代理的指令：\n${t.prompt}`, { replyTo: prevAnchor });
       } else {
         // 新任务：在主聊天流发一条消息，它就是这个任务的话题，之后的进度、确认、结果都回在它下面
-        const id = await this.send(chatId, `▶ ${task.id} ${task.title}（${where}）\n进度和结果在这条消息的话题里。`);
+        const id = await this.send(chatId, `${queued ? '⏳' : '▶'} ${task.id} ${task.title}（${where}）${fresh}${wait}\n进度和结果在这条消息的话题里。`);
         if (id) {
           task.anchor = id;
-          // 先在话题里放一条，话题就建好了（概况里的链接才点得进去），也让用户看到交给子代理的是什么
-          await this.send(chatId, `交给子代理的指令：\n${t.prompt.slice(0, 800)}${t.prompt.length > 800 ? '…' : ''}`, { replyTo: id });
+          // 先在话题里放一条，话题就建好了（概况里的链接才点得进去），也让用户看到交给子代理的是什么。
+          // 完整发出，不截断；超过单条消息上限时由发送那一层（transport.send → chunkText）拆成几条依次发
+          await this.send(chatId, `交给子代理的指令：\n${t.prompt}`, { replyTo: id });
         }
       }
       if (task.anchor) (this.state.data.anchors ||= {})[task.anchor] = task.id;
-      if (task.anchor) this.pin(chatId, task.anchor, true); // 进行中的任务 Pin，关闭后才取消
+      // 进行中（含排队中）的任务 Pin，关闭后才取消；发消息期间就已经启动失败并关闭的不再 Pin
+      if (task.anchor && (isActive(task) || isOpen(task))) this.pin(chatId, task.anchor, true);
       this.state.save();
     }
+    // 不等：这条事件排在当前这一轮后面处理，等它会把自己卡住
+    if (failed.length) this.startFailed(chatId, failed, originOf(ctx));
+  }
+
+  /** 任务的去向，写在开始 / 排队那条消息里。排队中的还没建 worktree，只写是不是改代码。 */
+  whereOf(task) {
+    const how = task.mode === 'read' ? '只读' : task.worktree ? `分支 ${task.worktree.branch}` : task.status === 'queued' ? '改代码' : '直接改';
+    return `${task.engine}${task.model ? ` · ${task.model}` : ''} · ${how} · ${task.project}`;
+  }
+
+  /** 排队的任务有了名额、已经启动：在它的话题里说一声（话题还没建好时发在主聊天流）。router 从【任务状态】看得到。 */
+  queueStarted(task, waitedMs = 0) {
+    const min = Math.max(1, Math.round(waitedMs / 60_000));
+    const fresh = task.freshReason ? `\n${task.freshReason}，已换新会话并带上原任务的指令和上次的结果。` : '';
+    const text = `▶ ${task.id} 排队约 ${min} 分钟后已开始（${this.whereOf(task)}）${fresh}`;
+    return Promise.resolve(this.send(task.chatId, text, task.anchor ? { replyTo: task.anchor } : {})).catch((e) => log(`queue start notice of ${task.id} failed:`, e.message));
+  }
+
+  /**
+   * 任务没有启动成功（排队也排满了、参数不对、目录不存在、建 worktree 失败、进程起不来……）：作为一条系统事件交给 router，
+   * 写明哪个任务、什么原因，由它照实告诉用户。list: [{ id?, title, reason, waitedMs? }]；anchor: 排队后才失败的任务的话题，先在里面记一笔。
+   */
+  async startFailed(chatId, list, ctx = {}, anchor = null) {
+    if (anchor) {
+      for (const f of list) await Promise.resolve(this.send(chatId, `✗ ${f.id} 排队后没有启动：${f.reason}`, { replyTo: anchor })).catch((e) => log('start-failed notice failed:', e.message));
+    }
+    const head = list.length === 1
+      ? `[任务没有启动${list[0].id ? ` id=${list[0].id}` : ''} 标题=「${list[0].title}」${list[0].waitedMs !== undefined ? ` 排队 ${Math.round(list[0].waitedMs / 1000)}s 后启动失败` : ''}]\n原因：${list[0].reason}`
+      : `[任务没有启动 共 ${list.length} 个]\n${list.map((f) => `- ${f.id ? `${f.id} ` : ''}「${f.title}」：${f.reason}`).join('\n')}`;
+    const tail = anchor
+      ? '\n（这个任务排队后到启动时出了错，一点都没做，已经自动关闭；系统已在它的话题里记了一笔。）'
+      : '\n（系统已经在群里发了「✗ 任务「…」没有启动」。这件事一点都没做，也没有排队。）';
+    log(`start failed in chat=${chatId}: ${list.map((f) => `${f.id || f.title}: ${f.reason}`).join('; ')}`);
+    return this.enqueue(chatId, head + tail, { ...ctx, kind: 'startfail' }).catch((e) => log('start-failed event error', e));
   }
 
   /**
@@ -1062,6 +1413,7 @@ export class Router {
       let why = '';
       if (!t || t.chatId !== chatId) why = `找不到任务 ${m.task}。`;
       else if (t.status === 'running') why = `任务 ${m.task} 还在运行，等它结束再合并。`;
+      else if (t.status === 'queued') why = `任务 ${m.task} 还在排队，还没开始，没有可合并的东西。`;
       else if (!t.worktree?.branch) why = `任务 ${m.task} 没有自己的分支（只读任务，或项目不是 git 仓库），没有可合并的东西。`;
       else if ([...this.merging.values()].some((x) => x.rec.task === m.task) || Object.values(this.state.data.merges || {}).some((x) => x.task === m.task)) {
         log(`<merge task="${m.task}"> ignored: already merging`);
@@ -1167,7 +1519,8 @@ export class Router {
     const sec = Math.round((task.endedAt - task.startedAt) / 1000);
     // 跑完不取消 Pin：等关闭（用户确认；只读任务转述后、已取消的任务直接关闭）时才取消
     let close;
-    if (task.closedAt) close = '\n[关闭] 这个任务是用户取消的，已经自动关闭，不用问是否关闭。';
+    if (task.startError && task.closedAt) close = '\n[关闭] 这个任务没有启动成功，什么都没做，已经自动关闭，不用问是否关闭。';
+    else if (task.closedAt) close = '\n[关闭] 这个任务是用户取消的，已经自动关闭，不用问是否关闭。';
     else if (task.mode === 'read') close = '\n[关闭] 只读任务，你转述完会自动关闭，不用问是否关闭。';
     else {
       const left = closeBlockers(task);
@@ -1183,7 +1536,9 @@ export class Router {
       const byUser = n - byRule - byModel;
       if (byModel + byUser) approved = `\n[期间系统按规则自动放行了 ${byRule} 项常规操作，小模型判断后放行了 ${byModel} 项，用户同意了 ${byUser} 项。转述时用一句话提到后两类，并告诉用户发 /approvals ${task.id} 可以看明细]`;
     } else if (n) approved = `\n[期间你代用户允许了 ${n} 项操作。转述时用一句话提到，并告诉用户发 /approvals ${task.id} 可以看明细]`;
-    const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}${approved}${close}`;
+    // 子代理进程根本没起来（找不到命令等）：照实说这件事没开始
+    const never = task.startError ? `\n[没有启动成功] 子代理进程没能启动（${String(task.startError).slice(0, 200)}），这件事一点都没做。照实告诉用户原因，不要说做了什么。` : '';
+    const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}${approved}${never}${close}`;
     return this.enqueue(task.chatId, input, { taskId: task.id, kind: 'done' });
   }
 }

@@ -94,7 +94,9 @@ export class Lobby {
     if (!groups.length) return '（还没有项目群）';
     return groups.map((g) => {
       const running = this.workers.running(g.chatId);
-      const tasks = running.length ? running.map((t) => `${t.id}「${t.title}」`).join('、') : '没有在跑的任务';
+      const queued = this.workers.queued?.(g.chatId) || [];
+      const tasks = (running.length ? running.map((t) => `${t.id}「${t.title}」`).join('、') : '没有在跑的任务')
+        + (queued.length ? `；排队中：${queued.map((t) => `${t.id}「${t.title}」`).join('、')}` : '');
       return `- ${g.name} → ${g.project}：${tasks}`;
     }).join('\n');
   }

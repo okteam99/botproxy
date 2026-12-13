@@ -5,11 +5,13 @@ import { Workers } from './workers.mjs';
 import { Router } from './router.mjs';
 import { Lobby, groupName } from './lobby.mjs';
 import { buildDigest, shouldPost } from './digest.mjs';
+import { recordSent, reactionTarget, reactionText, YES, NO } from './sent.mjs';
 import { runClaude, features } from './router.mjs';
 import { describeApproval } from './router.mjs';
 import { ApprovalGate } from './approval.mjs';
 import { DIGEST_PROMPT } from './observer.mjs';
 import { APPROVAL_REMIND_DEFAULT, dueReminders, markReminded, reminderText } from './remind.mjs';
+import { clipNote } from './parse.mjs';
 
 /** 把传输层（飞书 / 本地终端）、router、子任务接在一起。 */
 export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}) {
@@ -20,14 +22,28 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     if (!opts?.replyTo || !r?.threadId) return;
     const th = ((state.data.threads ||= {})[opts.replyTo] ||= { n: 0 });
     th.threadId = r.threadId;
-    th.n += 1;
+    th.n += r.parts || 1; // 长消息拆成几条发的，按条数算
     th.pos = r.threadPos ?? th.n;
   };
   // 主聊天流里最近说过的话（给判断要不要发概况用）
-  const remember = (chatId, who, text) => {
+  const remember = (chatId, who, text, id) => {
     const list = ((state.data.sent ||= {})[chatId] ||= []);
-    list.push({ at: Date.now(), who, text: String(text).slice(0, 300) });
+    list.push({ at: Date.now(), who, text: clipNote(text, 800), ...(id ? { id } : {}) });
     if (list.length > 12) list.splice(0, list.length - 12);
+  };
+  // 用户撤回（text 为空）或改了一条消息：最近说过的话里跟着去掉 / 换成新内容（会话摘要、概况判断会读这些）
+  const revise = (id, text) => {
+    for (const list of Object.values(state.data.sent || {})) {
+      const i = list.findIndex((m) => m.id === id);
+      if (i < 0) continue;
+      if (text) list[i].text = clipNote(text, 800); else list.splice(i, 1);
+      state.save();
+      return;
+    }
+  };
+  // bot 发出的每条消息都记下来（拆成几条的每一条、话题里的也算）：点在任何一条上的表情都能对回去。随下一次落盘一起保存
+  const keep = (chatId, r, text, opts) => {
+    recordSent(state.data, chatId, r?.msgs || [{ id: r?.id, text }], { thread: opts?.replyTo && !opts.quote ? opts.replyTo : undefined });
   };
   const lastSaid = {}; // 每个会话里 bot 最近一次说话的时间
   const send = async (chatId, text, opts) => {
@@ -35,6 +51,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     lastSaid[chatId] = Date.now();
     if (!opts?.replyTo || opts.quote) remember(chatId, 'bot', text);
     noteThread(opts, r);
+    keep(chatId, r, text, opts);
     return r.id;
   };
   const linkOf = (taskId) => {
@@ -61,7 +78,9 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     log,
   });
   workers.onAutoNotify = (task, note) => router.approvalNotified(task, note);
-  const lobby = new Lobby(cfg, state, workers, transport);
+  const lobby = new Lobby(cfg, state, workers, Object.assign(Object.create(transport), {
+    send: async (chatId, text, opts) => { const r = await transport.send(chatId, text, opts); keep(chatId, r, text, opts); return r; },
+  }));
   lobby.onNeed = (groupId, senderId, need) => { router.enqueue(groupId, `[用户消息]\n${need}`, { senderId, owner: true, relay: true }).catch((e) => log('hand-off error', e.message)); };
   // Pin / 取消 Pin；权限不够时在群里说一次，之后不再尝试
   let pinOff = false;
@@ -82,11 +101,11 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
 
   // 任务概况：进行中 / 等用户确认 / 最近完成
   state.data.digests ||= {};
-  router.sendImage = transport.sendImage ? (chatId, file, opts) => transport.sendImage(chatId, file, opts) : null;
+  router.sendImage = transport.sendImage ? async (chatId, file, opts) => { const r = await transport.sendImage(chatId, file, opts); keep(chatId, r, `〔图片〕${file}`, opts); return r; } : null;
   // 解散当前群：只解散 bot 自己建的群（它是群主），并清掉这个群的绑定与记录
   const disband = async (chatId) => {
-    const running = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && t.status === 'running');
-    if (running.length) { await send(chatId, `群里还有任务在跑：${running.map((t) => t.id).join('、')}。等它们结束或先 /cancel 再解散。`); return; }
+    const running = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && (t.status === 'running' || t.status === 'queued'));
+    if (running.length) { await send(chatId, `群里还有任务在跑或在排队：${running.map((t) => t.id).join('、')}。等它们结束或先 /cancel 再解散。`); return; }
     if (!transport.disbandGroup) { await send(chatId, '当前通道不支持解散群。'); return; }
     try { await transport.disbandGroup(chatId); } catch (e) {
       const msg = e?.response?.data?.msg || e.message;
@@ -105,6 +124,12 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   };
   router.react = (messageId, emoji) => transport.react?.(messageId, emoji);
   router.unreact = (messageId, id) => transport.unreact?.(messageId, id);
+  // 用户消息等待结束时核对：撤回了不处理，改过按新内容（飞书没有编辑事件，撤回事件也可能没订阅）
+  router.peek = transport.messageState ? async (id) => {
+    const st = await transport.messageState(id);
+    if (st?.deleted) revise(id); else if (st?.updated && st.text) revise(id, st.text);
+    return st;
+  } : null;
   router.onDisband = disband;
   // 大总管按 owner 的话指定 / 撤销副 owner：人只能从这条消息 @ 到的人里选
   router.onDeputy = async (chatId, ctx, action, name) => {
@@ -123,15 +148,18 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       since: last?.at || Date.now() - 30 * 60_000,
       linkOf,
       remindAfterMs: (cfg.worker.closeRemindHours ?? 24) * 3600_000,
+      queueAhead: (t) => workers.queueAhead(t),
     });
   };
   // lead：观察员写的、放在概况最前面的一两句话（直接发概况时才有）
   const postDigest = async (chatId, d, opts, lead = '') => {
     const rows = lead ? [[{ text: lead }], [{ text: '' }], ...d.rows] : d.rows;
-    noteThread(opts, await transport.sendPost(chatId, d.title, rows, opts));
+    const r = await transport.sendPost(chatId, d.title, rows, opts);
+    noteThread(opts, r);
+    keep(chatId, r, `${d.title}\n${rows.map((row) => row.map((x) => x.text).join('')).join('\n')}`, opts);
     lastSaid[chatId] = Date.now();
     Object.assign((state.data.digests[chatId] ||= {}), { hash: d.hash, at: Date.now(), posted: Date.now(), running: d.running });
-    remember(chatId, 'bot', `（任务概况）${lead ? lead + ' ' : ''}${d.text.split('\n').slice(1).join(' ')}`.slice(0, 300));
+    remember(chatId, 'bot', `（任务概况）${lead ? lead + ' ' : ''}${d.text.split('\n').slice(1).join(' ')}`);
     state.save();
   };
   // 要不要主动发概况由一个便宜的模型判断：每隔几分钟看一眼当前情况和群里最近说过的话，
@@ -249,7 +277,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       const inThreadForce = /^(force|-f|--force|强制)$/i.test(arg || '');
       const id = arg && !inThreadForce ? arg : threadTask?.id;
       if (!id) {
-        const open = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && t.status !== 'running' && !t.closedAt);
+        const open = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && t.status !== 'running' && t.status !== 'queued' && !t.closedAt);
         await say(open.length ? `待关闭的任务：\n${open.map((t) => `· ${t.id}  ${t.title}`).join('\n')}\n用法：/close 任务号（有没了结的事时会先列出来；仍要关闭用 /close 任务号 force）` : '没有待关闭的任务。用法：/close 任务号');
         return true;
       }
@@ -274,7 +302,8 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       return true;
     }
     if (cmd === '/cancel') {
-      await say(workers.cancel(arg, chatId) ? `已取消 ${arg}` : `${arg || '（未指定）'} 不在运行。`);
+      const r = workers.cancel(arg, chatId);
+      await say(r === 'queued' ? `已取消 ${arg}（还在排队，没有开始）` : r ? `已取消 ${arg}` : `${arg || '（未指定）'} 不在运行，也不在排队。`);
       return true;
     }
     return false;
@@ -308,7 +337,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     state.save();
     await say(remove ? `已撤销。现在的副 owner：${names()}` : `已指定。现在的副 owner：${names()}\n副 owner 可以私聊我、在干活群里派活和确认，和你一样；只是不能指定别人做副 owner。`);
   };
-  const fromGuest = async ({ chatId, chatType, senderId, text, messageId, inThread }) => {
+  const fromGuest = async ({ chatId, chatType, senderId, text, messageId, inThread, userText }) => {
     let groupId = chatId;
     // 回复时引用的那条消息：提问人在群里说的就是他那条；私聊来的问题引用带进咨询群的那一条
     let msgId = messageId;
@@ -319,7 +348,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       if (c.open) {
         // owner 用过 bot 的普通群：群里其他人也可以问（只读）
         const name = (transport.userName && await transport.userName(chatId, senderId).catch(() => '')) || '群成员';
-        await router.enqueue(chatId, `[提问人 ${name}说]\n${text}`, { senderId, guest: true, msgId: messageId, userInThread: inThread });
+        await router.enqueue(chatId, `[提问人 ${name}说]\n${text}`, { senderId, guest: true, msgId: messageId, userInThread: inThread, userText });
         return;
       }
     } else {
@@ -352,7 +381,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       state.save();
       return;
     }
-    await router.enqueue(groupId, `[提问人 ${c.name}说]\n${text}`, { senderId, guest: true, msgId, userInThread: inThread });
+    await router.enqueue(groupId, `[提问人 ${c.name}说]\n${text}`, { senderId, guest: true, msgId, userInThread: inThread, userText });
   };
   const ownerDecides = async (chatId, c, text) => {
     const t = text.trim();
@@ -384,28 +413,42 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     await send(chatId, `已交到「${state.data.groups?.[workChat]?.name || abs}」去做：${title}。进展在那个群里。`);
   };
 
-  // 表情的含义：明确表示同意 / 不同意的直接翻成话，其余把表情名交给 router 自己理解
-  const YES = new Set(['OK', 'THUMBSUP', 'DONE', 'Yes', 'LGTM', 'JIAYI', 'CheckMark', 'Get', 'OnIt', 'MUSCLE', 'APPLAUSE', 'SALUTE']);
-  const NO = new Set(['No', 'ThumbsDown', 'CrossMark', 'ERROR']);
-  const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned, rootId, parentId, messageId, inThread, threadTask, replyToNotice, reaction, quoted, mentions = [] }) => {
+  const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned, rootId, parentId, messageId, inThread, threadTask, replyToNotice, reaction, recalled, quoted, mentions = [] }) => {
+    let reacted; // 这次是表情：被点的消息、它问的确认请求（router 据此只放行那一个）
     try {
-      if (reaction) {
-        // 只认点在「@ 他的通知」或任务起始消息上的表情，等于对那个任务回了一句话
-        const taskId = (state.data.notices || {})[parentId] || (state.data.anchors || {})[parentId];
-        const t = state.data.tasks[taskId];
-        const askChat = (state.data.consultAsk || {})[parentId];
-        if (!t && askChat) {
-          // 点在「某人第一次来问，是否同意」那条消息上
-          if (!YES.has(reaction) && !NO.has(reaction)) return;
-          chatId = askChat; chatType = 'group'; mentioned = true; text = YES.has(reaction) ? '可以' : '不行';
-        }
-        if (!t && !askChat) return;
-        if (t) { chatId = t.chatId; chatType = 'group'; mentioned = true; }
-        if (t) replyToNotice = (state.data.notices || {})[parentId] ? parentId : undefined;
-        if (t && !replyToNotice) rootId = parentId;
-        if (t) text = YES.has(reaction) ? `（点了表情 ${reaction}，表示同意 / 可以）` : NO.has(reaction) ? `（点了表情 ${reaction}，表示不同意 / 不要）` : `（点了表情 ${reaction}）`;
-        log(`reaction ${reaction} on ${parentId} -> task ${taskId}`);
+      if (recalled) {
+        // 用户撤回了一条消息：还在等待或排队、没开始处理的就不处理了（已经在处理或处理完的管不了）
+        revise(messageId);
+        if (!router.recall(messageId)) log(`recall ${messageId}: not waiting in the router (already handled, or not a router message)`);
+        return;
       }
+      if (reaction) {
+        // 点在 bot 发过的任何一条消息上都算：对回那条消息属于的任务 / 会话，等于对它回了一句话，并把那条消息的原文带上
+        const hit = reactionTarget(state.data, parentId);
+        const t = hit?.taskId && state.data.tasks[hit.taskId];
+        // 表情事件里没有会话类型：项目群 / bot 建的群 / 咨询群算群，有私聊入口会话的算私聊，都不是就不猜
+        const kindOf = (id) => (state.data.bindings[id] || (state.data.groups || {})[id] || (state.data.consults || {})[id] ? 'group'
+          : state.data.sessions?.[`lobby:${id}`] ? 'p2p' : '');
+        const why = !hit ? '不是我发的消息，或已经太久不记得了'
+          : hit.via === 'ask' && !YES.has(reaction) && !NO.has(reaction) ? '「是否同意」那条只认同意 / 不同意的表情'
+            : hit.via === 'chat' && !trusted && !isBoss(senderId) ? '不是 owner / 副 owner 点的'
+              : hit.via === 'chat' && !kindOf(hit.chatId) ? `分不清会话 ${hit.chatId} 是群还是私聊` : '';
+        if (why) { log(`dropped reaction ${reaction} on ${parentId} by ${senderId}: ${why}`); return; }
+        mentioned = true;
+        if (hit.via === 'ask') {
+          // 点在「某人第一次来问，是否同意」那条消息上
+          chatId = hit.chatId; chatType = 'group'; text = YES.has(reaction) ? '可以' : '不行';
+        } else {
+          chatId = t ? t.chatId : hit.chatId;
+          chatType = t ? 'group' : kindOf(chatId);
+          if (hit.via === 'notice') replyToNotice = hit.notice;
+          else if (hit.anchor || hit.thread) { rootId = hit.anchor || hit.thread; inThread = Boolean(hit.thread) || hit.via === 'thread'; }
+          text = reactionText(reaction, hit);
+          reacted = { emoji: reaction, msgId: parentId, reqs: hit.reqs, taskId: hit.taskId };
+        }
+        log(`reaction ${reaction} on ${parentId} -> ${hit.via} ${hit.taskId || chatId}`);
+      }
+      const userText = text; // 用户的原话（下面会接上上下文）：router 等待期间消息被改过时按它换成新内容，以 / 开头的不等
       lastActivity = Date.now();
       if (chatType === 'group' && !mentioned) {
         // 没 @ 的群消息只有应用开通了「获取群组中所有消息」才会送到。
@@ -440,7 +483,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
           if (lines.length) text = `${text}\n\n[群里最近的聊天记录，旧 → 新；其中没 @ 你的消息你之前没见过]\n${lines.join('\n').slice(-6000)}`;
         } catch (e) { log('fetch chat history failed:', e?.response?.data?.msg || e.message); }
       }
-      if (!trusted && !isBoss(senderId)) { await fromGuest({ chatId, chatType, senderId, text, messageId, inThread }); return; }
+      if (!trusted && !isBoss(senderId)) { await fromGuest({ chatId, chatType, senderId, text, messageId, inThread, userText }); return; }
       if (mentions.length && !text.startsWith('/')) text = `${text}\n[这条消息里 @ 了：${mentions.map((m) => m.name).join('、')}]`;
       if (/^\/deputy(\s|$)/.test(text)) { await deputyCmd(chatId, trusted ? ownerId : senderId, text, mentions); return; }
       // owner 在一个普通群（没绑定项目的群）里 @ 我：这个群按咨询群对待——群里其他人 @ 我也可以问，只读；要改动走干活群
@@ -481,18 +524,18 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
       if (task) {
         for (const t of Object.values(tasks)) if (t.chatId === chatId && t.anchor === task.anchor) delete t.waiting;
       }
-      if (!inThread) remember(chatId, '用户', text);
+      if (!inThread) remember(chatId, '用户', reacted ? `（点了表情 ${reaction}）` : text, messageId);
       const replyTo = (via === 'thread' ? task?.anchor : null) || (inThread ? rootId : undefined) || undefined;
       if (text.startsWith('/') && await builtin(chatId, text, { replyTo }, task)) return;
       if (task && via === 'notice') {
         // 在话题里留一句，记录保持完整
         const name = (transport.userName && await transport.userName(chatId, senderId).catch(() => '')) || '用户';
-        if (task.anchor) await send(chatId, `收到 ${name} 的回复：${text}`, { replyTo: task.anchor });
-        await router.enqueue(chatId, `[${consult ? '主人' : '用户'}回复了任务 ${task.id}「${task.title}」的通知]\n${text}`, { taskId: task.id, kind: 'notice', msgId: messageId, userMsgId: messageId, userInThread: inThread, senderId, owner: true });
+        if (task.anchor) await send(chatId, reacted ? `收到 ${name} 的表情 ${reaction}` : `收到 ${name} 的回复：${text}`, { replyTo: task.anchor });
+        await router.enqueue(chatId, `[${consult ? '主人' : '用户'}回复了任务 ${task.id}「${task.title}」的通知]\n${text}`, { taskId: task.id, kind: 'notice', msgId: messageId, userMsgId: messageId, userInThread: inThread, senderId, owner: true, userText, reaction: reacted });
       } else if (task) {
-        await router.enqueue(chatId, `[${consult ? '主人' : '用户'}在任务 ${task.id}「${task.title}」的话题里说]\n${text}`, { taskId: task.id, kind: 'thread', msgId: messageId, senderId, owner: true });
+        await router.enqueue(chatId, `[${consult ? '主人' : '用户'}在任务 ${task.id}「${task.title}」的话题里说]\n${text}`, { taskId: task.id, kind: 'thread', msgId: messageId, senderId, owner: true, userText, reaction: reacted });
       }
-      else await router.enqueue(chatId, consult ? `[主人说]\n${text}` : `[用户消息]\n${text}`, { replyTo, senderId, owner: true, msgId: messageId, mentions, realOwner: Boolean(trusted) || senderId === ownerId });
+      else await router.enqueue(chatId, consult ? `[主人说]\n${text}` : `[用户消息]\n${text}`, { replyTo, senderId, owner: true, msgId: messageId, mentions, realOwner: Boolean(trusted) || senderId === ownerId, userText, reaction: reacted });
     } catch (e) {
       log('onMessage error', e);
     }
@@ -517,7 +560,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
   // 交给一个独立的进程去更新并重启，这样重启后跑的是新代码。
   if (selfPath && cfg.autoUpdate.enabled) {
     setInterval(() => {
-      const idle = workers.running().length === 0 && workers.lookups.size === 0 && workers.approvals.size === 0 && !router.busy && Date.now() - lastActivity > 120_000;
+      const idle = workers.running().length === 0 && workers.queued().length === 0 && workers.lookups.size === 0 && workers.approvals.size === 0 && !router.busy && Date.now() - lastActivity > 120_000;
       if (!idle) return;
       const child = spawn(process.execPath, [selfPath, 'update', '--quiet'], { detached: true, stdio: 'ignore' });
       child.on('error', (e) => log('auto-update spawn failed', e.message));
@@ -534,7 +577,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
       try {
         const members = await transport.groupMembers(chatId);
         if (members && members.some(isBoss)) continue;
-        if (Object.values(state.data.tasks).some((t) => t.chatId === chatId && t.status === 'running')) continue;
+        if (Object.values(state.data.tasks).some((t) => t.chatId === chatId && (t.status === 'running' || t.status === 'queued'))) continue;
         if (members) await transport.disbandGroup(chatId).catch((e) => log(`disband ${chatId} failed:`, e?.response?.data?.msg || e.message));
         for (const k of ['bindings', 'groups', 'consults', 'digests', 'sent']) delete (state.data[k] || {})[chatId];
         router.reset(chatId);

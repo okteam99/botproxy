@@ -59,7 +59,7 @@ botproxy 是一个本机常驻进程：飞书长连接收消息 → router（无
    🔴 权限是随版本生效的：之后任何时候补开权限，都要再「创建版本 → 发布」一次，否则不生效。
 4. **拿凭据**：「凭证与基础信息」页有 App ID 和 App Secret。运行 `init`，请用户自己把这两项填进 `~/.config/botproxy/config.json` 的 `feishu.appId` / `feishu.appSecret`，填好告诉你。不要让用户把 Secret 贴进对话；如果已经贴了，由你写进配置文件，不要回显。
 5. **启动**：运行 `start`。这一步要先于下一步：飞书保存「长连接」方式时要求应用已经有在线的连接。
-6. **订阅事件**：「事件与回调」→ 订阅方式选「使用长连接接收事件」→ 添加事件 `im.message.receive_v1` 和 `im.message.reaction.created_v1`（消息被表情回复，可选：有了它，用户点个 OK 表情就算回复）。其中 `im.message.receive_v1`（接收消息）。
+6. **订阅事件**：「事件与回调」→ 订阅方式选「使用长连接接收事件」→ 添加事件 `im.message.receive_v1` 和 `im.message.reaction.created_v1`（消息被表情回复，可选：有了它，用户点个 OK 表情就算回复），也可以加 `im.message.recalled_v1`（消息被撤回，可选：撤回的消息还没处理就不处理）。其中 `im.message.receive_v1`（接收消息）。
 7. **发布**：「版本管理与发布」→ 创建版本 → 发布。企业有审核的话等管理员通过。
 8. **登记本人**：请用户在飞书里搜到这个 bot，随便发一条消息。bot 会回复他的 open_id（`ou_` 开头）。请用户把它发给你，你写进配置的 `feishu.allowedOpenIds`，然后 `restart`。在这之前 bot 不执行任何东西。
 9. **完成**：告诉用户现在私聊 bot，说想处理哪个项目（本机目录或 GitHub 地址），bot 会建好项目群并发群名片，之后在群里说要做什么。
@@ -87,7 +87,11 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
 - 记忆：owner / 副 owner 说的长期要求（「以后都…」「不要再…」「记住…」、会重复遇到的纠正、稳定的事实）bot 会记成规则并告诉你记了什么，之后每次对话和每个任务都带上；一次性的指令不记，提问人的话不记，密钥不记。`/rules` 查看，`/forget 编号` 去掉。
 - owner / 副 owner 用过 bot 的普通群里，他们说的每句话 bot 都看（不用 @），是否与它有关由它判断；别人仍然要 @。
 - 不可逆或对外的操作（删除、push、发布、改生产配置、花钱、对外发消息）一律先问 owner / 副 owner，这条不因为提速而放松：子代理的这类操作由代码里的硬规则直接上报（任何模型都放行不了），推送只在用户明确同意或 owner 的规则写明默认上线时才做。大总管会读绑定项目的 CLAUDE.md / AGENTS.md 并遵守（改了之后下一轮生效）。咨询群和非 owner 的轮次始终只读。
-- 任务要少：一个需求派一个任务（`claude -p`），分工与并行由这个任务用自己的 subagent 完成，机械性的活（跑测试、核对、查找）用 haiku，方案设计、核心实现、审查保持高级模型。任务事件里 router 不会自动再派任务，确实要接着做时先问用户。
+- 任务要少：一个需求派一个任务（`claude -p`），分工与并行由这个任务用自己的 subagent 完成：查找、读代码摸情况、跑测试这类活交给独立上下文的 subagent 并指定 haiku / sonnet，只回报结论和位置；不用 fork（继承整段上下文，很贵）；方案取舍、核心实现、疑难排查、审查才沿用任务自己的模型。任务还被要求看文件先 grep 再按行读、长输出截取、diff 先看 --stat、测试只看失败部分（`worker.tokenTips`）。任务事件里 router 不会自动再派任务，确实要接着做时先问用户。
+- 并发上限与排队：同一项目同时最多跑 `worker.maxPerProject` 个任务（缺省 10），所有项目合计 `worker.maxConcurrent` 个（缺省 50）。超过时新任务不会被拒绝，而是进入排队：群里发「⏳ 任务号 … 排队中：原因，前面还有 N 个」（话题照样建好、照样 Pin），【任务状态】里标 `queued·排队中`，任务概况里多一栏「排队中」；有名额时按先后顺序自动启动（某个项目满了只跳过它的，别的项目照常启动），并在话题里说「▶ 排队约 N 分钟后已开始」。排队中的任务可以 `/cancel <任务号>`（或让 router 取消），取消后直接关闭。排队最多 `worker.maxQueued` 个（缺省 50），bot 重启后还在排队的照样排着。
+- 任务没启动成功（排队也满了、目录不存在、续接的任务找不到、排队后到启动时出错等）：系统在群里说一句「✗ … 没有启动」，同时作为一条「[任务没有启动 …]」事件交给 router，写明哪个任务、什么原因，由 router 照实告诉用户并问要不要重派（那一轮 router 不能自己重派）。子代理进程根本起不来（比如找不到 `claude` 命令）时，任务结束的事件里会写明「没有启动成功」。
+- 任务的模型：只读任务缺省 sonnet、改代码的缺省 opus（`worker.models`），router 只在用户点名或活明显很难（大范围重构、疑难 bug、核心流程改造）时写 `<task model="fable">`。优先级：`<task model>` > `worker.models` 按 mode 的缺省 > `worker.claudeArgs` 里的 `--model` > claude 默认；传给 claude 的 `--model` 只有一个。续接任务不写 model 就沿用上次的模型（中途换模型会让缓存整段失效）。用的模型写在「▶ 开始」那行和 `/status` 的进行中里。codex 任务不受影响。
+- 续接任务前先看旧会话（只对 claude）：旧会话上下文超过 `worker.resumeCheck.maxContextTokens`（缺省 100000，按任务最后一次调用的输入 + 缓存读写算，记在任务上），或离上次结束超过 `maxIdleMin`（缺省 60 分钟，缓存多半已过期），就不接旧会话，而是开新会话，指令前面带上原任务的标题和最初的指令、上一次的指令和结果汇报（每段最多 `carryMaxChars` 字）、分支和 worktree，并说明之前的对话细节要自己看 git log / diff。任务号、话题、Pin、worktree 和分支照旧；「▶ 已开始」那行会说明换会话的原因。旧版本留下的任务没有上下文记录，只看空闲时间。
 - 每个任务在群里有自己的话题：bot 在主聊天流发一条「▶ 任务号 标题」并 Pin（任务关闭后才取消 Pin，子代理跑完时不取消），这个任务的进度和完整记录都回在这条消息的话题里，话题里不 @ 人。需要用户回复或知道的事（任务结束、要他决定的确认、值得知道的提示）发在主聊天流里 @ 他；用户回复这条 @ 消息就等于在话题里回复，bot 会在话题里记一句「收到 xx 的回复：…」。自动 Pin需要应用有 Pin 消息的权限，没有时 bot 会在群里报出缺哪一项。
 - 关闭任务：子代理跑完不等于这件事了结。任务跑完后进入「待关闭」：话题保持 Pin，继续列在 router 看到的任务状态和任务概况里，直到 owner / 副 owner 确认关闭。
   - router 转述结果时会说明还有什么没了结并问是否关闭；用户在任务话题里（或回复任务通知）说「关闭 / 可以了 / 没问题了」，或在通知上点 OK，router 才发出关闭；也可以直接发 `/close <任务号>`（在任务话题里可以不写任务号，`/close` 不带参数列出待关闭的任务）。router 不能自己关：任务事件、查询结果、概况检查、提问人触发的轮次里的关闭一律丢弃。
@@ -110,7 +114,7 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
 - 用户消息优先：同一个群里，用户的消息排在还没开始处理的任务事件前面（`router.userFirst`）；router 处理一轮期间用户连发的几条合成一条输入交给下一轮（`router.coalesce`，每条保留自己的消息编号，回复引用最后一条；提问人和 owner 的消息不会合在一起）。消息仍然先落盘再处理，重启后重放。
 - 回复提前发：router 的输出边生成边解析，每个 `<reply>` 写完就发，其余标签等这一轮结束再执行（`router.streamReplies: false` 退回整轮结束后一起发）。
 - 绑定了项目的群里，开通 `im:message.group_msg` 后不用 @ bot；没开通时飞书只把 @ bot 的消息送过来，不 @ 就没有反应。没绑定项目的群里只响应 @。群内指令：`/status`、`/bind <目录>`、`/unbind`、`/new`、`/cancel <任务号>`、`/close <任务号> [force]`（确认关闭任务）、`/clean <任务号> [force]`、`/approvals <任务号>`（看任务期间放行了哪些操作，按规则放行 / 小模型放行 / 你同意的分开标）。
-- 子任务预先放行的操作在配置的 `worker.claudeArgs` / `worker.codexArgs` 里，工作目录限制在 `worker.workspaceRoot` 之下。用户要求放宽时改这里并 `restart`，改之前说明影响：这个 bot 能在本机执行命令。
+- 子任务预先放行的操作在配置的 `worker.claudeArgs` / `worker.codexArgs` 里，工作目录限制在 `worker.workspaceRoot` 之下。`claudeArgs` 里的 `--model` 只在 `worker.models` 对应的一类为空时才起作用。用户要求放宽时改这里并 `restart`，改之前说明影响：这个 bot 能在本机执行命令。
 - 自动升级可在配置里关：`autoUpdate.enabled: false`。它会自动运行仓库远端的最新代码，所以能向那个仓库推送的人就能控制这台机器上的 bot。
 - 不连飞书的本地验证：`chat`（终端里用「@私聊 文字」「@g1 文字」切换会话）。
 
@@ -125,6 +129,7 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
 | `router.timing` | `true` | 每一轮在日志里记一行 `turn-timing`（排队、首个输出、生成、执行与发送、输入类型），`botproxy timing` 汇总 |
 | `router.streamReplies` | `true` | `<reply>` 写完就发；`false` = 整轮结束后一起发 |
 | `router.userFirst` / `router.coalesce` | `true` | 用户消息优先、连发合并；`false` = 严格按到达顺序、一条一轮 |
+| `router.debounceMs` / `router.debounceMaxMs` | `2000` / `8000` | 用户消息先等 2 秒再交给 router：期间同一个人接着发的合成一轮（每来一条重新计时，从第一条算起最多等 8 秒），撤回的不处理、改过的按新内容。/ 指令、表情、任务事件不等；`0` = 不等。等待期间先把常驻进程起好 |
 | `router.persistent.enabled` | `true` | 每个群一个常驻的 router 进程（省掉每轮起进程、读会话的约 1 秒）。空闲 `idleMin`（10）分钟退出；崩溃、卡住（`stallSec` 120 秒没有输出）、超时会重启并接上原会话；连续失败 `maxFailures`（3）次后这个群退回每轮一个进程，`cooldownMin`（30）分钟后再试。`false` = 每轮一个进程 |
 | `router.rotate.maxContextTokens` | `120000` | 会话上下文超过这个数就写一份摘要、换新会话（会话越长每轮越慢）。`0` = 不换 |
 | `router.merge.enabled` / `router.merge.verify` | `true` / `{}` | `<merge>` 由系统合并；`verify` 是「项目目录 → 验证命令」，非快进合并推送前必须通过 |
@@ -135,3 +140,27 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
 - 系统提示词、绑定项目的 CLAUDE.md / AGENTS.md、owner 的规则变了，下一轮就生效（常驻进程会自动重启；已有的会话也会用上新的提示词）。
 - 用户说「bot 回得慢」时：先 `botproxy timing` 看是排队（waitMs）、起进程（firstMs）还是生成（genMs）慢；排队久多半是任务事件或很长的一轮占着，生成慢可以考虑把 `router.model` 换成更快的模型（换之前告诉用户：措辞和判断会略有变化）。
 - 常驻进程每个活跃的群占约 150 MB 内存，空闲后自动退出。
+
+## 省 token 相关的配置（`~/.config/botproxy/config.json`，改完 `restart`）
+
+花费的大头在任务上（不是 router），而且主要花在最贵的模型和巨大的旧会话上。每一项都能单独退回原来的做法。
+
+| 配置项 | 缺省 | 作用 / 退回旧做法 |
+|---|---|---|
+| `worker.models` | `{"read":"sonnet","write":"opus"}` | 任务按 mode 的缺省模型（只对 claude）。两个都设成 `""` = 不按 mode 选，退回 `claudeArgs` 里的 `--model` 或 claude 默认 |
+| `worker.resumeCheck.maxContextTokens` | `100000` | 续接时旧会话上下文超过这个数就换新会话并带上上次的结果。`0` = 不看大小 |
+| `worker.resumeCheck.maxIdleMin` | `60` | 离上次结束超过这么多分钟就换新会话。`0` = 不看空闲时间；两项都为 `0` = 总是接旧会话（旧做法） |
+| `worker.resumeCheck.carryMaxChars` | `6000` | 换新会话时带过去的指令、结果每段最多多少字 |
+| `worker.tokenTips` | `true` | 附加给任务的分工说明用省 token 的写法（子代理独立上下文 + 便宜模型、少贴整段输出）。`false` = 退回旧的分工说明 |
+
+- 用户说某个任务「变笨了」时：看「▶ 开始」那行用的模型，只读任务是 sonnet；要更强的模型让 router 在任务上写 `model="opus"` 或 `model="fable"`，或把 `worker.models.read` 改掉。续接后「不记得之前的细节」多半是换了新会话（那行会写原因），需要时把阈值调大。
+
+## 并发上限的配置（`~/.config/botproxy/config.json`，改完 `restart`）
+
+| 配置项 | 缺省 | 作用 |
+| --- | --- | --- |
+| `worker.maxPerProject` | `10` | 同一项目（同一个 git 仓库或目录）同时运行的任务数；超过的排队 |
+| `worker.maxConcurrent` | `50` | 所有项目合计同时运行的任务数；超过的排队 |
+| `worker.maxQueued` | `50` | 排队最多几个（所有项目合计）；排满后新任务不启动，告诉 router |
+
+- 旧版本 `init` 生成的配置文件里写着当时的缺省值（`maxConcurrent: 6`、`maxPerProject: 3`），配置文件里的值优先，新缺省值对它不生效。用户想用新的上限时，把这两项改成新值或从配置文件里删掉，再 `restart`（改之前告诉用户：同时跑的任务多了，机器负载和花费都会跟着涨）。

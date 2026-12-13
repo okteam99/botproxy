@@ -14,6 +14,12 @@ export const paths = {
   version: path.join(HOME, 'daemon.version'),
 };
 
+/** 任务按 mode 的缺省模型、续接前检查旧会话的缺省值（配置文件里的 worker.models / worker.resumeCheck 覆盖它们）。 */
+export const MODEL_DEFAULTS = { read: 'sonnet', write: 'opus' };
+export const RESUME_CHECK_DEFAULTS = { maxContextTokens: 100000, maxIdleMin: 60, carryMaxChars: 6000, promptChangeMinContext: 30000 };
+/** router 换会话的缺省值（配置文件里的 router.rotate 覆盖它们）。 */
+export const ROTATE_DEFAULTS = { maxContextTokens: 120000, summaryTimeoutSec: 120, promptChangeMinContext: 30000, summaryModel: 'haiku' };
+
 export const DEFAULT_CONFIG = {
   feishu: {
     domain: 'feishu', // feishu（open.feishu.cn）| lark（open.larksuite.com）
@@ -38,6 +44,10 @@ export const DEFAULT_CONFIG = {
     streamReplies: true, // 一个 <reply> 写完就立刻发给用户，不等整轮结束；false = 整轮结束后再发（并退回旧的进程调用方式）
     userFirst: true, // 用户消息排到还没开始处理的任务事件前面；false = 严格按到达顺序
     coalesce: true, // 正在处理一轮时用户连发的几条，下一轮合成一条输入一起处理；false = 一条一轮
+    // 用户发来消息先等这么久（毫秒）再交给 router：期间同一个人在同一个群里接着发的合成一轮、每来一条重新计时，
+    // 撤回的不处理，改过的按新内容处理。0 = 不等，立即处理。表情回应、/ 指令、任务与系统事件都不等
+    debounceMs: 2000,
+    debounceMaxMs: 8000, // 从第一条算起最多等这么久，一直有新消息也到点就处理
     // 常驻进程：每个群的 router 进程不退出，输入一条条喂进去，省掉每轮起进程和重读会话。
     persistent: {
       enabled: true, // false = 每轮起一个进程（旧做法）
@@ -47,7 +57,9 @@ export const DEFAULT_CONFIG = {
       stallSec: 120, // 一轮里连续这么久没有任何输出按卡死处理（只在大总管不带工具时检查）
     },
     // 会话过长会拖慢每一轮：上下文超过 maxContextTokens 后，后台生成摘要，下一轮换新会话并带上摘要。0 = 不换
-    rotate: { maxContextTokens: 120000, summaryTimeoutSec: 120 },
+    // bot 升级等原因让系统提示词、工具、模型这些会话前缀变了时，续接旧会话要把整段历史按新前缀重写一遍缓存：
+    // 这时旧会话第一轮之后积累的上下文（不算固定前缀）超过 promptChangeMinContext 就不再续接，由 summaryModel（便宜的小模型）读旧会话记录的末尾写摘要，换新会话带上。0 = 不因此换
+    rotate: { ...ROTATE_DEFAULTS },
     // <merge>：由系统脚本把任务分支合并进项目主目录（不经过模型）
     merge: {
       enabled: true, // false = 不认 <merge> 标签，提示词退回「派任务去合并」
@@ -66,12 +78,23 @@ export const DEFAULT_CONFIG = {
     workspaceRoot: '/workspace',
     defaultCwd: '/workspace',
     defaultEngine: 'claude', // claude | codex
-    maxConcurrent: 6,
-    maxPerProject: 3,
+    // 并发上限：全 bot 合计同时运行几个任务、同一项目同时运行几个。超过时任务进入排队，有名额时按先后顺序自动启动
+    maxConcurrent: 50,
+    maxPerProject: 10,
+    maxQueued: 50, // 排队最多几个（全 bot 合计）；排满了新任务不启动，告诉 router
     // 改代码的任务（mode=write）在这里各建一个 git worktree
     worktreeRoot: '/workspace/.botproxy-worktrees',
     timeoutMin: 60,
     resultMaxChars: 6000,
+    // 任务按用途选模型（只对 claude 引擎）。优先级：<task model="…"> > 这里按 mode 的缺省 > claudeArgs 里的 --model > claude 默认。
+    // 空字符串 = 这一类不指定。想退回「所有任务同一个模型」，两个都设成 ''。续接任务没写 model 时沿用上次的模型。
+    models: { ...MODEL_DEFAULTS },
+    // 续接前检查旧会话（只对 claude 引擎）：旧会话上下文超过 maxContextTokens，或离上次结束超过 maxIdleMin 分钟（缓存已过期），
+    // 就不接旧会话，开新会话并带上原任务的指令和上次的结果（最多 carryMaxChars 字）。0 = 不检查这一项；两个都为 0 = 旧做法
+    // promptChangeMinContext：模型或影响提示缓存的启动参数和旧会话上次用的不一样了（续接要整段重写缓存），且旧会话上下文超过这么多时，同样换新会话。0 = 不检查
+    resumeCheck: { ...RESUME_CHECK_DEFAULTS },
+    // 附加给 claude 任务的省 token 做法：子代理用独立上下文和便宜模型、看文件和命令输出只取需要的部分。false = 退回旧的分工说明
+    tokenTips: true,
     // 子任务遇到没有预先放行的操作、且需要用户拍板时交给 router 去问；超过这个时间没有答复按拒绝处理
     approvalTimeoutMin: 30,
     // 子任务的确认请求先过确认处理层，不占 router 的轮次：硬性规则（不可逆 / 对外的一律上报）→ 规则自动放行 → 拿不准的交小模型
