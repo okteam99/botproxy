@@ -7,10 +7,10 @@ import fs from 'node:fs';
 import { parseRouterOutput, slugify, replyStreamer, topLevel } from './parse.mjs';
 import { rulesBlock, applyMemory, MEMORY_PROMPT } from './memory.mjs';
 import { runClaudeStream, ClaudeSession, supportsSnapshotFlag } from './claude-proc.mjs';
+import { usageEnabled } from './usage.mjs';
 import { mergeBranch } from './merge.mjs';
 import { PROGRESS_PROMPT, progressInput, parseProgress } from './observer.mjs';
 import { isOpen, isActive, closeBlockers, isCloseQuestion } from './close.mjs';
-import { usageEnabled } from './usage.mjs';
 
 /** 配置里各项开关的实际取值（缺的按缺省）。提示词和流程都按它分支，关掉某项就退回旧的做法和旧的说法。 */
 export const features = (cfg) => ({
@@ -459,9 +459,9 @@ export class Router {
       dirs += `\n\n【分工】你没有任何工具，只负责和用户交互、编排。以前的对话里你如果自己读过文件、执行过命令、合并过分支，那是旧的做法，现在不成立：要查的一律 <lookup>，要改的一律 <task>${f.merge ? '，合并一律 <merge>' : ''}。`;
     }
     return `\n\n【当前项目】${bound || '（未绑定）'}${dirs}\n\n【任务状态】\n${list.length ? list.map(fmt).join('\n') : '（没有任务）'}`
+      + this.usageBlock(chatId)
       + (looks.length ? `\n\n【后台查询】（正在查，结果出来会以「[查询结果 …]」交给你；同一件事不要重复派）\n${looks.join('\n')}` : '')
       + (pend.length ? `\n\n【待确认】\n${pend.join('\n')}` : '')
-      + this.usageBlock(chatId)
       + '\n\n（提醒：先输出 <reply> 再输出别的标签；每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>；待关闭的任务不要自己关，用户同意后才输出 <close>。）';
   }
 
