@@ -84,6 +84,13 @@ test('查询小兵的 PreToolUse hook：读密钥文件时退出码 2 并说明�
   }
   r = run('not json');
   assert.equal(r.status, 2);
+  // claude 自己判成只读、不来问的 Bash 也过完整的只读判定
+  r = run(ev('Bash', { command: 'rm a.txt' }));
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /不在只读命令的范围内/);
+  // hook 进程起不来 / 报错退出也拦下
+  const broken = h.hooks[0].command.replace(/^'[^']*'/, "'/nonexistent/node'");
+  assert.equal(spawnSync('sh', ['-c', broken], { input: ev('Read', { file_path: `${MAIN}/README.md` }), encoding: 'utf8' }).status, 2);
 });
 
 // ---------- 2. 裸文件名 ----------
@@ -135,6 +142,11 @@ test('jq 真正读 .env 文件、或 jq 可能被换成别的程序时照旧拦'
     'jq . .env', 'jq .env .env', 'jq -r .a .env.local', 'jq -f prog.jq .env', 'jq -n --rawfile x .env "$x"', 'cat .env | jq .',
     'jq() { cat "$1"; }; jq .env', 'function jq { cat "$1"; }; jq .env', 'alias jq=cat; jq .env', 'hash -p /bin/cat jq; jq .env',
     'PATH=/tmp/x:$PATH jq .env', 'cat \\\njq .env', './jq .env', 'jq . ~/.ssh/config.json', 'cat jq .env',
+    // 审查反例：别的改 jq 指向的写法、here-doc 正文、数组字面量、解析失败
+    'declare -n x=PATH; x=/tmp/e:$x; jq .env', 'BASH_ALIASES[jq]=cat; jq .env', 'BASH_CMDS[jq]=/bin/cat; jq .env',
+    'printf -v PATH /tmp/e; jq .env', 'export PATH=/tmp/e:$PATH; jq .env', 'read PATH <<< /tmp/e; jq .env', 'shopt -s expand_aliases; jq .env',
+    'xargs cat <<EOF\njq .env\nEOF', 'xargs cat <<< "jq .env"', 'a=(jq .env); cat ${a[1]}', 'eval "jq .env"', 'source x.sh; jq .env',
+    'jq .env "unclosed', 'jq .env < .env', 'echo x\njq .env', 'echo ${BASH_CMDS[jq]:=/bin/cat}; jq .env', '{ jq .env; }',
   ]);
 });
 

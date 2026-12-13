@@ -7,7 +7,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { READONLY_COMMANDS, sedInfo, awkInfo } from './readonly.mjs';
-import { fileArgs, stripJqFilters, JQ_REDEF } from './file-args.mjs';
+import { fileArgs, stripJqFilters, jqSimple } from './file-args.mjs';
 
 const SEV = { allow: 0, unsure: 1, escalate: 2 };
 const A = (reason = '', write = false) => ({ v: 'allow', reason, write });
@@ -1284,7 +1284,8 @@ export function classifyApproval(tool, input, ctx) {
   const done = (r) => ({ verdict: r.v, reason: String(r.reason || '').slice(0, 400) });
   try {
     if (tool === 'Bash') {
-      c.jqOk = !JQ_REDEF.test(String(i.command ?? '')); // 整条命令里没有把 jq 换成别的程序时，jq 的过滤表达式才不当文件查
+      const cmd = String(i.command ?? '');
+      c.jqOk = jqSimple(cmd, parseShell(cmd)); // 只有简单的命令里，jq 的字段路径过滤表达式（jq .env）才不当文件查
       return done(classifyBash(i.command, c, c.cwd));
     }
     if (SAFE_TOOLS.has(tool)) {

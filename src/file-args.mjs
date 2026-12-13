@@ -84,17 +84,27 @@ const JQ_FLAG = /^(-[cCrjaenSMRs]+|--(raw-output|raw-output0|compact-output|slur
 // 只认字段路径（.env、.config.env、.env.API_KEY）：这种过滤表达式读不了文件（import / include 会读 .json、.jq 文件，不认）
 const JQ_PATH = '\\.[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*';
 const JQ_PATH_RE = new RegExp(`^${JQ_PATH}$`);
-// 命令开头（行首或 ; & | ( 之后，续行的换行不算）的 jq，后面只有不带取值的开关，再跟一个字段路径（可以加引号）
-const RAW_JQ = new RegExp(`(?<=^|[;&|(]|(?<!\\\\)\\n)([ \\t]*jq)((?:[ \\t]+-[\\w-]+)*)[ \\t]+(['"]?)(${JQ_PATH})\\3(?=[ \\t;&|)\\n]|$)`, 'g');
-// 命令里可能把 jq 换成了别的程序（函数、别名、hash -p、改 PATH）：这时 jq 后面的词照旧当文件查
-export const JQ_REDEF = /\(\s*\)|\b(function|alias|hash|enable)\b|\bPATH\+?=/;
+// 命令开头（开头或 ; & | 之后）的 jq，后面只有不带取值的开关，再跟一个字段路径（可以加引号）
+const RAW_JQ = new RegExp(`(?<=^|[;&|])([ \\t]*jq)((?:[ \\t]+-[\\w-]+)*)[ \\t]+(['"]?)(${JQ_PATH})\\3(?=[ \\t;&|]|$)`, 'g');
+
+// 和 jq 连用的普通程序：都不是能改 shell 里 jq 指向的内建命令（alias、hash、declare、export、read、printf -v、source、eval…）
+const JQ_PEERS = new Set(['jq', 'cat', 'echo', 'curl', 'wget', 'gh', 'kubectl', 'docker', 'git', 'cd', 'ls', 'head', 'tail', 'grep', 'egrep',
+  'rg', 'sort', 'uniq', 'wc', 'cut', 'tr', 'sed', 'awk', 'find', 'xargs', 'base64', 'yq', 'true', 'npm']);
+/**
+ * 只有简单的命令才把 jq 的字段路径当过滤表达式：单行、没有 here-doc / 括号 / 命令替换 / ${…}（${BASH_CMDS[jq]:=…} 能改 jq 的指向），
+ * 能解析，每一段的命令名都在上面的清单里（没有赋值、函数、别名、{ } 命令组这类写法）。其余照旧当文件查，只会多问不会漏。
+ * segs：parseShell 的结果。
+ */
+export function jqSimple(raw, { segs, error } = {}) {
+  if (error || !segs?.length || /[\n\r`()]|\$\(|\$\{|<</.test(raw)) return false;
+  return segs.every((s) => s.words.length > 0 && JQ_PEERS.has(s.words[0]) && (s.redirects || []).every((r) => r.op !== '<' && r.target === '/dev/null'));
+}
 
 /**
- * 原文扫描前把 jq 的字段路径过滤表达式换成占位词（jq .env 里的 .env 不是文件）。
- * inQuotes(s, at)：位置 at 是否在引号里——引号里的 jq 不是命令（是 bash -c 的参数等，交给内层判断）。
+ * 原文扫描前把 jq 的字段路径过滤表达式换成占位词（jq .env 里的 .env 不是文件）。只对 jqSimple 的命令调用。
+ * inQuotes(s, at)：位置 at 是否在引号里——引号里的 jq 不是命令。
  */
 export function stripJqFilters(raw, inQuotes) {
-  if (JQ_REDEF.test(raw)) return raw;
   return raw.replace(RAW_JQ, (m, cmd, flags, q, f, at, s) => {
     if (inQuotes(s, at)) return m;
     if (!flags.trim().split(/\s+/).filter(Boolean).every((x) => JQ_FLAG.test(x))) return m;
