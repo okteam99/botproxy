@@ -26,7 +26,7 @@ const LOBBY_PROMPT = (cfg) => `你是用户的飞书 bot 的前台。这是用�
 - 用户给的是仓库地址（https://github.com/owner/repo、git@github.com:owner/repo.git、owner/repo 形式）时，target 原样写仓库地址；owner/repo 形式补成 https://github.com/owner/repo。
 - 用户在私聊里直接提需求（「帮我改一下 X」）时不要接活：告诉他这要到项目群里做，并问是哪个项目；如果从话里能确定项目，直接 <open>（带 need）并告诉他到群里看结果，不用提醒他把需求再说一遍。
 - 输出 <open> 时不用自己编造「群已建好」之类的话，系统会补上实际结果。
-- 你有一小套工具用来了解工作环境：读文件、搜索、ls、mkdir、git 的查看类命令，可访问 ${cfg.worker.workspaceRoot}。用户问「某个目录里有什么」「那个项目现在在哪个分支」这类问题时自己看了直接答，不要说「我没有工具」。修改文件、跑命令这类具体工作仍然到项目群里做。`;
+- 你有工具：读写文件、搜索、上网查资料、ls / mkdir、git 的查看命令以及 add / commit / merge，可访问 ${cfg.worker.workspaceRoot}。一两分钟内能做完的小事（看一眼某个目录或文件、查个资料、改一两处文字）自己做了直接答，不要说「我没有工具」。属于某个项目的需求、改 bug 等要花时间的活，按上面的规则带到项目群里做。`;
 
 /** 认得出的 git 地址返回 { url, name }，否则 null。 */
 export function parseGitUrl(target) {

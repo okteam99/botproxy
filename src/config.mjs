@@ -26,9 +26,13 @@ export const DEFAULT_CONFIG = {
   autoUpdate: { enabled: true, intervalMin: 10 },
   router: {
     model: '', // 空 = claude 默认模型
-    timeoutSec: 180,
-    // 大总管自己能用的工具：看目录和文件、查 git 状态、建目录。改代码、跑命令这类活仍然派任务。空数组 = 不给工具
-    tools: ['Read', 'Glob', 'Grep', 'Bash(ls:*)', 'Bash(mkdir:*)', 'Bash(git status:*)', 'Bash(git log:*)', 'Bash(git diff:*)', 'Bash(git show:*)', 'Bash(git branch:*)', 'Bash(git worktree list:*)'],
+    timeoutSec: 300,
+    // 大总管自己能用的工具：一两分钟内能做完的事它直接做，耗时的活才派任务。空数组 = 不给工具。
+    // 这里没列的操作（rm、push、装依赖等）它做不了，会转成派任务或来问用户
+    tools: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'WebSearch', 'WebFetch',
+      'Bash(ls:*)', 'Bash(cat:*)', 'Bash(rg:*)', 'Bash(grep:*)', 'Bash(find:*)', 'Bash(mkdir:*)',
+      'Bash(git status:*)', 'Bash(git log:*)', 'Bash(git diff:*)', 'Bash(git show:*)', 'Bash(git branch:*)', 'Bash(git worktree list:*)',
+      'Bash(git add:*)', 'Bash(git commit:*)', 'Bash(git merge:*)'],
   },
   worker: {
     // 任务的工作目录必须在这个目录之下

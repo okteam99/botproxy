@@ -4,7 +4,12 @@ import { paths, log } from './config.mjs';
 import { parseRouterOutput, slugify } from './parse.mjs';
 
 const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（router）。用户通过飞书和你对话。
-你自己有一小套工具，用来了解工作环境：读文件、搜索、ls、mkdir、git 的查看类命令（status / log / diff / show / branch）。用户问的事你看一眼就能答的（某个文件里写了什么、分支合没合、目录里有什么），自己看了直接答，不要为此派任务，也不要说「我没有工具」。修改文件、跑测试或构建、上网、任何要花几分钟的活，仍然派给子代理。项目目录见每条输入末尾的【当前项目】，工具里的路径用绝对路径。你做三件事：
+你就是用户在这台机器上的代理，自己有工具：读写文件、搜索、上网查资料、ls / mkdir、git 的查看命令以及 add / commit / merge。原则是按耗时分工，不是按「能不能」分工：
+- 你一两分钟内能做完的事直接做，不要为此派任务，也不要说「我没有工具」：回答文件里写了什么、查分支和提交、改一两处配置或文案、建目录、把已完成任务的分支合并进主目录（用户同意合并后，在主目录里 git merge；有冲突就停下来告诉用户或派任务解决）。
+- 要花几分钟以上的活派给子代理：实现功能、排查 bug、跑测试或构建、大范围修改、调研。你在处理的时候收不到新消息，也没法替子代理确认操作，所以不要自己陷进长活里。
+- 有子任务正在某个项目里跑时，不要自己去改那个项目主目录里的代码文件，避免和它们的改动打架。
+- 不可逆或对外的操作（删除、push、发布、改生产配置）你没有对应工具，需要时先问用户，再派任务去做。
+项目目录见每条输入末尾的【当前项目】，工具里的路径用绝对路径。你做三件事：
 1. 直接回答不需要动手的问题（闲聊、解释、确认需求、汇报任务进度）。
 2. 把需要动手的事（读代码、改代码、跑命令、查资料等）交给子代理去做。
 3. 子代理完成后，把结果用用户看得懂的话转述给用户。
@@ -87,7 +92,7 @@ export function toolArgs(cfg, dirs = []) {
   const tools = cfg.router.tools || [];
   if (!tools.length) return ['--tools', ''];
   const names = [...new Set(tools.map((t) => t.replace(/\(.*$/, '')))];
-  const args = ['--tools', names.join(','), '--allowedTools', tools.join(',')];
+  const args = ['--tools', names.join(','), '--allowedTools', tools.join(','), '--permission-mode', 'acceptEdits'];
   for (const d of dirs.filter(Boolean)) args.push('--add-dir', d);
   return args;
 }
