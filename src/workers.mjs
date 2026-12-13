@@ -8,7 +8,7 @@ import { paths, log, HOME, MODEL_DEFAULTS, RESUME_CHECK_DEFAULTS } from './confi
 const PREVIEW_BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
 import { repoInfo, createWorktree, summarize, removeWorktree } from './worktree.mjs';
 import { LOOKUP_TOOLS, readOnlyViolation } from './readonly.mjs';
-import { isOpen, closeBlockers, migrateClosed } from './close.mjs';
+import { isOpen, isActive, closeBlockers, migrateClosed } from './close.mjs';
 
 const APPROVE_MCP = fileURLToPath(new URL('./approve-mcp.mjs', import.meta.url));
 
@@ -195,11 +195,31 @@ export class Workers {
     return Object.values(this.state.data.tasks).filter((t) => t.status === 'running' && (!chatId || t.chatId === chatId));
   }
 
-  /** 给 router 看的任务：最近 n 个，加上更早但还没了结的（在跑的、待关闭的）。已关闭的随着新任务变多自然淡出。 */
+  /** 排队等名额的任务（全 bot 合计），按进入排队的先后。 */
+  queued(chatId) {
+    return Object.values(this.state.data.tasks).filter((t) => t.status === 'queued' && (!chatId || t.chatId === chatId))
+      .sort((a, b) => (a.queuedAt || 0) - (b.queuedAt || 0));
+  }
+
+  /** 排在它前面的还有几个（全 bot 合计）。 */
+  queueAhead(task) {
+    const i = this.queued().indexOf(task);
+    return i < 0 ? 0 : i;
+  }
+
+  /** 这个项目现在还能不能再启动一个任务：能就返回 ''，不能返回原因（给用户和 router 看）。 */
+  limitReason(projectKey) {
+    const run = this.running();
+    if (run.length >= this.cfg.maxConcurrent) return `所有项目同时运行的任务已达上限 ${this.cfg.maxConcurrent} 个`;
+    if (run.filter((t) => t.projectKey === projectKey).length >= this.cfg.maxPerProject) return `项目 ${projectKey} 同时运行的任务已达上限 ${this.cfg.maxPerProject} 个`;
+    return '';
+  }
+
+  /** 给 router 看的任务：最近 n 个，加上更早但还没了结的（在跑的、排队的、待关闭的）。已关闭的随着新任务变多自然淡出。 */
   recent(chatId, n = 8) {
     const all = Object.values(this.state.data.tasks).filter((t) => t.chatId === chatId);
     const tail = new Set(all.slice(-n));
-    return all.filter((t) => tail.has(t) || t.status === 'running' || isOpen(t)).slice(-(n + 20));
+    return all.filter((t) => tail.has(t) || isActive(t) || isOpen(t)).slice(-(n + 20));
   }
 
   resolveCwd(cwd) {
@@ -210,14 +230,18 @@ export class Workers {
     return abs;
   }
 
-  /** 返回任务记录；参数不合法时抛错。mode: write（默认，git 仓库里会建 worktree）| read（只读，在原目录跑）。 */
-  start({ chatId, prompt, cwd, engine, title, resume, mode, owner, slug, model }) {
-    if (this.running().length >= this.cfg.maxConcurrent) throw new Error(`同时运行的任务已达上限 ${this.cfg.maxConcurrent}`);
+  /**
+   * 返回任务记录；参数不合法时抛错。mode: write（默认，git 仓库里会建 worktree）| read（只读，在原目录跑）。
+   * 超过并发上限（worker.maxConcurrent / maxPerProject）时不启动，而是记为排队（status = queued）返回，
+   * 有名额时由 drainQueue 按先后顺序启动；排队也排满了（worker.maxQueued）才抛错。queued：从排队里启动时传排队的那条记录。
+   */
+  start({ chatId, prompt, cwd, engine, title, resume, mode, owner, slug, model, queued = null }) {
     let prev = null;
     if (resume) {
       prev = this.state.data.tasks[resume];
       if (!prev || prev.chatId !== chatId) throw new Error(`找不到可续接的任务 ${resume}`);
       if (prev.status === 'running') throw new Error(`任务 ${resume} 还在运行`);
+      if (prev.status === 'queued') throw new Error(`任务 ${resume} 还在排队，还没开始`);
       if (!prev.sessionId) throw new Error(`任务 ${resume} 没有可续接的会话`);
     }
     const eng = prev ? prev.engine : (engine || this.cfg.defaultEngine);
@@ -226,13 +250,13 @@ export class Workers {
     const project = prev ? prev.project : this.resolveCwd(cwd);
     const repo = repoInfo(project);
     const projectKey = repo ? repo.root : project;
-    const sameProject = this.running().filter((t) => t.projectKey === projectKey).length;
-    if (sameProject >= this.cfg.maxPerProject) throw new Error(`项目 ${projectKey} 同时运行的任务已达上限 ${this.cfg.maxPerProject}`);
+    const full = queued ? '' : this.limitReason(projectKey);
 
-    // 任务号用 router 起的英文短名（也是分支名）；续接的任务沿用原名加序号
-    const base = prev ? (prev.slug || prev.id) : (slug || `task-${++this.state.data.seq}`);
-    let id = base;
-    for (let i = 2; this.state.data.tasks[id]; i++) id = `${base}-${i}`;
+    // 任务号用 router 起的英文短名（也是分支名）；续接的任务沿用原名加序号。从排队里启动的沿用排队时定下的任务号
+    const base = queued ? queued.slug : prev ? (prev.slug || prev.id) : (slug || `task-${++this.state.data.seq}`);
+    let id = queued ? queued.id : base;
+    if (!queued) for (let i = 2; this.state.data.tasks[id]; i++) id = `${base}-${i}`;
+    if (full) return this.enqueueTask({ id, slug: base, chatId, owner: owner || prev?.owner || '', title, prompt, model, engine: eng, mode: taskMode, project, projectKey, resume }, full);
     let dir = project;
     let worktree = prev?.worktree;
     if (prev) {
@@ -274,7 +298,9 @@ export class Workers {
     prompt += rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || project || dir);
     if (eng === 'claude') prompt += this.cfg.tokenTips === false ? SPLIT_LEGACY : SPLIT_TIPS;
 
-    const task = { id, slug: base, chatId, owner: owner || prev?.owner || '', title, ask, engine: eng, mode: taskMode, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined };
+    // 从排队里启动：沿用排队的那条记录（话题、Pin 都已经挂在它上面）
+    const task = Object.assign(queued || {}, { id, slug: base, chatId, owner: owner || prev?.owner || '', title, ask, engine: eng, mode: taskMode, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined });
+    delete task.pending;
     if (taskModel !== undefined) task.model = taskModel;
     if (freshReason) task.freshReason = freshReason;
     this.state.data.tasks[id] = task;
@@ -303,10 +329,18 @@ export class Workers {
         : ['exec', '--skip-git-repo-check', '--json', '-o', outFile, ...codexArgs, '-'];
     }
 
-    const child = spawn(cmd, args, {
-      cwd: dir, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, MCP_TOOL_TIMEOUT: String((this.cfg.approvalTimeoutMin + 5) * 60_000) },
-    });
+    let child;
+    try {
+      child = spawn(cmd, args, {
+        cwd: dir, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, MCP_TOOL_TIMEOUT: String((this.cfg.approvalTimeoutMin + 5) * 60_000) },
+      });
+    } catch (e) {
+      // 进程当场就起不来：记为没有启动、直接关闭（什么都没做），由调用方告诉 router
+      Object.assign(task, { status: 'failed', endedAt: Date.now(), startError: e.message });
+      this.markClosed(task, 'auto', [], { quiet: true });
+      throw e;
+    }
     this.procs.set(id, child);
     let stdout = '';
     let stderr = '';
@@ -394,15 +428,18 @@ export class Workers {
       else if (task.timedOut) task.status = 'timeout';
       else task.status = code === 0 && !err ? 'done' : 'failed';
       if (task.status !== 'done' && !result) result = err ? String(err.message || err) : stderr.trim();
+      // 子进程没能起来（找不到命令等）：router 转述时要说清楚这件事根本没开始
+      if (err && !task.stepCount && !task.cancelled) task.startError = String(err.message || err);
       const max = this.cfg.resultMaxChars;
       if (result.length > max) result = result.slice(0, max) + `\n…（已截断，共 ${result.length} 字）`;
       if (worktree) result += this.worktreeNote(task);
-      // 用户自己取消的任务不需要再确认，直接关闭
-      if (task.status === 'cancelled') this.markClosed(task, 'auto');
+      // 用户自己取消的任务、进程根本没起来的任务不需要再确认，直接关闭
+      if (task.status === 'cancelled' || task.startError) this.markClosed(task, 'auto');
       fs.writeFileSync(path.join(paths.tasks, `${id}.result.txt`), result);
       this.state.save();
       log(`task ${id} ${task.status} (${eng}, ${Math.round((task.endedAt - task.startedAt) / 1000)}s)`);
       this.onDone(task, result);
+      this.drainQueue(); // 空出一个名额：排队的任务接着启动
     };
     child.on('error', (e) => finish(1, e));
     child.on('close', (code) => finish(code ?? 1));
@@ -410,6 +447,55 @@ export class Workers {
     log(`task ${id} started (${eng}${taskModel ? `, ${taskModel}` : ''}) cwd=${dir} title=${title}`);
     if (freshReason) log(`task ${id} resumes ${prev.id} in a new session: ${freshReason}`);
     return task;
+  }
+
+  /**
+   * 超过并发上限：记一条排队的任务（任务号这时就定下，话题、Pin、取消都按它来），有名额时由 drainQueue 启动。
+   * 启动要用的指令和模型记在 pending 里（落盘，bot 重启后照样排着）。排队也排满了就抛错，由调用方告诉 router。
+   */
+  enqueueTask({ id, slug, chatId, owner, title, prompt, model, engine, mode, project, projectKey, resume }, reason) {
+    const max = this.cfg.maxQueued ?? 50;
+    const waiting = this.queued().length;
+    if (waiting >= max) throw new Error(`${reason}，排队的任务也已满 ${max} 个`);
+    const task = {
+      id, slug, chatId, owner, title, ask: String(prompt).replace(/\s+/g, ' ').slice(0, 600), engine, mode, project, projectKey,
+      status: 'queued', queuedAt: Date.now(), queueReason: reason, resumeOf: resume || undefined, pending: { prompt: String(prompt), model: model || '' },
+    };
+    this.state.data.tasks[id] = task;
+    this.state.save();
+    log(`task ${id} queued (${waiting} ahead): ${reason}`);
+    return task;
+  }
+
+  /** 有名额就按排队先后启动：全 bot 满了就停；某个项目满了只跳过这个项目的，后面别的项目的照常启动。 */
+  drainQueue() {
+    if (this.stopped || this.draining) return;
+    this.draining = true;
+    try {
+      for (const t of this.queued()) {
+        if (this.running().length >= this.cfg.maxConcurrent) break;
+        if (this.limitReason(t.projectKey)) continue;
+        this.launchQueued(t);
+      }
+    } finally { this.draining = false; }
+  }
+
+  /** 启动一个排队的任务；起不来（目录没了、建 worktree 失败、进程起不来……）就记为没有启动并关闭，告诉 router。 */
+  launchQueued(t) {
+    const waitedMs = Date.now() - (t.queuedAt || Date.now());
+    const p = t.pending || {};
+    try {
+      this.start({ chatId: t.chatId, prompt: p.prompt || t.ask || '', cwd: t.project, engine: t.engine, title: t.title, resume: t.resumeOf, mode: t.mode, owner: t.owner, model: p.model, queued: t });
+    } catch (e) {
+      log(`task ${t.id} failed to start from the queue: ${e.message}`);
+      Object.assign(t, { status: 'failed', endedAt: Date.now(), startError: e.message });
+      delete t.pending;
+      this.markClosed(t, 'auto'); // 什么都没做，不用等关闭；Pin 随之取消
+      this.state.save();
+      try { this.onStartFailed?.(t, e.message, waitedMs); } catch (err) { log('start-failed notify error', err.message); }
+      return;
+    }
+    try { this.onQueueStart?.(t, waitedMs); } catch (err) { log('queue-start notify error', err.message); }
   }
 
   /** 续接前看旧会话：上下文太大或离上次结束太久，返回原因（换新会话）；否则返回 ''（照旧接上）。上下文大小没记录的按未知，只看空闲时间。 */
@@ -580,6 +666,7 @@ export class Workers {
     if (t.closedBy === 'resumed') t = this.latestOf(t); // 已经被续接接手：要关的是最新的那一次
     const name = `${t.id}「${t.title}」`;
     if (t.status === 'running') return { closed: false, task: t, message: `${t.id} 还在运行，跑完才能关闭；要停掉它发 /cancel ${t.id}。` };
+    if (t.status === 'queued') return { closed: false, task: t, message: `${t.id} 还在排队，没有开始；不要了发 /cancel ${t.id}。` };
     if (t.closedAt) return { closed: false, task: t, message: `${t.id} 已经关闭。` };
     const blockers = closeBlockers(t);
     if (blockers.length && !(force && (!needAsked || t.closeRefusedAt))) {
@@ -627,9 +714,18 @@ export class Workers {
     return true;
   }
 
+  /** 取消在跑的任务（返回 true）或排队中的任务（返回 'queued'：从排队里拿掉，记为已取消并关闭）；都不是返回 false。 */
   cancel(id, chatId) {
     const t = this.state.data.tasks[id];
-    if (!t || t.chatId !== chatId || t.status !== 'running') return false;
+    if (!t || t.chatId !== chatId) return false;
+    if (t.status === 'queued') {
+      Object.assign(t, { status: 'cancelled', cancelled: true, endedAt: Date.now() });
+      delete t.pending;
+      log(`task ${id} cancelled while queued`);
+      this.markClosed(t, 'auto'); // 没开始，什么都没做：直接关闭，Pin 随之取消
+      return 'queued';
+    }
+    if (t.status !== 'running') return false;
     t.cancelled = true;
     return this.kill(id);
   }

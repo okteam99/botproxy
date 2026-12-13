@@ -9,7 +9,7 @@ import { rulesBlock, applyMemory, MEMORY_PROMPT } from './memory.mjs';
 import { runClaudeStream, ClaudeSession, supportsSnapshotFlag } from './claude-proc.mjs';
 import { mergeBranch } from './merge.mjs';
 import { PROGRESS_PROMPT, progressInput, parseProgress } from './observer.mjs';
-import { isOpen, closeBlockers, isCloseQuestion } from './close.mjs';
+import { isOpen, isActive, closeBlockers, isCloseQuestion } from './close.mjs';
 
 /** 配置里各项开关的实际取值（缺的按缺省）。提示词和流程都按它分支，关掉某项就退回旧的做法和旧的说法。 */
 export const features = (cfg) => ({
@@ -96,6 +96,8 @@ ${MODEL_RULE(cfg)}
 - 要在某个已结束的任务基础上继续（追问、接着改），用 <task resume="fix-login-crash" title="…">后续指令</task>，它会接上那个子代理的会话，不需要 cwd。
 - 派任务的同时一定带一条 <reply> 告诉用户派了什么。互不相关的事可以一次派多个任务。
 - 任务在后台运行，你不用等。每条输入末尾的【任务状态】是当前事实，运行中的任务会列出最近执行的几步；用户问进度就按它回答，不要编造。
+- 排队：同时运行的任务有上限（同一项目 ${cfg.worker.maxPerProject} 个，所有项目合计 ${cfg.worker.maxConcurrent} 个）。超过时新派的任务进入排队：【任务状态】里标「queued·排队中」和前面还有几个，系统会在群里发「⏳ … 排队中」，有名额时按先后顺序自动启动并在它的话题里说一声。排队中的任务已经派出去了，不要重复派；用户问起就照实说在排队、前面还有几个，不要说已经在做；用户不要了就输出 <cancel id="…"/>。
+- 以「[任务没有启动 …]」开头的输入不是用户说的，是系统告诉你刚派的（或排队中的）任务没有启动成功：这件事一点都没做。用 <reply> 照实告诉用户哪个任务没启动、原因是什么，以及接下来可以怎么办（比如等前面的任务结束再派、调整后重派），问他要不要重派；不要说任务在进行。这一轮不许派 <task>。
 - 后台查询：<lookup> 派出一个只读的查询小兵（能读文件、看图片、搜索代码、上网查资料、执行查看类命令，不能改任何东西），它在后台跑，你这一轮立刻结束，不用等它。它不是任务：没有任务号、不开话题；互不相关的几件事可以一次派多个。小兵看不到这段对话，指令必须自带全部背景（哪个项目、相关的文件或关键词、用户原话里的要点）和「查完汇报什么」。cwd 缺省是【当前项目】，没有绑定项目时必须写，且必须在 ${cfg.worker.workspaceRoot} 之下。派出去的同时带一条简短的 <reply> 告诉用户在查（比如「我查一下」）。每条输入末尾的【后台查询】列着正在跑的查询，同一件事不要重复派。
 - 以「[查询结果 …]」开头的输入不是用户说的，是查询小兵的结果：用用户看得懂的话转述给用户（结论和依据，不贴大段原文）；结果不足以回答时可以再派 <lookup> 追查；状态不是 done（failed、timeout、未启动、中断）时照实告诉用户。这一轮不许派 <task>：查下来需要动手改的，在 <reply> 里说明并问用户，他同意后再派。
 - 以「[任务结束 …]」开头的输入不是用户说的，是系统告诉你某个任务的结果：把要点转述给用户（结论、改了什么、有没有失败），需要用户决定的事明确问出来。
@@ -107,7 +109,7 @@ ${f.autoApprove ? APPROVAL_AUTO : APPROVAL_LEGACY}
 - 副 owner：owner 可以指定别人做副 owner，副 owner 说的话和 owner 一样算数（派活、确认都行），只是不能再指定或撤销副 owner。owner 说「把 @某人 设为副 owner」「让 @某人 也能让你干活」这类话时（输入末尾的「[这条消息里 @ 了：…]」是他 @ 的人），输出 <deputy action="add" name="那个人的名字"/>；要撤销用 action="remove"。系统会核对说话的是不是 owner 本人并回复结果，你不用再配 <reply>。没 @ 人时请他 @ 一下。也可以用指令：/deputy @某人、/deputy remove @某人、/deputy 查看。
 ${MEMORY_PROMPT}
 - 任务要少：用户的一个需求派一个任务，不要拆成几个并行任务；需要分工或并行时，在指令里让子代理用它自己的 subagent 完成。只有用户明确提出的、互不相干的几件事才各派一个任务。
-- 不要在任务里再派任务：由任务事件触发的这一轮（任务结束、确认请求、进度检查、任务可能有问题、合并结果）里不许输出 <task>，包括 resume。你认为确实需要接着做一步时，在 <reply> 里说明想做什么并问用户，他同意后（那时是用户消息触发的一轮）再派；用户针对某个任务的回复优先用 <task resume="…"> 接着原任务做，不另开新任务。
+- 不要在任务里再派任务：由任务事件触发的这一轮（任务结束、任务没有启动、确认请求、进度检查、任务可能有问题、合并结果）里不许输出 <task>，包括 resume。你认为确实需要接着做一步时，在 <reply> 里说明想做什么并问用户，他同意后（那时是用户消息触发的一轮）再派；用户针对某个任务的回复优先用 <task resume="…"> 接着原任务做，不另开新任务。
 - 话题与通知：每个任务在群里有自己的话题，话题里是这个任务的完整记录。任务事件（任务结束、需要用户决定的确认）触发的 <reply> 会发在项目群的主聊天流里并 @ 用户，同时抄一份到话题；进度汇报只进话题、不 @。所以这类 <reply> 要让用户不点进话题也能看懂：开头不用重复任务名（系统会加），但要把结论和需要他决定的事写全。以「[用户回复了任务 某任务号 的通知]」或「[用户在任务 某任务号 的话题里说]」开头的输入，是用户针对那个任务说的话：默认说的就是这个任务——回答它的待确认请求，或是追问、让它接着改（用 <task resume="某任务号">，它会留在同一个话题里）。不带这些前缀的用户消息是新的需求或总体问题。收到明显与该任务无关的新需求时，照常派新任务，并在回复里说一声。
 ${f.progressDirect && f.digestDirect ? PROGRESS_DIRECT : PROGRESS_LEGACY}
 ${f.merge ? MERGE_RULE + '\n' : ''}- 连发的消息：以「[用户连发了 N 条消息 …]」开头的输入，是用户在你处理上一轮时连着发的几条，合在一起交给你：通读之后一次回复，后面的话可能是在补充或更正前面的。
@@ -273,6 +275,9 @@ export class Router {
     this.runSmall = runSmall;
     // 任务关闭（用户确认，或只读 / 已取消的自动关闭）后才取消 Pin
     workers.onClosed = (t) => this.pin(t.chatId, t.anchor, false);
+    // 排队的任务有了名额自动启动 / 启动失败
+    workers.onQueueStart = (t, waitedMs) => this.queueStarted(t, waitedMs);
+    workers.onStartFailed = (t, reason, waitedMs) => this.startFailed(t.chatId, [{ id: t.id, title: t.title, reason, waitedMs }], { taskId: t.id }, t.anchor);
   }
 
   /**
@@ -348,6 +353,8 @@ export class Router {
     this.state.save();
     // 上次退出时还在跑、启动时直接关闭的只读任务：把它们的 Pin 取消
     for (const t of this.workers.closedAtStart || []) this.pin(t.chatId, t.anchor, false);
+    // 上次退出时还在排队的任务：现在有名额了，按先后顺序启动（排在退出时才记下的 pendingStarts 前面）
+    this.workers.drainQueue?.();
     for (const p of starts) await this.startTasks(p.chatId, p.tasks, p.ctx, p.home).catch((e) => log('recover start error', e));
     // 旧进程里没查完的后台查询：只读、可以重跑，自动重新派一次；已经重派过还被打断的，改为告诉用户
     for (const rec of Object.values(this.state.data.lookups || {})) {
@@ -412,7 +419,12 @@ export class Router {
 
   statusBlock(chatId) {
     const fmt = (t) => {
-      const sec = Math.round(((t.endedAt || Date.now()) - t.startedAt) / 1000);
+      if (t.status === 'queued') {
+        const wait = Math.round((Date.now() - (t.queuedAt || Date.now())) / 1000);
+        return `- ${t.id} [queued·排队中，前面还有 ${this.workers.queueAhead(t)} 个；${t.queueReason || '超过并发上限'}，有名额时自动启动，不用重派] ${t.mode || 'write'} ${t.engine} ${t.project} 「${t.title}」 已排队 ${wait}s`;
+      }
+      // 没启动就结束的（排队中取消、排队后启动失败）：从进入排队算起
+      const sec = Math.round(((t.endedAt || Date.now()) - (t.startedAt || t.queuedAt || Date.now())) / 1000);
       const steps = t.status === 'running' && t.steps?.length ? `；已执行 ${t.stepCount} 步，最近：${t.steps.join(' → ')}` : '';
       const wt = t.worktree ? ` 分支 ${t.worktree.branch}${t.worktreeRemoved ? '（worktree 已清理）' : ''}` : '';
       // 跑完 ≠ 关闭：待关闭的任务标出来，连同系统查到的未了结的事
@@ -421,7 +433,8 @@ export class Router {
         const left = closeBlockers(t);
         close = `·待关闭（未了结：${left.length ? left.join('；') : '没有'}${t.closeRefusedAt ? `；上次关闭被拦下，清单已发给用户，他仍坚持时用 force="true"` : ''}）`;
       } else if (t.closedAt) close = '·已关闭';
-      return `- ${t.id} [${t.status}${close}] ${t.mode || 'write'} ${t.engine} ${t.project || t.cwd}${wt} 「${t.title}」 ${sec}s${steps}`;
+      const never = t.startError ? `·没有启动：${String(t.startError).slice(0, 120)}` : !t.startedAt ? '·没有启动' : '';
+      return `- ${t.id} [${t.status}${never}${close}] ${t.mode || 'write'} ${t.engine} ${t.project || t.cwd}${wt} 「${t.title}」 ${sec}s${steps}`;
     };
     const list = this.workers.recent(chatId);
     const pend = this.workers.pendingApprovals(chatId).map((a) => `- ${a.req}（任务 ${a.taskId}）${describeApproval(a)}`);
@@ -851,7 +864,8 @@ export class Router {
     // 这一轮是某个确认请求触发的，router 没有自己决定而是去问用户了：记为「等用户回复」
     if (ctx.approvalReq && reply) this.workers.markAsked(ctx.approvalReq);
     for (const id of cancels) {
-      const line = this.workers.cancel(id, chatId) ? `已取消 ${id}` : `${id} 不在运行，无法取消`;
+      const r = this.workers.cancel(id, chatId);
+      const line = r === 'queued' ? `已取消 ${id}（还在排队，没有开始）` : r ? `已取消 ${id}` : `${id} 不在运行，无法取消`;
       if (ctxTask) toThread(threadOf(id) || ctxTask.anchor, line); else homeLines.push(line);
     }
     // 关闭任务：只有 owner / 副 owner 的用户消息触发的轮次才算数；router 不能在任务事件、查询结果、概况、提问人的轮次里自己关
@@ -901,7 +915,8 @@ export class Router {
     // 合并：交给系统脚本在后台做，这一轮不等结果
     if (merges.length) await this.startMerges(chatId, merges, ctx, homeOpts);
     // 查询结果、合并结果触发的这一轮和任务事件一样不许派任务（prompt 里也写了，这里兜底）：改成问用户
-    if (tasks.length && isFollowUp(ctx)) {
+    // 「任务没有启动」这一轮同样不许重派（否则一直起不来时会来回重试）
+    if (tasks.length && (isFollowUp(ctx) || ctx.kind === 'startfail')) {
       log(`router tried to start ${tasks.length} task(s) from a ${ctx.kind} result; asking the user instead`);
       const what = tasks.map((t) => `「${t.title || t.prompt.slice(0, 40)}」`).join('、');
       await send(`接下来我想派任务：${what}。要做的话说一声。`, ctxTask ? { replyTo: ctxTask.anchor } : homeOpts());
@@ -923,7 +938,7 @@ export class Router {
     }
     // 解散这个群：只有主人说话的这一轮才算数
     if (/<disband\s*\/?>/.test(outer)) {
-      if (ctx.guest || (consult && !ctx.owner) || ['done', 'approval', 'progress', 'digest', 'lookup', 'merge', 'alert'].includes(ctx.kind)) log('dropped <disband/> from a non-owner turn');
+      if (ctx.guest || (consult && !ctx.owner) || ['done', 'approval', 'progress', 'digest', 'lookup', 'merge', 'alert', 'startfail'].includes(ctx.kind)) log('dropped <disband/> from a non-owner turn');
       else { await this.onDisband?.(chatId); return; }
     }
     if (!tasks.length) return;
@@ -939,7 +954,7 @@ export class Router {
   /** 没了结的任务把它的起始消息 Pin；同一个话题里既没有任务在跑、也没有待关闭的了才取消。失败不影响任务。 */
   pin(chatId, anchor, on) {
     if (!this.pinner || !anchor) return;
-    if (!on && Object.values(this.state.data.tasks).some((t) => t.anchor === anchor && (t.status === 'running' || isOpen(t)))) return;
+    if (!on && Object.values(this.state.data.tasks).some((t) => t.anchor === anchor && (isActive(t) || isOpen(t)))) return;
     this.pinner(chatId, anchor, on).catch((e) => log('pin failed:', e.message));
   }
 
@@ -958,6 +973,7 @@ export class Router {
   async startTasks(chatId, tasks, ctx = {}, home = null) {
     const tasksById = this.state.data.tasks;
     const threadOf = (taskId) => tasksById[taskId]?.anchor || null;
+    const failed = []; // 没启动的：轮次结束后作为一条「[任务没有启动 …]」事件交给 router
     for (const t of tasks) {
       let task;
       try {
@@ -967,19 +983,23 @@ export class Router {
         task = this.workers.start({ chatId, ...t, owner, cwd: t.cwd || this.state.data.bindings[chatId] || '' });
       } catch (e) {
         await this.send(chatId, `✗ 任务「${t.title}」没有启动：${e.message}`, { replyTo: home });
+        failed.push({ title: t.title, reason: e.message });
         continue;
       }
-      const where = `${task.engine}${task.model ? ` · ${task.model}` : ''} · ${task.mode === 'read' ? '只读' : task.worktree ? `分支 ${task.worktree.branch}` : '直接改'} · ${task.project}`;
+      const queued = task.status === 'queued';
+      const where = this.whereOf(task);
       const prevAnchor = threadOf(t.resume);
       // 续接时换了新会话（旧会话过大 / 空闲过久）：在开始那条消息里说明原因
       const fresh = task.freshReason ? `\n${task.freshReason}，已换新会话并带上原任务的指令和上次的结果。` : '';
+      // 超过并发上限：没有启动而是在排队，有名额时自动启动
+      const wait = queued ? `\n⏳ 排队中：${task.queueReason}，前面还有 ${this.workers.queueAhead(task)} 个排队的任务。有名额时自动开始，不要了发 /cancel ${task.id}。` : '';
       if (prevAnchor) {
         // 续接的任务留在原来的话题里
         task.anchor = prevAnchor;
-        await this.send(chatId, `▶ ${task.id} 已开始（接着 ${t.resume}${task.model ? `，${task.model}` : ''}）：${task.title}${fresh}`, { replyTo: prevAnchor });
+        await this.send(chatId, `${queued ? `⏳ ${task.id} 排队中` : `▶ ${task.id} 已开始`}（接着 ${t.resume}${task.model ? `，${task.model}` : ''}）：${task.title}${fresh}${wait}`, { replyTo: prevAnchor });
       } else {
         // 新任务：在主聊天流发一条消息，它就是这个任务的话题，之后的进度、确认、结果都回在它下面
-        const id = await this.send(chatId, `▶ ${task.id} ${task.title}（${where}）${fresh}\n进度和结果在这条消息的话题里。`);
+        const id = await this.send(chatId, `${queued ? '⏳' : '▶'} ${task.id} ${task.title}（${where}）${fresh}${wait}\n进度和结果在这条消息的话题里。`);
         if (id) {
           task.anchor = id;
           // 先在话题里放一条，话题就建好了（概况里的链接才点得进去），也让用户看到交给子代理的是什么
@@ -987,9 +1007,44 @@ export class Router {
         }
       }
       if (task.anchor) (this.state.data.anchors ||= {})[task.anchor] = task.id;
-      if (task.anchor) this.pin(chatId, task.anchor, true); // 进行中的任务 Pin，关闭后才取消
+      // 进行中（含排队中）的任务 Pin，关闭后才取消；发消息期间就已经启动失败并关闭的不再 Pin
+      if (task.anchor && (isActive(task) || isOpen(task))) this.pin(chatId, task.anchor, true);
       this.state.save();
     }
+    // 不等：这条事件排在当前这一轮后面处理，等它会把自己卡住
+    if (failed.length) this.startFailed(chatId, failed, originOf(ctx));
+  }
+
+  /** 任务的去向，写在开始 / 排队那条消息里。排队中的还没建 worktree，只写是不是改代码。 */
+  whereOf(task) {
+    const how = task.mode === 'read' ? '只读' : task.worktree ? `分支 ${task.worktree.branch}` : task.status === 'queued' ? '改代码' : '直接改';
+    return `${task.engine}${task.model ? ` · ${task.model}` : ''} · ${how} · ${task.project}`;
+  }
+
+  /** 排队的任务有了名额、已经启动：在它的话题里说一声（话题还没建好时发在主聊天流）。router 从【任务状态】看得到。 */
+  queueStarted(task, waitedMs = 0) {
+    const min = Math.max(1, Math.round(waitedMs / 60_000));
+    const fresh = task.freshReason ? `\n${task.freshReason}，已换新会话并带上原任务的指令和上次的结果。` : '';
+    const text = `▶ ${task.id} 排队约 ${min} 分钟后已开始（${this.whereOf(task)}）${fresh}`;
+    return Promise.resolve(this.send(task.chatId, text, task.anchor ? { replyTo: task.anchor } : {})).catch((e) => log(`queue start notice of ${task.id} failed:`, e.message));
+  }
+
+  /**
+   * 任务没有启动成功（排队也排满了、参数不对、目录不存在、建 worktree 失败、进程起不来……）：作为一条系统事件交给 router，
+   * 写明哪个任务、什么原因，由它照实告诉用户。list: [{ id?, title, reason, waitedMs? }]；anchor: 排队后才失败的任务的话题，先在里面记一笔。
+   */
+  async startFailed(chatId, list, ctx = {}, anchor = null) {
+    if (anchor) {
+      for (const f of list) await Promise.resolve(this.send(chatId, `✗ ${f.id} 排队后没有启动：${f.reason}`, { replyTo: anchor })).catch((e) => log('start-failed notice failed:', e.message));
+    }
+    const head = list.length === 1
+      ? `[任务没有启动${list[0].id ? ` id=${list[0].id}` : ''} 标题=「${list[0].title}」${list[0].waitedMs !== undefined ? ` 排队 ${Math.round(list[0].waitedMs / 1000)}s 后启动失败` : ''}]\n原因：${list[0].reason}`
+      : `[任务没有启动 共 ${list.length} 个]\n${list.map((f) => `- ${f.id ? `${f.id} ` : ''}「${f.title}」：${f.reason}`).join('\n')}`;
+    const tail = anchor
+      ? '\n（这个任务排队后到启动时出了错，一点都没做，已经自动关闭；系统已在它的话题里记了一笔。）'
+      : '\n（系统已经在群里发了「✗ 任务「…」没有启动」。这件事一点都没做，也没有排队。）';
+    log(`start failed in chat=${chatId}: ${list.map((f) => `${f.id || f.title}: ${f.reason}`).join('; ')}`);
+    return this.enqueue(chatId, head + tail, { ...ctx, kind: 'startfail' }).catch((e) => log('start-failed event error', e));
   }
 
   /**
@@ -1072,6 +1127,7 @@ export class Router {
       let why = '';
       if (!t || t.chatId !== chatId) why = `找不到任务 ${m.task}。`;
       else if (t.status === 'running') why = `任务 ${m.task} 还在运行，等它结束再合并。`;
+      else if (t.status === 'queued') why = `任务 ${m.task} 还在排队，还没开始，没有可合并的东西。`;
       else if (!t.worktree?.branch) why = `任务 ${m.task} 没有自己的分支（只读任务，或项目不是 git 仓库），没有可合并的东西。`;
       else if ([...this.merging.values()].some((x) => x.rec.task === m.task) || Object.values(this.state.data.merges || {}).some((x) => x.task === m.task)) {
         log(`<merge task="${m.task}"> ignored: already merging`);
@@ -1175,7 +1231,8 @@ export class Router {
     const sec = Math.round((task.endedAt - task.startedAt) / 1000);
     // 跑完不取消 Pin：等关闭（用户确认；只读任务转述后、已取消的任务直接关闭）时才取消
     let close;
-    if (task.closedAt) close = '\n[关闭] 这个任务是用户取消的，已经自动关闭，不用问是否关闭。';
+    if (task.startError && task.closedAt) close = '\n[关闭] 这个任务没有启动成功，什么都没做，已经自动关闭，不用问是否关闭。';
+    else if (task.closedAt) close = '\n[关闭] 这个任务是用户取消的，已经自动关闭，不用问是否关闭。';
     else if (task.mode === 'read') close = '\n[关闭] 只读任务，你转述完会自动关闭，不用问是否关闭。';
     else {
       const left = closeBlockers(task);
@@ -1191,7 +1248,9 @@ export class Router {
       const byUser = n - byRule - byModel;
       if (byModel + byUser) approved = `\n[期间系统按规则自动放行了 ${byRule} 项常规操作，小模型判断后放行了 ${byModel} 项，用户同意了 ${byUser} 项。转述时用一句话提到后两类，并告诉用户发 /approvals ${task.id} 可以看明细]`;
     } else if (n) approved = `\n[期间你代用户允许了 ${n} 项操作。转述时用一句话提到，并告诉用户发 /approvals ${task.id} 可以看明细]`;
-    const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}${approved}${close}`;
+    // 子代理进程根本没起来（找不到命令等）：照实说这件事没开始
+    const never = task.startError ? `\n[没有启动成功] 子代理进程没能启动（${String(task.startError).slice(0, 200)}），这件事一点都没做。照实告诉用户原因，不要说做了什么。` : '';
+    const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}${approved}${never}${close}`;
     return this.enqueue(task.chatId, input, { taskId: task.id, kind: 'done' });
   }
 }

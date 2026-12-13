@@ -4,8 +4,11 @@
 import fs from 'node:fs';
 import { git } from './worktree.mjs';
 
+/** 还没结束：在跑，或在排队等名额（超过并发上限时进入排队，有名额时自动启动）。 */
+export const isActive = (t) => Boolean(t) && (t.status === 'running' || t.status === 'queued');
+
 /** 待关闭：进程已经结束，但还没有关闭。 */
-export const isOpen = (t) => Boolean(t) && t.status !== 'running' && !t.closedAt;
+export const isOpen = (t) => Boolean(t) && !isActive(t) && !t.closedAt;
 
 /**
  * 升级前已经结束的任务一律视为已关闭，只做一次（state.data.closeSince 记下启用的时间）。
@@ -15,7 +18,7 @@ export function migrateClosed(state, now = Date.now()) {
   if (state.data.closeSince) return 0;
   let n = 0;
   for (const t of Object.values(state.data.tasks || {})) {
-    if (t.status === 'running' || t.closedAt) continue;
+    if (isActive(t) || t.closedAt) continue;
     t.closedAt = t.endedAt || now;
     t.closedBy = 'legacy';
     n++;

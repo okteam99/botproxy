@@ -70,8 +70,10 @@ export const DEFAULT_CONFIG = {
     workspaceRoot: '/workspace',
     defaultCwd: '/workspace',
     defaultEngine: 'claude', // claude | codex
-    maxConcurrent: 6,
-    maxPerProject: 3,
+    // 并发上限：全 bot 合计同时运行几个任务、同一项目同时运行几个。超过时任务进入排队，有名额时按先后顺序自动启动
+    maxConcurrent: 50,
+    maxPerProject: 10,
+    maxQueued: 50, // 排队最多几个（全 bot 合计）；排满了新任务不启动，告诉 router
     // 改代码的任务（mode=write）在这里各建一个 git worktree
     worktreeRoot: '/workspace/.botproxy-worktrees',
     timeoutMin: 60,

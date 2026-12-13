@@ -84,8 +84,8 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   router.sendImage = transport.sendImage ? (chatId, file, opts) => transport.sendImage(chatId, file, opts) : null;
   // 解散当前群：只解散 bot 自己建的群（它是群主），并清掉这个群的绑定与记录
   const disband = async (chatId) => {
-    const running = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && t.status === 'running');
-    if (running.length) { await send(chatId, `群里还有任务在跑：${running.map((t) => t.id).join('、')}。等它们结束或先 /cancel 再解散。`); return; }
+    const running = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && (t.status === 'running' || t.status === 'queued'));
+    if (running.length) { await send(chatId, `群里还有任务在跑或在排队：${running.map((t) => t.id).join('、')}。等它们结束或先 /cancel 再解散。`); return; }
     if (!transport.disbandGroup) { await send(chatId, '当前通道不支持解散群。'); return; }
     try { await transport.disbandGroup(chatId); } catch (e) {
       const msg = e?.response?.data?.msg || e.message;
@@ -122,6 +122,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       since: last?.at || Date.now() - 30 * 60_000,
       linkOf,
       remindAfterMs: (cfg.worker.closeRemindHours ?? 24) * 3600_000,
+      queueAhead: (t) => workers.queueAhead(t),
     });
   };
   // lead：观察员写的、放在概况最前面的一两句话（直接发概况时才有）
@@ -229,7 +230,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       const inThreadForce = /^(force|-f|--force|强制)$/i.test(arg || '');
       const id = arg && !inThreadForce ? arg : threadTask?.id;
       if (!id) {
-        const open = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && t.status !== 'running' && !t.closedAt);
+        const open = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && t.status !== 'running' && t.status !== 'queued' && !t.closedAt);
         await say(open.length ? `待关闭的任务：\n${open.map((t) => `· ${t.id}  ${t.title}`).join('\n')}\n用法：/close 任务号（有没了结的事时会先列出来；仍要关闭用 /close 任务号 force）` : '没有待关闭的任务。用法：/close 任务号');
         return true;
       }
@@ -254,7 +255,8 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       return true;
     }
     if (cmd === '/cancel') {
-      await say(workers.cancel(arg, chatId) ? `已取消 ${arg}` : `${arg || '（未指定）'} 不在运行。`);
+      const r = workers.cancel(arg, chatId);
+      await say(r === 'queued' ? `已取消 ${arg}（还在排队，没有开始）` : r ? `已取消 ${arg}` : `${arg || '（未指定）'} 不在运行，也不在排队。`);
       return true;
     }
     return false;
@@ -497,7 +499,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
   // 交给一个独立的进程去更新并重启，这样重启后跑的是新代码。
   if (selfPath && cfg.autoUpdate.enabled) {
     setInterval(() => {
-      const idle = workers.running().length === 0 && workers.lookups.size === 0 && workers.approvals.size === 0 && !router.busy && Date.now() - lastActivity > 120_000;
+      const idle = workers.running().length === 0 && workers.queued().length === 0 && workers.lookups.size === 0 && workers.approvals.size === 0 && !router.busy && Date.now() - lastActivity > 120_000;
       if (!idle) return;
       const child = spawn(process.execPath, [selfPath, 'update', '--quiet'], { detached: true, stdio: 'ignore' });
       child.on('error', (e) => log('auto-update spawn failed', e.message));
@@ -514,7 +516,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
       try {
         const members = await transport.groupMembers(chatId);
         if (members && members.some(isBoss)) continue;
-        if (Object.values(state.data.tasks).some((t) => t.chatId === chatId && t.status === 'running')) continue;
+        if (Object.values(state.data.tasks).some((t) => t.chatId === chatId && (t.status === 'running' || t.status === 'queued'))) continue;
         if (members) await transport.disbandGroup(chatId).catch((e) => log(`disband ${chatId} failed:`, e?.response?.data?.msg || e.message));
         for (const k of ['bindings', 'groups', 'consults', 'digests', 'sent']) delete (state.data[k] || {})[chatId];
         router.reset(chatId);
