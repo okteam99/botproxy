@@ -10,6 +10,7 @@ import { runClaude, features } from './router.mjs';
 import { describeApproval } from './router.mjs';
 import { ApprovalGate } from './approval.mjs';
 import { DIGEST_PROMPT } from './observer.mjs';
+import { clipNote } from './parse.mjs';
 
 /** 把传输层（飞书 / 本地终端）、router、子任务接在一起。 */
 export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}) {
@@ -26,7 +27,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   // 主聊天流里最近说过的话（给判断要不要发概况用）
   const remember = (chatId, who, text) => {
     const list = ((state.data.sent ||= {})[chatId] ||= []);
-    list.push({ at: Date.now(), who, text: String(text).slice(0, 300) });
+    list.push({ at: Date.now(), who, text: clipNote(text, 800) });
     if (list.length > 12) list.splice(0, list.length - 12);
   };
   const lastSaid = {}; // 每个会话里 bot 最近一次说话的时间
@@ -134,7 +135,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     noteThread(opts, await transport.sendPost(chatId, d.title, rows, opts));
     lastSaid[chatId] = Date.now();
     Object.assign((state.data.digests[chatId] ||= {}), { hash: d.hash, at: Date.now(), posted: Date.now(), running: d.running });
-    remember(chatId, 'bot', `（任务概况）${lead ? lead + ' ' : ''}${d.text.split('\n').slice(1).join(' ')}`.slice(0, 300));
+    remember(chatId, 'bot', `（任务概况）${lead ? lead + ' ' : ''}${d.text.split('\n').slice(1).join(' ')}`);
     state.save();
   };
   // 要不要主动发概况由一个便宜的模型判断：每隔几分钟看一眼当前情况和群里最近说过的话，

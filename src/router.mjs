@@ -1028,13 +1028,16 @@ export class Router {
         // 续接的任务留在原来的话题里
         task.anchor = prevAnchor;
         await this.send(chatId, `${queued ? `⏳ ${task.id} 排队中` : `▶ ${task.id} 已开始`}（接着 ${t.resume}${task.model ? `，${task.model}` : ''}）：${task.title}${fresh}${wait}`, { replyTo: prevAnchor });
+        // 这次续接的新指令也完整发在话题里（太长时由发送那一层按单条上限拆成几条）
+        if (String(t.prompt || '').trim()) await this.send(chatId, `这次交给子代理的指令：\n${t.prompt}`, { replyTo: prevAnchor });
       } else {
         // 新任务：在主聊天流发一条消息，它就是这个任务的话题，之后的进度、确认、结果都回在它下面
         const id = await this.send(chatId, `${queued ? '⏳' : '▶'} ${task.id} ${task.title}（${where}）${fresh}${wait}\n进度和结果在这条消息的话题里。`);
         if (id) {
           task.anchor = id;
-          // 先在话题里放一条，话题就建好了（概况里的链接才点得进去），也让用户看到交给子代理的是什么
-          await this.send(chatId, `交给子代理的指令：\n${t.prompt.slice(0, 800)}${t.prompt.length > 800 ? '…' : ''}`, { replyTo: id });
+          // 先在话题里放一条，话题就建好了（概况里的链接才点得进去），也让用户看到交给子代理的是什么。
+          // 完整发出，不截断；超过单条消息上限时由发送那一层（transport.send → chunkText）拆成几条依次发
+          await this.send(chatId, `交给子代理的指令：\n${t.prompt}`, { replyTo: id });
         }
       }
       if (task.anchor) (this.state.data.anchors ||= {})[task.anchor] = task.id;
