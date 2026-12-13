@@ -18,8 +18,8 @@ export function consoleTransport() {
         let text = line.trim();
         const m = text.match(/^@(\S+)\s+([\s\S]+)$/);
         if (m) { current = m[1] === '私聊' ? 'p2p' : m[1]; text = m[2]; }
-        // 「#t2 文字」= 在任务 t2 的话题里说话
-        const th = text.match(/^#(t\d+)\s+([\s\S]+)$/);
+        // 「#任务号 文字」= 在那个任务的话题里说话
+        const th = text.match(/^#(\S+)\s+([\s\S]+)$/);
         if (th) text = th[2];
         if (text) onMessage({ chatId: current, chatType: current === 'p2p' ? 'p2p' : 'group', mentioned: true, threadTask: th ? th[1] : undefined, senderId: 'local', text, trusted: true });
       });

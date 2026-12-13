@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRouterOutput, chunkText } from '../src/parse.mjs';
+import { parseRouterOutput, chunkText, slugify } from '../src/parse.mjs';
 
 test('plain text is a reply', () => {
   assert.deepEqual(parseRouterOutput('你好'), { reply: '你好', tasks: [], cancels: [], decisions: [], bind: undefined });
@@ -14,7 +14,7 @@ test('reply + task + cancel', () => {
 <cancel id="t1"/>`);
   assert.equal(r.reply, '好的');
   assert.equal(r.tasks.length, 2);
-  assert.deepEqual(r.tasks[0], { prompt: '看看 x.rs\n为什么失败', cwd: '/workspace/a', engine: 'codex', title: '查 bug', resume: '', mode: 'write' });
+  assert.deepEqual(r.tasks[0], { prompt: '看看 x.rs\n为什么失败', cwd: '/workspace/a', engine: 'codex', title: '查 bug', resume: '', slug: '', mode: 'write' });
   assert.equal(r.tasks[1].resume, 't2');
   assert.deepEqual(r.cancels, ['t1']);
 });
@@ -49,4 +49,10 @@ test('bind / unbind / mode', () => {
 test('allow with notify', () => {
   const r = parseRouterOutput('<allow req="r4" notify="t2 要全局安装 pnpm"/>');
   assert.deepEqual(r.decisions, [{ req: 'r4', allow: true, message: '', notify: 't2 要全局安装 pnpm' }]);
+});
+
+test('slug', () => {
+  assert.equal(parseRouterOutput('<task slug="Upgrade SuperCLI!" title="x">做</task>').tasks[0].slug, 'upgrade-supercli');
+  assert.equal(slugify('升级'), '');
+  assert.equal(slugify('a'.repeat(40) + '-b').length, 32);
 });

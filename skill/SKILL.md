@@ -67,9 +67,9 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
 
 - 私聊 bot 是前台，不接活：它问用户要处理哪个项目，自动建一个项目群并绑定目录（GitHub 地址会克隆到 `worker.workspaceRoot` 下）。没有 `im:chat` 权限时 bot 会提示手动建群再 `/bind`。
 - 一个 botproxy 管多个项目，每个群有自己的 router 会话。不要为多个项目起多个 botproxy：同一个飞书应用多开会互相抢消息。
-- 改代码的任务在 git 仓库里各自得到一个 worktree（`worker.worktreeRoot` 下）和 `botproxy/…` 分支，主目录不动；没有改动的自动清理，有改动的保留到用户发 `/clean <任务号>`。
-- 每个任务在群里有自己的话题：bot 在主聊天流发一条「▶ t3 …」，这个任务的提示、确认请求和结果都回在这条消息的话题里，需要用户时会 @ 他；用户在话题里回复就是对这个任务说话。主聊天流只用来提新需求和问总体情况。
+- 改代码的任务在 git 仓库里各自得到一个 worktree（`worker.worktreeRoot` 下）和 `botproxy/<任务号>` 分支（任务号是 router 起的英文短名，如 `upgrade-supercli`），主目录不动；没有改动的自动清理，有改动的保留到用户发 `/clean <任务号>`。
+- 每个任务在群里有自己的话题：bot 在主聊天流发一条「▶ 任务号 标题」，这个任务的提示、确认请求和结果都回在这条消息的话题里，需要用户时会 @ 他；用户在话题里回复就是对这个任务说话。主聊天流只用来提新需求和问总体情况。
 - 子代理遇到没有预先放行的操作时交给 router：用户说过的事直接允许（不逐条通知，任务结束时汇总条数），超出范围或不可逆的事转问用户。
-- 绑定了项目的群里，开通 `im:message.group_msg` 后不用 @ bot；没开通时飞书只把 @ bot 的消息送过来，不 @ 就没有反应。没绑定项目的群里只响应 @。群内指令：`/status`、`/bind <目录>`、`/unbind`、`/new`、`/cancel t3`、`/clean t3`、`/approvals t3`（看 router 代用户允许了哪些操作）。
+- 绑定了项目的群里，开通 `im:message.group_msg` 后不用 @ bot；没开通时飞书只把 @ bot 的消息送过来，不 @ 就没有反应。没绑定项目的群里只响应 @。群内指令：`/status`、`/bind <目录>`、`/unbind`、`/new`、`/cancel <任务号>`、`/clean <任务号>`、`/approvals <任务号>`（看 router 代用户允许了哪些操作）。
 - 子任务预先放行的操作在配置的 `worker.claudeArgs` / `worker.codexArgs` 里，工作目录限制在 `worker.workspaceRoot` 之下。用户要求放宽时改这里并 `restart`，改之前说明影响：这个 bot 能在本机执行命令。
 - 不连飞书的本地验证：`chat`（终端里用「@私聊 文字」「@g1 文字」切换会话）。

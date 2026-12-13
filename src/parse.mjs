@@ -1,7 +1,7 @@
 // 解析 router 的输出。router 没有任何工具，它只能用这三种标签表达意图：
 //   <reply>给用户的话</reply>
-//   <task cwd="/abs/path" engine="claude|codex" title="短标题" resume="t3">交给子代理的完整指令</task>
-//   <cancel id="t3"/>
+//   <task cwd="/abs/path" engine="claude|codex" title="短标题" resume="fix-login">交给子代理的完整指令</task>
+//   <cancel id="fix-login"/>
 //   <allow req="r5"/>   <deny req="r5">原因</deny>
 // 没有任何标签时，整段文字当作回复。
 
@@ -9,6 +9,11 @@ function attrs(s) {
   const out = {};
   for (const m of s.matchAll(/([a-zA-Z_-]+)\s*=\s*"([^"]*)"/g)) out[m[1]] = m[2];
   return out;
+}
+
+/** 任务号 / 分支名用的英文短名：小写字母、数字、短横线，最长 32。 */
+export function slugify(v) {
+  return String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32).replace(/-+$/, '');
 }
 
 export function parseRouterOutput(text) {
@@ -34,6 +39,7 @@ export function parseRouterOutput(text) {
       engine: a.engine || '',
       title: a.title || prompt.slice(0, 30),
       resume: a.resume || '',
+      slug: slugify(a.slug),
       mode: a.mode === 'read' ? 'read' : 'write',
     });
   }

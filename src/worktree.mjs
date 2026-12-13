@@ -1,6 +1,5 @@
 // 改代码的任务各用一个 git worktree，互不干扰，也不碰项目主目录里没提交的改动。
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -20,8 +19,15 @@ export function repoInfo(dir) {
 /** 从主目录当前的 HEAD 建一个新分支的 worktree。 */
 export function createWorktree({ repo, rel, worktreeRoot, id, reusePath }) {
   const base = git(repo, 'rev-parse', 'HEAD');
-  const branch = `botproxy/${id}-${randomBytes(2).toString('hex')}`;
-  const wtPath = reusePath || path.join(worktreeRoot, path.basename(repo), `${id}-${branch.slice(-4)}`);
+  // 分支名就是任务号；同名分支或目录已存在（比如状态文件被清过）时加序号
+  const taken = (n) => {
+    try { git(repo, 'show-ref', '--verify', '--quiet', `refs/heads/botproxy/${n}`); return true; } catch { /* 分支不存在 */ }
+    return !reusePath && fs.existsSync(path.join(worktreeRoot, path.basename(repo), n));
+  };
+  let leaf = id;
+  for (let i = 2; taken(leaf); i++) leaf = `${id}-${i}`;
+  const branch = `botproxy/${leaf}`;
+  const wtPath = reusePath || path.join(worktreeRoot, path.basename(repo), leaf);
   fs.mkdirSync(path.dirname(wtPath), { recursive: true });
   git(repo, 'worktree', 'add', '-b', branch, wtPath, base);
   return { repo, path: wtPath, branch, base, runDir: path.join(wtPath, rel || '') };

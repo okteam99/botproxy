@@ -32,6 +32,12 @@ test('two worktrees are isolated from each other and from the main checkout', ()
   const b = createWorktree({ repo, rel: 'sub', worktreeRoot: root, id: 't2' });
   assert.notEqual(a.path, b.path);
   assert.notEqual(a.branch, b.branch);
+  assert.equal(a.branch, 'botproxy/t1');
+  assert.equal(path.basename(a.path), 't1');
+  // 同名任务号再来一次：分支和目录都加序号，不覆盖
+  const a2 = createWorktree({ repo, rel: 'sub', worktreeRoot: root, id: 't1' });
+  assert.equal(a2.branch, 'botproxy/t1-2');
+  assert.equal(path.basename(a2.path), 't1-2');
   assert.ok(a.runDir.endsWith(path.join('sub')));
   fs.writeFileSync(path.join(a.runDir, 'a.txt'), 'from a');
   git(a.path, 'commit', '-qam', 'a');
