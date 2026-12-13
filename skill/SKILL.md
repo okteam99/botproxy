@@ -36,10 +36,10 @@ botproxy 是一个本机常驻进程：飞书长连接收消息 → router（无
 0. **先问用户用的是飞书还是 Lark**（国内版是飞书，国际版是 Lark，两者的应用和账号不通用）。用 Lark 时在 `init` 之后把配置里的 `feishu.domain` 改成 `"lark"`；下面的步骤两边相同，只是网址不同、界面是英文。
 1. **建应用**：打开开发者后台——飞书 https://open.feishu.cn/app ，Lark https://open.larksuite.com/app ——点「创建企业自建应用」（Create Custom App），名称随意（比如「我的 Claude」）。
 2. **开机器人**：进入应用 →「添加应用能力」→ 添加「机器人」。
-3. **开权限**：「权限管理」（Permissions & Scopes）里开通下面七项，缺任何一项都会有功能用不了。页面上有「批量导入」（Batch import）时，把这段 JSON 贴进去一次开完；没有就逐个搜索开通。
+3. **开权限**：「权限管理」（Permissions & Scopes）里开通下面八项，缺任何一项都会有功能用不了。页面上有「批量导入」（Batch import）时，把这段 JSON 贴进去一次开完；没有就逐个搜索开通。
 
    ```json
-   {"scopes":{"tenant":["im:message","im:message:send_as_bot","im:message.p2p_msg:readonly","im:message.group_at_msg:readonly","im:message.group_msg","im:chat","im:message.reactions:read"],"user":[]}}
+   {"scopes":{"tenant":["im:message","im:message:send_as_bot","im:message.p2p_msg:readonly","im:message.group_at_msg:readonly","im:message.group_msg","im:chat","im:message.reactions:read","im:resource"],"user":[]}}
    ```
 
    | 权限 | 没有它会怎样 |
@@ -51,6 +51,7 @@ botproxy 是一个本机常驻进程：飞书长连接收消息 → router（无
    | `im:message.group_msg` | 项目群里每句话都得 @ bot 才有反应（开了就不用 @） |
    | `im:chat` | 不能自动建项目群（bot 会回「Access denied … im:chat」）；也用于读群成员的名字 |
    | `im:message.reactions:read` | 收不到表情回复（点 OK 不算数）；还要在第 6 步订阅 `im.message.reaction.created_v1` |
+   | `im:resource` | bot 发不了图片（做出的 logo、截图只能给路径或预览地址）；接收用户发来的图片和文件不需要它 |
 
    完整清单与事件也写在仓库 README 的「需要的权限与事件」一节，两处保持一致；代码里新用到权限时两处一起更新。
 
@@ -77,6 +78,7 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
 - 只有一个 owner（`feishu.allowedOpenIds` 的第一个）：只有他能私聊派活、用干活群、做决定。干活群里别人说话一律不理，所以不要往干活群拉人。
 - 别人来问问题：私聊 bot 即可，bot 拉一个咨询群（「咨询 · 姓名」，里面是 bot、owner、提问人）并把问题带过去。这个人第一次来时要 owner 在群里回复「可以」或点 OK 才开始处理，之后不用再确认。咨询群只做只读的排查和调研（任务一律只读，大总管也只有读的工具）；涉及改动时大总管向 owner 说明，owner 同意后由它转到对应项目的干活群建任务。`consult.excludeProjects` 列出不让咨询群碰的项目目录名（只拦任务的工作目录，是尽力而为的限制）。
 - 预览规则：要给用户看页面、设计稿、原型、HTML 报告时，不给 localhost 地址（用户在飞书里打不开），而是执行 `node <项目目录>/bin/botproxy.mjs preview <端口|目录|HTML 文件> [分钟]` 生成 Cloudflare 临时隧道地址（`*.trycloudflare.com`）发给用户。有效期默认 15 分钟、最多 120，到时自动关闭；`preview stop` 立即关掉全部。地址谁拿到都能打开，只预览要给用户看的内容。没装 cloudflared 时 Linux 上会自动下载官方二进制到 `~/.config/botproxy/bin/`，macOS 先 `brew install cloudflared`。
+- 图片和文件：用户发来的图片、文件、图文混排会下载到 `~/.config/botproxy/files/`，路径交给大总管，它能直接看图，也会把路径带给子任务。大总管可以把本机图片直接发到群里（需要 `im:resource`）。
 - 任务要少：一个需求派一个任务（`claude -p`），分工与并行由这个任务用自己的 subagent 完成，机械性的活（跑测试、核对、查找）用 haiku，方案设计、核心实现、审查保持高级模型。任务事件里 router 不会自动再派任务，确实要接着做时先问用户。
 - 每个任务在群里有自己的话题：bot 在主聊天流发一条「▶ 任务号 标题」并Pin（任务结束后取消 Pin），这个任务的进度和完整记录都回在这条消息的话题里，话题里不 @ 人。需要用户回复或知道的事（任务结束、要他决定的确认、值得知道的提示）发在主聊天流里 @ 他；用户回复这条 @ 消息就等于在话题里回复，bot 会在话题里记一句「收到 xx 的回复：…」。自动 Pin需要应用有 Pin 消息的权限，没有时 bot 会在群里报出缺哪一项。
 - 任务概况：每隔 `worker.digestMin` 分钟（默认 5），情况和上次看时不同、群里又安静了一会儿的话，由一个便宜的观察员模型（`worker.digestModel`，默认 haiku）看当前任务情况和群里最近说过的话，觉得值得说就提给 router；发不发、说什么由 router 决定，消息也由 router 在主聊天流发。有事等用户超过半小时会再看一次。`/status` 随时可看固定格式的概况（任务号可点进话题）。

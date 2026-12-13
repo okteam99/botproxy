@@ -1,6 +1,11 @@
 import readline from 'node:readline';
 import { chunkText } from './parse.mjs';
-import { log } from './config.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { log, HOME } from './config.mjs';
+
+/** 用户发来的图片和文件存在这里，大总管和子任务按路径读。 */
+export const FILES_DIR = path.join(HOME, 'files');
 
 /** 本地终端：不连飞书，用来验证 router 与子任务。 */
 let groupSeq = 0;
@@ -41,6 +46,7 @@ export function consoleTransport() {
       if (opts.mention) lastMention = id;
       return { id, threadId: opts.replyTo && !opts.quote ? `omt_${opts.replyTo}` : undefined };
     },
+    async sendImage(chatId, file, opts = {}) { console.log(`\n🤖 [${chatId}${opts.replyTo ? ` ↳话题 ${opts.replyTo}` : ''}] 〔图片：${file}〕\n`); return { id: `m${++msgSeq}` }; },
     async renameGroup(chatId, name) { console.log(`\n（群 ${chatId} 改名为「${name}」）\n`); },
     async pin(messageId, on) { console.log(`\n（${on ? '📌 Pin' : '取消 Pin'} ${messageId}）\n`); },
     async userName(chatId, id) { return id === 'guest1' ? '小王' : 'Liam'; },
@@ -59,17 +65,35 @@ export function consoleTransport() {
   };
 }
 
-function extractText(message) {
+/** 取出文字和附件。返回 { text, files: [{ type: 'image' | 'file', key, name }] }；认不出的消息类型返回 null。 */
+function extractContent(message) {
   let content;
   try { content = JSON.parse(message.content); } catch { return null; }
-  if (message.message_type === 'text') return content.text || '';
+  if (message.message_type === 'text') return { text: content.text || '', files: [] };
+  if (message.message_type === 'image') return { text: '', files: [{ type: 'image', key: content.image_key }] };
+  if (message.message_type === 'file') return { text: '', files: [{ type: 'file', key: content.file_key, name: content.file_name }] };
   if (message.message_type === 'post') {
-    // 富文本：取出所有文字段
+    // 富文本：取出所有文字段和图片
     const body = content.content ? content : Object.values(content)[0] || {};
-    const lines = (body.content || []).map((row) => row.map((el) => el.text || el.href || '').join(''));
-    return [body.title, ...lines].filter(Boolean).join('\n');
+    const files = [];
+    const lines = (body.content || []).map((row) => row.map((el) => {
+      if (el.tag === 'img' && el.image_key) { files.push({ type: 'image', key: el.image_key }); return ''; }
+      return el.text || el.href || '';
+    }).join(''));
+    return { text: [body.title, ...lines].filter(Boolean).join('\n'), files };
   }
   return null;
+}
+
+const MAGIC = [['.png', [0x89, 0x50, 0x4e, 0x47]], ['.jpg', [0xff, 0xd8, 0xff]], ['.gif', [0x47, 0x49, 0x46]], ['.webp', [0x52, 0x49, 0x46, 0x46]], ['.pdf', [0x25, 0x50, 0x44, 0x46]]];
+/** 按文件头认出图片类型，给文件补上扩展名（模型按扩展名决定怎么读）。 */
+function withExt(file) {
+  const head = Buffer.alloc(8);
+  const fd = fs.openSync(file, 'r'); fs.readSync(fd, head, 0, 8, 0); fs.closeSync(fd);
+  const hit = MAGIC.find(([, sig]) => sig.every((b, i) => head[i] === b));
+  if (!hit || file.endsWith(hit[0])) return file;
+  fs.renameSync(file, file + hit[0]);
+  return file + hit[0];
 }
 
 /** 飞书长连接：本机主动连出去，不需要公网地址。 */
@@ -108,14 +132,31 @@ export async function feishuTransport(cfg) {
           if (sender?.sender_type !== 'user') return;
           const isGroup = message.chat_type !== 'p2p';
           const mentioned = (message.mentions || []).length > 0;
-          let text = extractText(message);
-          if (text === null) {
-            setImmediate(() => this.send(message.chat_id, '目前只支持文字消息。').catch(() => {}));
+          const got = extractContent(message);
+          if (got === null) {
+            setImmediate(() => this.send(message.chat_id, '这种消息我还看不了：目前支持文字、图片、文件和图文混排。').catch(() => {}));
             return;
           }
-          text = text.replace(/@_user_\d+/g, '').replace(/@_all/g, '').trim();
-          if (!text) return;
-          setImmediate(() => onMessage({
+          let text = got.text.replace(/@_user_\d+/g, '').replace(/@_all/g, '').trim();
+          if (!text && !got.files.length) return;
+          setImmediate(async () => {
+            // 图片和文件先下载到本机，把路径告诉大总管
+            for (const [i, f] of got.files.entries()) {
+              try {
+                fs.mkdirSync(FILES_DIR, { recursive: true });
+                const safe = f.name ? `-${path.basename(f.name).replace(/[^\w.\-\u4e00-\u9fa5]/g, '_').slice(-80)}` : '';
+                let dest = path.join(FILES_DIR, `${message.message_id}-${i}${safe}`);
+                const res = await client.im.v1.messageResource.get({ path: { message_id: message.message_id, file_key: f.key }, params: { type: f.type } });
+                await res.writeFile(dest);
+                dest = withExt(dest);
+                text += `\n[用户发来${f.type === 'image' ? '图片' : '文件'}：${dest}]`;
+              } catch (e) {
+                log('download attachment failed:', e?.response?.data?.msg || e.message);
+                text += `\n[用户发来一${f.type === 'image' ? '张图片' : '个文件'}，但下载失败：${e?.response?.data?.msg || e.message}]`;
+              }
+            }
+            text = text.trim();
+            onMessage({
             chatId: message.chat_id,
             chatType: isGroup ? 'group' : 'p2p',
             mentioned,
@@ -125,7 +166,8 @@ export async function feishuTransport(cfg) {
             inThread: Boolean(message.thread_id),
             senderId: sender.sender_id?.open_id || '',
             text,
-          }));
+            });
+          });
         },
       });
       const ws = new lark.WSClient({ appId, appSecret, domain, loggerLevel: lark.LoggerLevel.info });
@@ -183,6 +225,20 @@ export async function feishuTransport(cfg) {
       return this.send(chatId, `${title}\n${rows.map((row) => row.map((x) => x.text).join('')).join('\n')}`, opts);
     },
     /** Pin / 取消 Pin一条消息。需要应用有 Pin 消息的权限。 */
+    /** 发一张本机的图片。需要应用有上传图片的权限（im:resource）。 */
+    async sendImage(chatId, file, opts = {}) {
+      let key;
+      try {
+        const up = await client.im.v1.image.create({ data: { image_type: 'message', image: fs.createReadStream(file) } });
+        key = up?.image_key || up?.data?.image_key;
+        if (!key) throw new Error('飞书没有返回图片编号');
+      } catch (e) {
+        const msg = e?.response?.data?.msg || e.message;
+        log('upload image failed:', msg);
+        throw new Error(/scope|permission|Access denied/i.test(msg) ? `应用缺少上传图片的权限（im:resource），开通并发布新版本后再试。${msg}` : msg);
+      }
+      return this.deliver(chatId, 'image', JSON.stringify({ image_key: key }), opts.replyTo, opts.quote);
+    },
     async renameGroup(chatId, name) {
       await client.im.v1.chat.update({ path: { chat_id: chatId }, data: { name } });
     },

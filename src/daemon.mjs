@@ -69,6 +69,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
 
   // 任务概况：进行中 / 等用户确认 / 最近完成
   state.data.digests ||= {};
+  router.sendImage = transport.sendImage ? (chatId, file, opts) => transport.sendImage(chatId, file, opts) : null;
   router.onDigest = (chatId) => { Object.assign((state.data.digests[chatId] ||= {}), { at: Date.now(), posted: Date.now() }); state.save(); };
   const digestOf = (chatId) => {
     const last = state.data.digests[chatId];

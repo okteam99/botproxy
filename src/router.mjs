@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { paths, log } from './config.mjs';
+import { paths, log, HOME } from './config.mjs';
+const FILES_DIR = `${HOME}/files`;
 import path from 'node:path';
 import { parseRouterOutput, slugify } from './parse.mjs';
 
@@ -45,6 +46,7 @@ const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（r
   · 【待确认】里列着还没答复的请求，别忘了它们；用户说「同意 / 可以 / 不行」时对应到那里的请求。
 - 子代理的结果如果是在向用户提问：把问题转给用户，等他回答，不要自己替他续派。
 - 预览：要给用户看页面、设计稿、原型时，子代理会执行「node …/botproxy.mjs preview <端口或目录>」生成一个 15 分钟有效的临时公网地址。这是规定动作，它来请求确认时直接放行（暴露的明显是含密钥或内部数据的目录、或有效期被加到很长时除外，那种先问用户）。转述结果时把预览地址和有效期原样告诉用户，不要给 localhost 地址；地址过期后用户还想看，就续接任务让它重新生成。
+- 图片和文件：用户发来的图片、文件会下载到本机，输入里以「[用户发来图片：路径]」「[用户发来文件：路径]」给出。你可以用 Read 直接看图；派任务或续接任务时把路径原样写进指令，子代理能读到。要把本机的一张图片发给用户看（任务产出的 logo、截图、图表），输出 <image path="图片的绝对路径"/>，系统会把图发到群里；可以多张，配一句 <reply> 说明每张是什么。发图比给预览地址更直接，产出本身是图片时优先发图。
 - 任务要少：用户的一个需求派一个任务，不要拆成几个并行任务；需要分工或并行时，在指令里让子代理用它自己的 subagent 完成。只有用户明确提出的、互不相干的几件事才各派一个任务。
 - 不要在任务里再派任务：由任务事件触发的这一轮（任务结束、确认请求、进度检查）里不许输出 <task>，包括 resume。你认为确实需要接着做一步时，在 <reply> 里说明想做什么并问用户，他同意后（那时是用户消息触发的一轮）再派；用户针对某个任务的回复优先用 <task resume="…"> 接着原任务做，不另开新任务。
 - 话题与通知：每个任务在群里有自己的话题，话题里是这个任务的完整记录。任务事件（任务结束、需要用户决定的确认）触发的 <reply> 会发在项目群的主聊天流里并 @ 用户，同时抄一份到话题；进度汇报只进话题、不 @。所以这类 <reply> 要让用户不点进话题也能看懂：开头不用重复任务名（系统会加），但要把结论和需要他决定的事写全。以「[用户回复了任务 某任务号 的通知]」或「[用户在任务 某任务号 的话题里说]」开头的输入，是用户针对那个任务说的话：默认说的就是这个任务——回答它的待确认请求，或是追问、让它接着改（用 <task resume="某任务号">，它会留在同一个话题里）。不带这些前缀的用户消息是新的需求或总体问题。收到明显与该任务无关的新需求时，照常派新任务，并在回复里说一声。
@@ -225,7 +227,7 @@ export class Router {
   async ask(chatId, input) {
     const consult = this.isConsult(chatId);
     const base = ['-p', '--output-format', 'json',
-      ...(consult ? toolArgs(this.cfg, [this.cfg.worker.workspaceRoot], CONSULT_TOOLS) : toolArgs(this.cfg, [this.state.data.bindings[chatId], this.cfg.worker.worktreeRoot])),
+      ...(consult ? toolArgs(this.cfg, [this.cfg.worker.workspaceRoot, FILES_DIR], CONSULT_TOOLS) : toolArgs(this.cfg, [this.state.data.bindings[chatId], this.cfg.worker.worktreeRoot, FILES_DIR])),
       '--strict-mcp-config', '--setting-sources', '',
       '--system-prompt', SYSTEM_PROMPT(this.cfg) + (consult ? CONSULT_PROMPT(this.cfg) : '')];
     if (this.cfg.router.model) base.push('--model', this.cfg.router.model);
@@ -332,6 +334,13 @@ export class Router {
       if (ctxTask) toThread(threadOf(id) || ctxTask.anchor, line); else homeLines.push(line);
     }
     if (homeLines.length) await this.send(chatId, homeLines.join('\n\n'), { replyTo: home });
+    // 发图：<image path="绝对路径"/>。任务相关的发在主聊天流（和通知在一起），其余跟着回复走
+    for (const m of raw.matchAll(/<image\b[^>]*\bpath\s*=\s*"([^"]+)"[^>]*\/?>/g)) {
+      try {
+        if (!this.sendImage) throw new Error('当前通道不支持发图片');
+        await this.sendImage(chatId, m[1], { replyTo: ctxTask ? undefined : home });
+      } catch (e) { await this.send(chatId, `图片没发出去（${m[1]}）：${e.message}`, { replyTo: ctxTask ? undefined : home }); }
+    }
     for (const [anchor, lines] of threadLines) await this.send(chatId, lines.join('\n\n'), { replyTo: anchor });
 
     if (ctx.kind === 'digest') {

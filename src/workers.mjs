@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { paths, log } from './config.mjs';
+import { paths, log, HOME } from './config.mjs';
 const PREVIEW_BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
 import { repoInfo, createWorktree, summarize, removeWorktree } from './worktree.mjs';
 
@@ -135,6 +135,7 @@ export class Workers {
     } else if (taskMode === 'read' && !prev) {
       prompt += '\n\n[工作区说明] 这是只读任务：可以读文件、执行查询类命令，不要修改任何文件。';
     }
+    prompt += '\n\n[图片说明] 产出本身是图片（logo、截图、图表）时，在结果里写出每张图片的绝对路径和它是什么，大总管会把图直接发给用户；不用为了看图另起预览。';
     {
       // 用户在飞书里，看不到本机地址：要给他看页面、设计稿时发临时公网地址
       prompt += `\n\n[预览规则] 做出了需要用户亲眼看的东西（网页、设计稿、可交互的原型、生成的 HTML 报告）时，不要给 localhost / 127.0.0.1 这类本机地址，用户打不开。执行 \`node ${PREVIEW_BIN} preview <本机端口，或目录，或单个 HTML 文件> [分钟]\` 生成一个临时公网地址，把它输出的地址和有效期写进你的结果里。有效期默认 15 分钟，到时自动关闭；用户明确要更久时才加长（最多 120）。这个地址谁拿到都能打开，所以只预览要给用户看的那个页面或目录，不要把含密钥、凭据、内部数据的目录或服务暴露出去。`;
@@ -154,6 +155,7 @@ export class Workers {
     if (eng === 'claude') {
       cmd = 'claude';
       args = ['-p', '--output-format', 'stream-json', '--verbose', ...this.cfg.claudeArgs];
+      args.push('--add-dir', path.join(HOME, 'files')); // 用户发来的图片和文件
       if (prev) args.push('--resume', prev.sessionId);
       if (taskMode === 'read') args.push('--disallowedTools', 'Edit,Write,NotebookEdit');
       // 没有预先放行的操作不直接拒绝，而是经这个工具交给 router 决定

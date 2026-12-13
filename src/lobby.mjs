@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { log } from './config.mjs';
 import { runClaude, toolArgs } from './router.mjs';
+import { HOME } from './config.mjs';
 import { git } from './worktree.mjs';
 
 const LOBBY_PROMPT = (cfg) => `你是用户的飞书 bot 的前台。这是用户和 bot 的私聊。
@@ -21,6 +22,7 @@ const LOBBY_PROMPT = (cfg) => `你是用户的飞书 bot 的前台。这是用�
 
 规则：
 - 排查、调研、咨询类的活也按项目走：和某个已有项目有关的（查它的 bug、问它的实现、为它调研方案），带到那个项目的群里，不要为一次排查或调研单独建群。和任何项目都无关、你自己一两分钟又答不完的（泛泛的技术调研、查资料写总结），统一放进一个通用群：<open target="general" create="1" need="…"/>，不要每个问题建一个群。
+- 用户发来的图片、文件会以「[用户发来图片：路径]」的形式出现在输入里，你可以用 Read 直接看；带需求进项目群时把这些路径原样写进 need。
 - 用户已经说了要做什么时，把他的需求原话写进 need 属性，系统会在群开好后自动把它交给项目群处理，用户不用再说一遍。没说要做什么就不带 need。
 - 建目录、克隆仓库、建群都由系统在你输出 <open> 后完成，所以不要说「我没法创建目录」「请你先在本机建好」这类话；用户要新项目就直接带 create="1"。
 - 用户只说了项目名（如「kiln」）而【本机目录】里有同名目录，就用那个目录的绝对路径；有多个可能或一个都对不上时，列出候选让用户选，不要猜。
@@ -104,7 +106,7 @@ export class Lobby {
 
   async ask(chatId, input) {
     const key = `lobby:${chatId}`;
-    const base = ['-p', '--output-format', 'json', ...toolArgs(this.cfg, [this.cfg.worker.workspaceRoot]), '--strict-mcp-config', '--setting-sources', '',
+    const base = ['-p', '--output-format', 'json', ...toolArgs(this.cfg, [this.cfg.worker.workspaceRoot, path.join(HOME, 'files')]), '--strict-mcp-config', '--setting-sources', '',
       '--system-prompt', LOBBY_PROMPT(this.cfg)];
     if (this.cfg.router.model) base.push('--model', this.cfg.router.model);
     const sid = this.state.data.sessions[key];
