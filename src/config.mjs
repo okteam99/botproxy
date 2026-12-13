@@ -168,6 +168,9 @@ export function loadConfig() {
   return cfg;
 }
 
+// 回复更早的通知时对不上任务（和回复普通消息一样处理）；bot 发出的消息记录（sent.mjs）只留 500 条，这里宽一些
+export const MAX_NOTICES = 2000;
+
 /** 很小的 JSON 状态文件：router 会话 id 与任务记录。 */
 export class State {
   constructor(file = paths.state) {
@@ -178,6 +181,9 @@ export class State {
     }
   }
   save() {
+    // 通知消息 → 任务的对照（notices）每发一条任务通知记一条，只留最近 MAX_NOTICES 条（旧的先丢）
+    const notices = this.data.notices;
+    if (notices) { const ids = Object.keys(notices); for (const id of ids.slice(0, Math.max(0, ids.length - MAX_NOTICES))) delete notices[id]; }
     const tmp = this.file + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, this.file);

@@ -823,6 +823,7 @@ test('查询小兵的目录权限覆盖用户发来的图片和文件（files �
   const { args } = calls().slice(n)[0];
   assert.equal(args[args.indexOf('--add-dir') + 1], path.join(HOME, 'files'));
   assert.ok(args[args.indexOf('--allowedTools') + 1].split(',').includes('Read'));
+  assert.match(args[args.indexOf('--settings') + 1], /PreToolUse[\s\S]*lookup-guard\.mjs/); // 预先放行的读取也过密钥检查
   assert.deepEqual(w.lookupApproval({ id: 'Q1' }, 'Read', { file_path: `${HOME}/files/a.png` }), { allow: true });
 });
 
