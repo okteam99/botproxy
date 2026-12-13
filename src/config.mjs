@@ -44,7 +44,8 @@ export const DEFAULT_CONFIG = {
     // 任务运行多久后让 router 看一眼进度并决定要不要向用户汇报（分钟）；用完后按最后一个间隔重复。空数组 = 不汇报
     progressMin: [2, 5, 10],
     // 项目群里主动发「任务概况」的最短间隔（分钟）；只在情况有变化时发。0 = 不主动发
-    digestMin: 15,
+    digestMin: 5, // 每隔几分钟让 digestModel 看一眼要不要发任务概况；0 关闭
+    digestModel: 'haiku',
     // 飞书那头没人能点「允许」，权限只能在这里预先放行。
     claudeArgs: [
       '--permission-mode', 'acceptEdits',

@@ -4,6 +4,7 @@ import { Workers } from './workers.mjs';
 import { Router } from './router.mjs';
 import { Lobby } from './lobby.mjs';
 import { buildDigest, shouldPost } from './digest.mjs';
+import { runClaude } from './router.mjs';
 import { describeApproval } from './router.mjs';
 
 /** 把传输层（飞书 / 本地终端）、router、子任务接在一起。 */
@@ -18,8 +19,15 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     th.n += 1;
     th.pos = r.threadPos ?? th.n;
   };
+  // 主聊天流里最近说过的话（给判断要不要发概况用）
+  const remember = (chatId, who, text) => {
+    const list = ((state.data.sent ||= {})[chatId] ||= []);
+    list.push({ at: Date.now(), who, text: String(text).slice(0, 300) });
+    if (list.length > 12) list.splice(0, list.length - 12);
+  };
   const send = async (chatId, text, opts) => {
     const r = (await transport.send(chatId, text, opts)) || {};
+    if (!opts?.replyTo || opts.quote) remember(chatId, 'bot', text);
     noteThread(opts, r);
     return r.id;
   };
@@ -59,6 +67,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
 
   // 任务概况：进行中 / 等用户确认 / 最近完成
   state.data.digests ||= {};
+  router.onDigest = (chatId) => { Object.assign((state.data.digests[chatId] ||= {}), { at: Date.now(), posted: Date.now() }); state.save(); };
   const digestOf = (chatId) => {
     const last = state.data.digests[chatId];
     return buildDigest({
@@ -70,22 +79,57 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   };
   const postDigest = async (chatId, d, opts) => {
     noteThread(opts, await transport.sendPost(chatId, d.title, d.rows, opts));
-    state.data.digests[chatId] = { hash: d.hash, at: Date.now(), running: d.running };
+    Object.assign((state.data.digests[chatId] ||= {}), { hash: d.hash, at: Date.now(), posted: Date.now(), running: d.running });
+    remember(chatId, 'bot', `（任务概况）${d.text.split('\n').slice(1).join(' ').slice(0, 300)}`);
     state.save();
+  };
+  // 要不要主动发概况由一个便宜的模型判断：每隔几分钟看一眼当前情况和群里最近说过的话，
+  // 有必要才发，并在概况前面加一句它认为最该让用户知道的话。数字始终来自任务状态，不由模型给。
+  const JUDGE_PROMPT = `你替一个飞书项目群里的 bot 判断：现在要不要主动给用户发一条「任务概况」。
+你会看到当前的任务情况，以及群主聊天流里最近的消息（bot 发的通知、用户说的话，带距今多久）。
+该发的情况：有事在等用户回复、而最近的消息没提到或已经过了一阵没人理；一批任务都结束了、用户还没看到合起来的结论；有任务跑了很久、期间群里一直没有消息。
+不该发的情况：最近的消息已经把这些情况告诉用户了——每个任务结束时 bot 都会单独 @ 用户说结果和要他决定的事，所以「某个任务完成了」「某件事在等他」如果最近的消息里已经有，就不要再说一遍；只有一件事而且刚通知过；用户正在和 bot 对话；和上一次概况相比没有值得说的变化。
+拿不准就不发，宁可少打扰。
+你只是提出来，最后发不发由总管决定。只输出一行：觉得该说就输出 <post>一句话，说明为什么现在该说、最该让用户知道什么</post>；不该就输出 <skip/>。`;
+  const judge = async (chatId, d) => {
+    if (process.env.BOTPROXY_OBSERVER_ALWAYS) return '（测试开关：强制提给 router）';
+    const now = Date.now();
+    const ago = (t) => `${Math.max(0, Math.round((now - t) / 60_000))} 分钟前`;
+    const tasks = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && t.status === 'running');
+    const doing = tasks.map((t) => `${t.id} 最近在做：${(t.steps || []).slice(-3).map((x) => String(x).slice(0, 80)).join('；') || '（没有记录）'}`).join('\n');
+    const recent = (state.data.sent?.[chatId] || []).map((m) => `[${ago(m.at)}] ${m.who}：${m.text}`).join('\n') || '（没有）';
+    const last = state.data.digests[chatId];
+    const input = `【当前情况】\n${d.text}\n${doing}\n\n【上一次发概况】${last?.posted ? ago(last.posted) : '还没发过'}\n\n【主聊天流最近的消息】\n${recent}`;
+    const out = await runClaude(['-p', '--output-format', 'json', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--model', cfg.worker.digestModel || 'haiku', '--system-prompt', JUDGE_PROMPT], input, 60);
+    const m = out.match(/<post>([\s\S]*?)<\/post>/);
+    return m ? m[1].trim().slice(0, 200) : null;
   };
   if (cfg.worker.digestMin) {
     setInterval(async () => {
       for (const chatId of Object.keys(state.data.bindings)) {
         try {
           const d = digestOf(chatId);
-          const last = state.data.digests[chatId];
-          // 新的一批任务刚开始：「▶ …」那几条消息刚发过，这里只记个起点，不重复发
-          if ((!last || last.running === 0) && d.running > 0) {
-            state.data.digests[chatId] = { hash: d.hash, at: Date.now(), running: d.running };
-            state.save();
-            continue;
+          const last = (state.data.digests[chatId] ||= {});
+          if (d.running + d.waiting + d.finished === 0) continue; // 没有任何事
+          if (d.hash === last.hash && !(d.waiting && Date.now() - (last.posted || last.judged || 0) > 30 * 60_000)) continue; // 和上次看时一样（有事等了半小时以上除外）
+          if (Date.now() - (last.judged || 0) < cfg.worker.digestMin * 60_000) continue;
+          if (router.inflight > 0) continue; // router 还在处理事件，状态马上会变
+          // 群里刚说过话（通知刚发、用户刚开口）就先等等，等安静下来再看
+          const quiet = Math.min(3, cfg.worker.digestMin) * 60_000;
+          const lastMsg = (state.data.sent?.[chatId] || []).at(-1);
+          if (lastMsg && Date.now() - lastMsg.at < quiet) continue;
+          last.judged = Date.now();
+          last.hash = d.hash;
+          state.save();
+          let lead;
+          try { lead = await judge(chatId, d); } catch (e) {
+            log('digest judge failed, falling back to the fixed rule:', e.message);
+            lead = shouldPost(d, { hash: '', at: last.posted, running: last.running }, { everyMin: 15 }) ? '' : null;
           }
-          if (shouldPost(d, state.data.digests[chatId], { everyMin: cfg.worker.digestMin })) await postDigest(chatId, d);
+          log(`digest judge ${chatId}: ${lead === null ? 'skip' : `post ${lead}`}`);
+          // 观察员只负责提出来；发不发、怎么说由 router 定，消息也由 router 发
+          if (lead !== null) await router.digestCheck(chatId, d.text, lead);
+          state.data.digests[chatId].running = d.running;
         } catch (e) { log('digest error', e.message); }
       }
     }, 30_000).unref();
@@ -165,6 +209,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       if (task) {
         for (const t of Object.values(tasks)) if (t.chatId === chatId && t.anchor === task.anchor) delete t.waiting;
       }
+      if (!inThread) remember(chatId, '用户', text);
       const replyTo = (via === 'thread' ? task?.anchor : null) || (inThread ? rootId : undefined) || undefined;
       if (text.startsWith('/') && await builtin(chatId, text, { replyTo })) return;
       if (task && via === 'notice') {

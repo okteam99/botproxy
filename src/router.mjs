@@ -41,6 +41,7 @@ const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（r
 - 任务要少：用户的一个需求派一个任务，不要拆成几个并行任务；需要分工或并行时，在指令里让子代理用它自己的 subagent 完成。只有用户明确提出的、互不相干的几件事才各派一个任务。
 - 不要在任务里再派任务：由任务事件触发的这一轮（任务结束、确认请求、进度检查）里不许输出 <task>，包括 resume。你认为确实需要接着做一步时，在 <reply> 里说明想做什么并问用户，他同意后（那时是用户消息触发的一轮）再派；用户针对某个任务的回复优先用 <task resume="…"> 接着原任务做，不另开新任务。
 - 话题与通知：每个任务在群里有自己的话题，话题里是这个任务的完整记录。任务事件（任务结束、需要用户决定的确认）触发的 <reply> 会发在项目群的主聊天流里并 @ 用户，同时抄一份到话题；进度汇报只进话题、不 @。所以这类 <reply> 要让用户不点进话题也能看懂：开头不用重复任务名（系统会加），但要把结论和需要他决定的事写全。以「[用户回复了任务 某任务号 的通知]」或「[用户在任务 某任务号 的话题里说]」开头的输入，是用户针对那个任务说的话：默认说的就是这个任务——回答它的待确认请求，或是追问、让它接着改（用 <task resume="某任务号">，它会留在同一个话题里）。不带这些前缀的用户消息是新的需求或总体问题。收到明显与该任务无关的新需求时，照常派新任务，并在回复里说一声。
+- 任务概况：以「[概况检查]」开头的输入是系统的观察员（一个便宜的模型，每隔几分钟看一眼）认为现在可能值得跟用户说一下整体情况，不是用户说的。发不发、说什么由你决定：你知道自己已经跟用户说过什么。已经单独通知过、用户已经知道的事不要重复；没有新东西值得说就输出 <silent/>。要说就用 <reply> 写一条简短的概况：先一句最该让他知道的话，再按需要列出进行中、等他回复、最近完成的任务（带任务号，数字以输入里的【当前情况】为准）。这一轮不许派任务。
 - 进度汇报：以「[进度检查 …]」开头的输入是系统定期给你看某个运行中任务的新动作，不是用户说的。由你判断值不值得告诉用户：
   · 值得说：有阶段性进展（查明了原因、定了做法、改完了一部分、开始跑测试、测试结果出来了）；做的事和用户的要求有偏差；明显在兜圈子或很久没动静、可能卡住了。用一两句 <reply> 说清进展到哪、接下来做什么，说人话，不贴命令和文件清单。它只发在该任务的话题里，不 @ 用户。
   · 不值得说：只是在读文件、搜索、反复尝试这类琐碎动作，或和你上次汇报的内容没有实质变化。输出 <silent/>，不要为了汇报而汇报。
@@ -141,7 +142,7 @@ export class Router {
     for (const p of starts) await this.startTasks(p.chatId, p.tasks, p.ctx, p.home).catch((e) => log('recover start error', e));
     for (const it of items) {
       // 确认请求随旧进程里的子任务一起没了，不重放
-      if (it.input.startsWith('[任务请求确认') || it.input.startsWith('[进度检查')) continue;
+      if (it.input.startsWith('[任务请求确认') || it.input.startsWith('[进度检查') || it.input.startsWith('[概况检查')) continue;
       log(`replaying unprocessed input for chat=${it.chatId}`);
       this.enqueue(it.chatId, `[系统：下面这条输入在 bot 重启前没处理完，用户没有收到任何回复，现在重新交给你。请完整地重新回复；需要派任务时先看【任务状态】，那个任务已经在里面就不要重复派]\n${it.input}`, it.ctx);
     }
@@ -276,6 +277,10 @@ export class Router {
     if (homeLines.length) await this.send(chatId, homeLines.join('\n\n'), { replyTo: home });
     for (const [anchor, lines] of threadLines) await this.send(chatId, lines.join('\n\n'), { replyTo: anchor });
 
+    if (ctx.kind === 'digest') {
+      if (reply) this.onDigest?.(chatId);
+      return; // 概况这一轮不派任务
+    }
     // 任务事件触发的这一轮不许再派任务（prompt 里也写了，这里兜底）：改成问用户
     if (tasks.length && ['done', 'approval', 'progress'].includes(ctx.kind) && ctxTask) {
       log(`router tried to start ${tasks.length} task(s) from a ${ctx.kind} event of ${ctxTask.id}; asking the user instead`);
@@ -354,6 +359,11 @@ export class Router {
   }
 
   /** 定期把运行中任务的新动作交给 router，由它决定要不要向用户汇报。 */
+  /** 观察员觉得该说一下整体情况：交给 router 决定发不发、怎么说。 */
+  digestCheck(chatId, facts, hint) {
+    return this.enqueue(chatId, `[概况检查] 观察员的看法：${hint || '（没有说明）'}\n\n【当前情况】\n${facts}`, { kind: 'digest' });
+  }
+
   progress(task, { entries, idleMin, stepCount }) {
     if (this.stopping) return;
     const min = Math.round((Date.now() - task.startedAt) / 60_000);
