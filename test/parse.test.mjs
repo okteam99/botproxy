@@ -73,3 +73,10 @@ test('lastQuestion', async () => {
   assert.match(lastQuestion('改好了。\n两个问题：\n1. 要不要合并进主目录？\n2. WSL 那种情况要不要一并处理？'), /合并进主目录？.*WSL 那种情况要不要一并处理？/);
   assert.equal(lastQuestion('为什么会错？因为写成了减法。' + '后面还有很多说明。'.repeat(5)), '');
 });
+
+test('只有图片、副 owner、记忆、解散这类标签时，不把原文当回复', () => {
+  for (const s of ['<image path="/tmp/a.png"/>', '<deputy action="add" name="小王"/>', '<remember scope="global">以后都用中文</remember>', '<forget id="3"/>', '<disband/>']) {
+    assert.equal(parseRouterOutput(s).reply, '', s);
+  }
+  assert.equal(parseRouterOutput('没有标签的话').reply, '没有标签的话');
+});
