@@ -48,6 +48,7 @@ export function consoleTransport() {
     },
     async history() { return [{ who: '小王', text: '线上 add 接口算出来不对，1+2 返回 -1', at: Date.now() - 600_000, id: 'h1' }, { who: '小王', text: '是 botproxy-smoke 那个项目', at: Date.now() - 540_000, id: 'h2' }]; },
     async sendImage(chatId, file, opts = {}) { console.log(`\n🤖 [${chatId}${opts.replyTo ? ` ↳话题 ${opts.replyTo}` : ''}] 〔图片：${file}〕\n`); return { id: `m${++msgSeq}` }; },
+    async disbandGroup(chatId) { console.log(`\n（群 ${chatId} 已解散）\n`); },
     async renameGroup(chatId, name) { console.log(`\n（群 ${chatId} 改名为「${name}」）\n`); },
     async pin(messageId, on) { console.log(`\n（${on ? '📌 Pin' : '取消 Pin'} ${messageId}）\n`); },
     async userName(chatId, id) { return id === 'guest1' ? '小王' : 'Liam'; },
@@ -294,6 +295,10 @@ export async function feishuTransport(cfg) {
         throw new Error(/scope|permission|Access denied/i.test(msg) ? `应用缺少上传图片的权限（im:resource），开通并发布新版本后再试。${msg}` : msg);
       }
       return this.deliver(chatId, 'image', JSON.stringify({ image_key: key }), opts.replyTo, opts.quote);
+    },
+    /** 解散一个群（bot 是群主才行）。 */
+    async disbandGroup(chatId) {
+      await client.im.v1.chat.delete({ path: { chat_id: chatId } });
     },
     async renameGroup(chatId, name) {
       await client.im.v1.chat.update({ path: { chat_id: chatId }, data: { name } });

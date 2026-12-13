@@ -70,6 +70,27 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   // 任务概况：进行中 / 等用户确认 / 最近完成
   state.data.digests ||= {};
   router.sendImage = transport.sendImage ? (chatId, file, opts) => transport.sendImage(chatId, file, opts) : null;
+  // 解散当前群：只解散 bot 自己建的群（它是群主），并清掉这个群的绑定与记录
+  const disband = async (chatId) => {
+    const running = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && t.status === 'running');
+    if (running.length) { await send(chatId, `群里还有任务在跑：${running.map((t) => t.id).join('、')}。等它们结束或先 /cancel 再解散。`); return; }
+    if (!transport.disbandGroup) { await send(chatId, '当前通道不支持解散群。'); return; }
+    try { await transport.disbandGroup(chatId); } catch (e) {
+      const msg = e?.response?.data?.msg || e.message;
+      log(`disband ${chatId} failed:`, msg);
+      await send(chatId, `没能解散这个群：${msg}\n只有我建的群（我是群主）我才能解散；别人建的群请群主在群设置里解散。`);
+      return;
+    }
+    delete state.data.bindings[chatId];
+    delete (state.data.groups || {})[chatId];
+    delete (state.data.consults || {})[chatId];
+    delete (state.data.digests || {})[chatId];
+    delete (state.data.sessions || {})[chatId];
+    delete (state.data.sent || {})[chatId];
+    state.save();
+    log(`group ${chatId} disbanded`);
+  };
+  router.onDisband = disband;
   router.onDigest = (chatId) => { Object.assign((state.data.digests[chatId] ||= {}), { at: Date.now(), posted: Date.now() }); state.save(); };
   const digestOf = (chatId) => {
     const last = state.data.digests[chatId];
@@ -150,6 +171,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       await say(arg ? router.bind(chatId, arg) : `当前项目：${state.data.bindings[chatId] || '（未绑定）'}。用法：/bind /workspace/项目目录`);
       return true;
     }
+    if (cmd === '/disband') { await disband(chatId); return true; }
     if (cmd === '/unbind') { await say(router.bind(chatId, '')); return true; }
     if (cmd === '/clean') { await say(workers.cleanWorktree(arg, chatId)); return true; }
     if (cmd === '/approvals') {
@@ -274,7 +296,8 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
         // 没 @ 的群消息只有应用开通了「获取群组中所有消息」才会送到。
         // 绑定了项目的群里每句话都算对 bot 说的；别的群里不 @ 就不理。
         const cg = (state.data.consults || {})[chatId];
-        if (!state.data.bindings[chatId] && !(cg && !cg.adhoc)) return; // 普通群（含临时咨询群）里不 @ 不理
+        // bot 自己建的群（干活群、咨询群）里每句话都算对它说的，即使项目已经解绑；普通群（含临时咨询群）里不 @ 不理
+        if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg && !cg.adhoc)) return;
         if (!state.data.groupMsgOk) { state.data.groupMsgOk = true; state.save(); }
       }
       // 大总管只有一个 owner（allowedOpenIds 的第一个）。别人只能来问问题：进咨询群，只读
@@ -288,7 +311,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       const known = (state.data.notices || {})[parentId] || (state.data.anchors || {})[parentId] || (state.data.consultAsk || {})[parentId];
       if (quoted && !known) text = `${text}\n\n[用户引用的消息]\n${quoted}`;
 // 普通群聊里被 @：我平时收不到这个群里没 @ 我的消息，先把最近的聊天记录取回来当上下文
-      if (chatType === 'group' && !state.data.bindings[chatId] && transport.history && !text.startsWith('/')
+      if (chatType === 'group' && !state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && transport.history && !text.startsWith('/')
         && (!state.data.consults[chatId] || state.data.consults[chatId].adhoc)) {
         try {
           const now = Date.now();
@@ -299,7 +322,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       }
             if (!trusted && senderId !== ownerId) { await fromGuest({ chatId, chatType, senderId, text }); return; }
       // owner 在一个普通群（没绑定项目的群）里 @ 我：这个群按咨询群对待——群里其他人 @ 我也可以问，只读；要改动走干活群
-      if (chatType === 'group' && !state.data.bindings[chatId] && !state.data.consults[chatId] && !text.startsWith('/bind')) {
+      if (chatType === 'group' && !state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !state.data.consults[chatId] && !text.startsWith('/bind')) {
         state.data.consults[chatId] = { adhoc: true, open: true, approved: true, name: '群聊', createdAt: Date.now(), pending: [] };
         state.save();
         log(`group ${chatId} is now an ad-hoc consult group`);
@@ -307,7 +330,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       if (chatType === 'group' && state.data.consults[chatId]?.adhoc && text.startsWith('/bind')) { delete state.data.consults[chatId]; state.save(); }
       const consult = chatType === 'group' ? (state.data.consults || {})[chatId] : null;
       if (consult && !consult.approved) { await ownerDecides(chatId, consult, text); return; }
-      if (consult && text.startsWith('/') && !text.startsWith('/status') && !text.startsWith('/cancel') && !text.startsWith('/approvals')) {
+      if (consult && text.startsWith('/') && !text.startsWith('/status') && !text.startsWith('/cancel') && !text.startsWith('/approvals') && !text.startsWith('/disband')) {
         await send(chatId, '咨询群里只做只读的排查和调研，这个指令请到项目的干活群里用。');
         return;
       }
