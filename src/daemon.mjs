@@ -92,6 +92,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     state.save();
     log(`group ${chatId} disbanded`);
   };
+  router.react = (messageId, emoji) => transport.react?.(messageId, emoji);
   router.onDisband = disband;
   // 大总管按 owner 的话指定 / 撤销副 owner：人只能从这条消息 @ 到的人里选
   router.onDeputy = async (chatId, ctx, action, name) => {
@@ -251,7 +252,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       if (c.open) {
         // owner 用过 bot 的普通群：群里其他人也可以问（只读）
         const name = (transport.userName && await transport.userName(chatId, senderId).catch(() => '')) || '群成员';
-        await router.enqueue(chatId, `[提问人 ${name}说]\n${text}`, { senderId, guest: true });
+        await router.enqueue(chatId, `[提问人 ${name}说]\n${text}`, { senderId, guest: true, msgId: messageId });
         return;
       }
     } else {
@@ -283,7 +284,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       state.save();
       return;
     }
-    await router.enqueue(groupId, `[提问人 ${c.name}说]\n${text}`, { senderId, guest: true });
+    await router.enqueue(groupId, `[提问人 ${c.name}说]\n${text}`, { senderId, guest: true, msgId: messageId });
   };
   const ownerDecides = async (chatId, c, text) => {
     const t = text.trim();
@@ -419,11 +420,11 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
         // 在话题里留一句，记录保持完整
         const name = (transport.userName && await transport.userName(chatId, senderId).catch(() => '')) || '用户';
         if (task.anchor) await send(chatId, `收到 ${name} 的回复：${text}`, { replyTo: task.anchor });
-        await router.enqueue(chatId, `[${consult ? '主人' : '用户'}回复了任务 ${task.id}「${task.title}」的通知]\n${text}`, { taskId: task.id, kind: 'notice', userMsgId: messageId, userInThread: inThread, senderId, owner: true });
+        await router.enqueue(chatId, `[${consult ? '主人' : '用户'}回复了任务 ${task.id}「${task.title}」的通知]\n${text}`, { taskId: task.id, kind: 'notice', msgId: messageId, userMsgId: messageId, userInThread: inThread, senderId, owner: true });
       } else if (task) {
-        await router.enqueue(chatId, `[${consult ? '主人' : '用户'}在任务 ${task.id}「${task.title}」的话题里说]\n${text}`, { taskId: task.id, kind: 'thread', senderId, owner: true });
+        await router.enqueue(chatId, `[${consult ? '主人' : '用户'}在任务 ${task.id}「${task.title}」的话题里说]\n${text}`, { taskId: task.id, kind: 'thread', msgId: messageId, senderId, owner: true });
       }
-      else await router.enqueue(chatId, consult ? `[主人说]\n${text}` : `[用户消息]\n${text}`, { replyTo, senderId, owner: true, mentions, realOwner: Boolean(trusted) || senderId === ownerId });
+      else await router.enqueue(chatId, consult ? `[主人说]\n${text}` : `[用户消息]\n${text}`, { replyTo, senderId, owner: true, msgId: messageId, mentions, realOwner: Boolean(trusted) || senderId === ownerId });
     } catch (e) {
       log('onMessage error', e);
     }

@@ -266,9 +266,10 @@ export class Router {
     let raw;
     // 用户说了话而大总管要看一会儿（读文件、查资料）：先回一句，别让人以为没反应
     const userTurn = !ctx.kind || ctx.kind === 'notice' || ctx.kind === 'thread';
-    const ack = userTurn ? setTimeout(() => {
-      this.send(chatId, '收到，正在看…', { replyTo: ctx.kind === 'thread' ? home : (ctx.userMsgId || home), quote: ctx.kind === 'notice' && !ctx.userInThread }).catch(() => {});
-    }, (this.cfg.router.ackAfterSec ?? 8) * 1000) : null;
+    // 给用户那条消息点一个表情表示「在看了」，不另发消息
+    const ack = userTurn && ctx.msgId && this.react ? setTimeout(() => {
+      Promise.resolve(this.react(ctx.msgId, 'OnIt')).catch((e) => log('ack reaction failed:', e?.response?.data?.msg || e.message));
+    }, (this.cfg.router.ackAfterSec ?? 5) * 1000) : null;
     try {
       raw = await this.ask(chatId, input + this.statusBlock(chatId));
     } catch (e) {
