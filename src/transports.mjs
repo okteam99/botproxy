@@ -1,0 +1,128 @@
+import readline from 'node:readline';
+import { chunkText } from './parse.mjs';
+import { log } from './config.mjs';
+
+/** 本地终端：不连飞书，用来验证 router 与子任务。 */
+let groupSeq = 0;
+
+export function consoleTransport() {
+  return {
+    name: 'console',
+    async start(onMessage) {
+      const rl = readline.createInterface({ input: process.stdin });
+      console.log('botproxy 本地对话（Ctrl-D 退出）。/status /bind <目录> /unbind /new /cancel <id> /clean <id> 可用。');
+      // 模拟多个会话：「@私聊 文字」发到私聊，「@<群号> 文字」发到那个群，不带前缀沿用上一个会话。
+      let current = process.env.BOTPROXY_CHAT || 'console';
+      rl.on('line', (line) => {
+        let text = line.trim();
+        const m = text.match(/^@(\S+)\s+([\s\S]+)$/);
+        if (m) { current = m[1] === '私聊' ? 'p2p' : m[1]; text = m[2]; }
+        if (text) onMessage({ chatId: current, chatType: current === 'p2p' ? 'p2p' : 'group', senderId: 'local', text, trusted: true });
+      });
+      rl.on('close', () => process.emit('SIGTERM'));
+    },
+    async send(chatId, text) {
+      console.log(`\n🤖 [${chatId}] ${text}\n`);
+    },
+    async shareChat(toChatId, groupId) {
+      console.log(`\n🤖 [${toChatId}] 〔群名片：${groupId}，点击进入〕\n`);
+    },
+    async createGroup({ name }) {
+      const id = `g${++groupSeq}`;
+      console.log(`\n（已建群 ${id}「${name}」，用「@${id} 文字」在群里说话）\n`);
+      return id;
+    },
+  };
+}
+
+function extractText(message) {
+  let content;
+  try { content = JSON.parse(message.content); } catch { return null; }
+  if (message.message_type === 'text') return content.text || '';
+  if (message.message_type === 'post') {
+    // 富文本：取出所有文字段
+    const body = content.content ? content : Object.values(content)[0] || {};
+    const lines = (body.content || []).map((row) => row.map((el) => el.text || el.href || '').join(''));
+    return [body.title, ...lines].filter(Boolean).join('\n');
+  }
+  return null;
+}
+
+/** 飞书长连接：本机主动连出去，不需要公网地址。 */
+export async function feishuTransport(cfg) {
+  const lark = await import('@larksuiteoapi/node-sdk');
+  const { appId, appSecret } = cfg.feishu;
+  if (!appId || !appSecret) throw new Error('缺少飞书 appId / appSecret：先 `botproxy init` 再编辑配置文件');
+  const client = new lark.Client({ appId, appSecret });
+  const seen = new Set();
+  const startedAt = Date.now();
+
+  return {
+    name: 'feishu',
+    async start(onMessage) {
+      const dispatcher = new lark.EventDispatcher({}).register({
+        'im.message.receive_v1': async (data) => {
+          // 飞书 3 秒内没收到确认会重发：这里立即返回，处理放到后面。
+          const { message, sender } = data;
+          if (!message || seen.has(message.message_id)) return;
+          seen.add(message.message_id);
+          if (seen.size > 2000) seen.delete(seen.values().next().value);
+          // 进程停着的时候积压的旧消息不处理
+          if (Number(message.create_time) < startedAt - 60_000) return;
+          if (sender?.sender_type !== 'user') return;
+          const isGroup = message.chat_type !== 'p2p';
+          if (isGroup && !(message.mentions || []).length) return; // 群里只响应 @
+          let text = extractText(message);
+          if (text === null) {
+            setImmediate(() => this.send(message.chat_id, '目前只支持文字消息。').catch(() => {}));
+            return;
+          }
+          text = text.replace(/@_user_\d+/g, '').replace(/@_all/g, '').trim();
+          if (!text) return;
+          setImmediate(() => onMessage({
+            chatId: message.chat_id,
+            chatType: isGroup ? 'group' : 'p2p',
+            senderId: sender.sender_id?.open_id || '',
+            text,
+          }));
+        },
+      });
+      const ws = new lark.WSClient({ appId, appSecret, loggerLevel: lark.LoggerLevel.info });
+      await ws.start({ eventDispatcher: dispatcher });
+      log('feishu long connection started');
+    },
+    /** 建一个项目群：bot 是群主，把用户拉进来。需要应用有 im:chat 权限。 */
+    async createGroup({ name, userOpenId }) {
+      let res;
+      try {
+        res = await client.im.v1.chat.create({
+          params: { user_id_type: 'open_id' },
+          data: { name, user_id_list: [userOpenId], chat_mode: 'group', chat_type: 'private' },
+        });
+      } catch (e) {
+        throw new Error(e?.response?.data?.msg || e.message);
+      }
+      if (!res?.data?.chat_id) throw new Error(res?.msg || '飞书没有返回群号');
+      return res.data.chat_id;
+    },
+    /** 在 toChatId 里发一张群名片，用户点一下就进群。 */
+    async shareChat(toChatId, groupId) {
+      await client.im.v1.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: { receive_id: toChatId, msg_type: 'share_chat', content: JSON.stringify({ chat_id: groupId }) },
+      });
+    },
+    async send(chatId, text) {
+      for (const part of chunkText(text)) {
+        try {
+          await client.im.v1.message.create({
+            params: { receive_id_type: 'chat_id' },
+            data: { receive_id: chatId, msg_type: 'text', content: JSON.stringify({ text: part }) },
+          });
+        } catch (e) {
+          log('feishu send failed:', e?.response?.data?.msg || e.message);
+        }
+      }
+    },
+  };
+}

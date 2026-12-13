@@ -1,0 +1,11 @@
+{
+  "name": "botproxy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "飞书 bot ⇄ router 会话 ⇄ claude -p / codex exec 子任务",
+  "type": "module",
+  "bin": { "botproxy": "bin/botproxy.mjs" },
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test" },
+  "dependencies": { "@larksuiteoapi/node-sdk": "^1.77.0" }
+}

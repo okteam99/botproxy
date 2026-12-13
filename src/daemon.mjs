@@ -1,0 +1,81 @@
+import { loadConfig, State, log } from './config.mjs';
+import { Workers } from './workers.mjs';
+import { Router } from './router.mjs';
+import { Lobby } from './lobby.mjs';
+
+/** 把传输层（飞书 / 本地终端）、router、子任务接在一起。 */
+export async function runDaemon(transport, cfg = loadConfig()) {
+  const state = new State();
+  const send = (chatId, text) => transport.send(chatId, text);
+  let router;
+  const workers = new Workers(cfg, state,
+    (task, result) => router.taskDone(task, result),
+    (task, a) => router.approvalRequested(task, a));
+  workers.listen();
+  router = new Router(cfg, state, workers, send);
+  const lobby = new Lobby(cfg, state, workers, transport);
+
+  const builtin = async (chatId, text) => {
+    const [cmd, arg] = text.split(/\s+/);
+    if (cmd === '/status') {
+      const list = workers.recent(chatId);
+      await send(chatId, `项目：${state.data.bindings[chatId] || '（未绑定）'}\n` + (list.length
+        ? list.map((t) => `${t.id} [${t.status}] ${t.title}（${t.engine} · ${t.project || t.cwd}${t.worktree ? ` · ${t.worktree.branch}` : ''}）`).join('\n')
+        : '没有任务。'));
+      return true;
+    }
+    if (cmd === '/bind') {
+      await send(chatId, arg ? router.bind(chatId, arg) : `当前项目：${state.data.bindings[chatId] || '（未绑定）'}。用法：/bind /workspace/项目目录`);
+      return true;
+    }
+    if (cmd === '/unbind') { await send(chatId, router.bind(chatId, '')); return true; }
+    if (cmd === '/clean') { await send(chatId, workers.cleanWorktree(arg, chatId)); return true; }
+    if (cmd === '/new') {
+      router.reset(chatId);
+      await send(chatId, '已开始新的对话（正在运行的任务不受影响）。');
+      return true;
+    }
+    if (cmd === '/cancel') {
+      await send(chatId, workers.cancel(arg, chatId) ? `已取消 ${arg}` : `${arg || '（未指定）'} 不在运行。`);
+      return true;
+    }
+    return false;
+  };
+
+  const onMessage = async ({ chatId, senderId, text, trusted, chatType }) => {
+    try {
+      const allowed = cfg.feishu.allowedOpenIds;
+      if (!trusted && !allowed.includes(senderId)) {
+        log(`rejected message from ${senderId}`);
+        if (allowed.length === 0) {
+          await send(chatId, `这个 bot 还没有设置允许的用户。\n你的 open_id：${senderId}\n把它加进配置文件的 feishu.allowedOpenIds 后重启 botproxy。`);
+        }
+        return;
+      }
+      log(`message chat=${chatId} len=${text.length}`);
+      if (chatType === 'p2p') {
+        // 私聊是前台：不派任务，只负责把用户带到项目群
+        if (text === '/new') { lobby.reset(chatId); await send(chatId, '好的，重新开始。你想处理哪个项目？给我目录或 GitHub 地址。'); return; }
+        if (text === '/status') { await send(chatId, lobby.overview(senderId)); return; }
+        await lobby.enqueue(chatId, senderId, text);
+        return;
+      }
+      if (text.startsWith('/') && await builtin(chatId, text)) return;
+      await router.enqueue(chatId, `[用户消息]\n${text}`);
+    } catch (e) {
+      log('onMessage error', e);
+    }
+  };
+
+  const stop = () => {
+    log('stopping');
+    workers.killAll();
+    state.save();
+    setTimeout(() => process.exit(0), 300);
+  };
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+
+  await transport.start(onMessage);
+  log(`botproxy running (${transport.name})`);
+}
