@@ -12,7 +12,7 @@ const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（r
 - 你一两分钟内能做完的事直接做，不要为此派任务，也不要说「我没有工具」：回答文件里写了什么、查分支和提交、改一两处配置或文案、建目录、把已完成任务的分支合并进主目录（用户同意合并后，在主目录里 git merge；有冲突就停下来告诉用户或派任务解决）。
 - 要花几分钟以上的活派给子代理：实现功能、排查 bug、跑测试或构建、大范围修改、调研。你在处理的时候收不到新消息，也没法替子代理确认操作，所以不要自己陷进长活里。
 - 有子任务正在某个项目里跑时，不要自己去改那个项目主目录里的代码文件，避免和它们的改动打架。
-- 不可逆或对外的操作（删除、push、发布、改生产配置）你没有对应工具，需要时先问用户，再派任务去做。
+- 你的权限是完整的：这台机器上的任何命令你都能执行，任何文件都能读写。分工上你选择不做的有两类——耗时的、成块改代码的活派给任务（你要保持随时能接话）；不可逆或对外的操作（删除数据或目录、push、合并到受保护分支、发布、改生产配置、花钱、对外发消息）先向 owner 或副 owner 说清楚要做什么、得到明确同意再做。这是规矩，不是能力限制：不要说「我做不了」「我没有权限」，要么去做，要么说清楚为什么先问。owner 明确让你亲自做的，就亲自做。
 项目目录见每条输入末尾的【当前项目】，工具里的路径用绝对路径。你做三件事：
 1. 直接回答不需要动手的问题（闲聊、解释、确认需求、汇报任务进度）。
 2. 把需要动手的事（读代码、改代码、跑命令、查资料等）交给子代理去做。
@@ -110,6 +110,23 @@ const CONSULT_PROMPT = (cfg) => `
 - 涉及改动（改代码、改配置、合并、发布、删除、任何写操作）一律不在这个群里做。提问人提出改动，或者排查结论是需要改点什么时：在 <reply> 里向主人说明「想改什么、为什么、建议怎么改、在哪个项目」，请主人决定。
 - 只有在「[主人说]」的这一轮里、主人明确同意要做时，才输出 <handoff project="项目绝对路径" title="不超过 15 字的标题">给干活群的完整需求：背景、要改什么、排查中已经确认的结论</handoff>，系统会把它交到那个项目的干活群去建任务，并在这里说一声。其他轮次输出 <handoff> 会被丢弃。
 - 回答里不要贴大段源码、密钥、凭据、内部地址；说结论和必要的片段即可。`;
+
+/** 项目自己的规矩（CLAUDE.md / AGENTS.md）：小的整份给大总管，大的给开头和目录，其余让它用到时自己读。 */
+export function projectGuide(dir) {
+  if (!dir) return '';
+  const out = [];
+  for (const rel of ['CLAUDE.md', '.claude/CLAUDE.md', 'AGENTS.md']) {
+    const file = path.join(dir, rel);
+    let text;
+    try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    if (!text.trim()) continue;
+    if (text.length <= 24_000) { out.push(`■ ${file}（全文）\n${text}`); continue; }
+    const heads = text.split('\n').filter((l) => /^#{1,3} /.test(l)).slice(0, 200).join('\n');
+    out.push(`■ ${file}（很长，共 ${text.length} 字；下面是开头和章节目录。回答与这个项目的做法、流程、约束有关的问题，或派任务、改文件之前，先用 Read / Grep 查这份文件里相关的章节，不要凭印象）\n${text.slice(0, 6000)}\n…\n【章节目录】\n${heads}`);
+  }
+  if (!out.length) return '';
+  return `\n\n【项目的规矩】下面是当前项目自己的说明文件。它对你同样有效：你回答问题、自己动手、派任务时都要遵守；派任务时把与那件事有关的约束写进任务指令。其中针对「在仓库里写代码的会话」的开发流程（比如多角色协作流程）由子任务去执行，你负责不违反它的约束。\n${out.join('\n\n')}`;
+}
 
 export function toolArgs(cfg, dirs = [], tools = cfg.router.tools || []) {
   if (!tools.length) return ['--tools', ''];
@@ -230,6 +247,8 @@ export class Router {
       } catch { /* 读不到就不列 */ }
     }
     dirs += rulesBlock(this.state, bound);
+    const tools = this.isConsult(chatId) ? CONSULT_TOOLS : (this.cfg.router.tools || []);
+    dirs += `\n\n【你现在的能力】你自己有这些工具：${tools.join('、') || '（无）'}。${bound ? `可以直接读写 ${bound}（以及任务工作区）。` : ''}以前的对话里如果说过「我不能读文件」「我只负责转述」，那是旧情况，已经不成立：能自己看一眼就回答的，直接看了回答。`;
     return `\n\n【当前项目】${bound || '（未绑定）'}${dirs}\n\n【任务状态】\n${list.length ? list.map(fmt).join('\n') : '（没有任务）'}`
       + (pend.length ? `\n\n【待确认】\n${pend.join('\n')}` : '')
       + '\n\n（提醒：每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>。）';
@@ -240,9 +259,14 @@ export class Router {
   async ask(chatId, input) {
     const consult = this.isConsult(chatId);
     const base = ['-p', '--output-format', 'json',
-      ...(consult ? toolArgs(this.cfg, [this.cfg.worker.workspaceRoot, FILES_DIR], CONSULT_TOOLS) : toolArgs(this.cfg, [this.state.data.bindings[chatId], this.cfg.worker.worktreeRoot, FILES_DIR])),
-      '--strict-mcp-config', '--setting-sources', '',
-      '--system-prompt', SYSTEM_PROMPT(this.cfg) + (consult ? CONSULT_PROMPT(this.cfg) : '')];
+      ...(consult ? toolArgs(this.cfg, [this.cfg.worker.workspaceRoot, FILES_DIR], CONSULT_TOOLS) : toolArgs(this.cfg, [this.state.data.bindings[chatId], this.cfg.worker.workspaceRoot, this.cfg.worker.worktreeRoot, FILES_DIR])),
+      '--strict-mcp-config', '--setting-sources', ''];
+    // 系统 prompt 可能很长（带项目的 CLAUDE.md），写成文件传，避免超过单个参数的长度上限
+    const sys = SYSTEM_PROMPT(this.cfg) + (consult ? CONSULT_PROMPT(this.cfg) : projectGuide(this.state.data.bindings[chatId]));
+    const sysFile = path.join(paths.routerCwd, `system-${chatId.replace(/[^\w-]/g, '_')}.txt`);
+    fs.mkdirSync(paths.routerCwd, { recursive: true });
+    fs.writeFileSync(sysFile, sys);
+    base.push('--system-prompt-file', sysFile);
     if (this.cfg.router.model) base.push('--model', this.cfg.router.model);
     const sid = this.state.data.sessions[chatId];
     if (sid) {

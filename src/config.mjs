@@ -30,10 +30,9 @@ export const DEFAULT_CONFIG = {
     ackAfterSec: 5, // 用户说话后超过这么久还没回复，先给他那条消息点个表情表示在看
     // 大总管自己能用的工具：一两分钟内能做完的事它直接做，耗时的活才派任务。空数组 = 不给工具。
     // 这里没列的操作（rm、push、装依赖等）它做不了，会转成派任务或来问用户
-    tools: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'WebSearch', 'WebFetch',
-      'Bash(ls:*)', 'Bash(cat:*)', 'Bash(rg:*)', 'Bash(grep:*)', 'Bash(find:*)', 'Bash(mkdir:*)',
-      'Bash(git status:*)', 'Bash(git log:*)', 'Bash(git diff:*)', 'Bash(git show:*)', 'Bash(git branch:*)', 'Bash(git worktree list:*)',
-      'Bash(git add:*)', 'Bash(git commit:*)', 'Bash(git merge:*)'],
+// 大总管自己的工具：默认不设限（Bash 不带括号 = 任何命令）。它按规矩把耗时的、改代码的活派给任务，不可逆的操作先问 owner——是不做，不是不能做。
+    // 想收紧就改成带范围的写法，比如 'Bash(git status:*)'。咨询群和非 owner 的轮次始终只用只读工具，不受这里影响。
+    tools: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'WebSearch', 'WebFetch', 'Bash'],
   },
   // 咨询群：别人（不是 owner）来问问题时，拉一个群把 owner 和提问人放进去，只做只读的排查与调研
   consult: {
