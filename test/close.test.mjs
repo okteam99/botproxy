@@ -321,6 +321,65 @@ test('合并成功的那一轮：router 直接关闭刚合并的任务；合并�
   assert.equal(T('t-n').closeRefusedAt, undefined);
 });
 
+test('任务结束那一轮：回复末尾待决定清单里写着别的任务号、请求号的问题不记到这个任务上，不挡住它关闭', async () => {
+  const { idle, user, T } = rig([
+    TASK('t-o2', 'DO_COMMIT'), '<reply>改好了</reply>',
+    TASK('t-l'), '<reply>查过了，不用改。\n待你决定：\n1. t-o2 的分支要不要合并？建议合并。\n2. r3：要推送到 origin，同意吗？建议同意。</reply><close task="t-l"/>',
+    TASK('t-l2'), '<reply>做完了。\n待你决定：\n1. 要不要把文档也改了？建议改。\n2. t-o2 的分支要不要合并？建议合并。</reply><close task="t-l2"/>',
+  ]);
+  for (const s of ['O2', 'L', 'L2']) { await user(`做 ${s}`); await idle(); }
+  assert.equal(T('t-l').waiting, undefined);
+  assert.equal(T('t-l').closedBy, 'router');
+  // 清单里没写任务号的那一项算在问这个任务：记成等用户决定，挡住关闭
+  assert.match(T('t-l2').waiting, /要不要把文档也改了？/);
+  assert.equal(isOpen(T('t-l2')), true);
+});
+
+test('router 自关的兜底：没正常完成的任务、要求推送却没推上去的合并、续接后迟到的事件都不关', async () => {
+  const { router, idle, user, T, repo } = rig([
+    TASK('t-f'), '<reply>做完了</reply>',
+    '<reply>失败了</reply><close task="t-f"/>', // 状态不是 done 的任务结束轮
+    TASK('t-p', 'DO_COMMIT'), '<reply>改好了</reply><merge task="t-p" push="true"/>',
+    '<reply>合并了，没推上去。</reply><close task="t-p"/>',
+    TASK('s-x'), '<reply>做完了</reply>',
+    '<reply>接着做</reply><task resume="s-x" title="继续">接着</task>', '<reply>又做完了</reply>',
+    '<close task="s-x"/>', // s-x 的任务结束事件迟到：s-x 已经被续接成 s-x-2
+  ]);
+  await user('做 F'); await idle();
+  T('t-f').status = 'failed';
+  await router.enqueue('c1', '[任务结束 id=t-f 状态=failed]\n出错了', { taskId: 't-f', kind: 'done' });
+  assert.equal(isOpen(T('t-f')), true);
+
+  router.mergeBranch = async ({ branch }) => { git(repo, 'merge', '-q', '--ff-only', branch); return { status: 'merged', pushed: false, target: 'main', text: '没有上游，没推送' }; };
+  await user('做 P'); await idle();
+  await until(() => T('t-p').merged && !router.merging.size, '合并完成');
+  await idle();
+  assert.equal(isOpen(T('t-p')), true);
+
+  await user('做 X'); await idle();
+  await user('s-x 接着做'); await idle();
+  assert.equal(T('s-x').closedBy, 'resumed');
+  await router.enqueue('c1', '[任务结束 id=s-x 状态=done]\n做完了', { taskId: 's-x', kind: 'done' });
+  assert.equal(isOpen(T('s-x-2')), true);
+});
+
+test('表情触发的强制关闭只认点在这个任务的消息上的', async () => {
+  const { router, idle, user, T } = rig([
+    TASK('t-r', 'DO_COMMIT'), '<reply>改好了</reply>',
+    '<close task="t-r"/>', // owner 要关：清单拦下
+    '<close task="t-r" force="true"/>', // 表情点在别的任务的消息上
+    '<close task="t-r" force="true"/>', // 表情点在 t-r 的清单上
+  ]);
+  await user('做 R'); await idle();
+  await user('关掉 t-r');
+  assert.ok(T('t-r').closeRefusedAt);
+  const react = (taskId, msgId) => router.enqueue('c1', '[用户消息]\n（点了表情 OK，表示同意 / 可以）', { senderId: 'owner', owner: true, msgId, reaction: { emoji: 'OK', msgId, taskId } });
+  await react('t-other', 'u90');
+  assert.equal(isOpen(T('t-r')), true);
+  await react('t-r', 'u91');
+  assert.ok(T('t-r').closedAt);
+});
+
 test('owner 说话的一轮：已了结的任务直接关；有遗留时照旧发清单拦下', async () => {
   const { idle, user, T, sent } = rig([
     TASK('t-h'), '<reply>做完了</reply>',
@@ -342,7 +401,7 @@ test('系统提示词带上默认策略：回复要短、待决定清单、表�
   const sys = fs.readFileSync(args[args.indexOf('--system-prompt-file') + 1], 'utf8');
   for (const re of [
     /回复要短[\s\S]*只说结论和需要 owner 决定的事[\s\S]*他问了再展开/,
-    /每次 <reply> 末尾都附一份带序号的「待你决定」清单，每项一句话写明决定什么和你的建议/,
+    /每次给 owner 的 <reply> 末尾都附一份带序号的「待你决定」清单，每项一句话写明决定什么[^。]*和你的建议，直到他答复为止/,
     /在需要他拍板的那条消息本身[\s\S]*同意类表情[\s\S]*算他本人明确同意[\s\S]*点在其他消息或旧通知上的不算/,
     /推送成功后，系统自动清理这个任务的 worktree（分支保留），不用问 owner/,
     /会丢失数据且无法恢复的删除（如带 --force 删有改动的 worktree）[\s\S]*读真正的密钥文件，以及核实不了、拿不准的/,
@@ -351,6 +410,10 @@ test('系统提示词带上默认策略：回复要短、待决定清单、表�
   ]) assert.match(sys, re);
   // 旧的、与默认策略矛盾的条文已经删掉
   for (const re of [/你不许自己关闭任务/, /没有遗留时也问一句/, /回复尽量短/]) assert.doesNotMatch(sys, re);
+  // 关掉合并后清理 worktree 的开关：提示词里不再说系统会清理
+  router.cfg.router.merge = { cleanWorktree: false };
+  const off = await router.launchSpec('c1');
+  assert.doesNotMatch(fs.readFileSync(off.args[off.args.indexOf('--system-prompt-file') + 1], 'utf8'), /自动清理这个任务的 worktree/);
 });
 
 // ---------- 自动关闭 ----------
