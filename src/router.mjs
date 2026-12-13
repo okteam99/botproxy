@@ -1425,6 +1425,7 @@ export class Router {
     const done = Promise.resolve()
       .then(() => this.mergeBranch({
         repo: rec.repo, branch: rec.branch, push: rec.push, worktree: rec.worktree || '', cleanWorktree: mc.cleanWorktree !== false,
+        mayClean: (p) => !Object.values(this.state.data.tasks).some((o) => (o.status === 'running' || o.status === 'queued') && o.worktree?.path === p),
         verify: (mc.verify || {})[rec.repo] || '', verifyTimeoutSec: mc.verifyTimeoutSec || 900, pushTimeoutSec: mc.pushTimeoutSec || 120, log,
       }))
       .catch((e) => ({ status: 'failed', pushed: false, text: `合并出错：${e.message}` }))
@@ -1433,7 +1434,8 @@ export class Router {
         delete (this.state.data.merges || {})[rec.id];
         const t = this.state.data.tasks[rec.task];
         if (t && (r.status === 'merged' || r.status === 'already')) t.merged = { at: Date.now(), into: r.target || '', pushed: Boolean(r.pushed) };
-        if (t && r.cleanup?.done) t.worktreeRemoved = true; // 推送成功后 worktree 已清理（分支保留）
+        // 推送成功后 worktree 已清理（分支保留）：共用这个目录的续接任务一起标上
+        if (r.cleanup?.done && rec.worktree) for (const o of Object.values(this.state.data.tasks)) if (o.worktree?.path === rec.worktree) o.worktreeRemoved = true;
         this.state.save();
         log(`merge ${rec.id} ${r.status}${r.pushed ? ' pushed' : ''} (${Math.round((Date.now() - rec.started) / 1000)}s)`);
         return this.mergeEvent(rec, r.status, r.text, r.pushed);

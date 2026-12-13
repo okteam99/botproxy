@@ -105,23 +105,26 @@ export function describeMerge(r) {
 
 /**
  * 合并结果已经在远端后清理任务的 worktree：只用 git worktree remove（不加 --force），分支保留。
- * 有没提交的改动、或 worktree 里有没合并进去的提交时不动。永不抛错，返回 { done, reason }。
+ * 正被别的任务使用、有没提交的改动、不在任务分支上、或里面有没合并进去的提交时不动。永不抛错，返回 { done, reason }。
+ * mayClean(path)：调用方判断这个目录现在能不能删（比如有没有运行中的任务在用），删之前那一刻才问。
  */
-async function cleanWorktreeAfterPush({ repo, worktree, head, log }) {
+async function cleanWorktreeAfterPush({ repo, worktree, branch, head, mayClean, log }) {
   try {
     if (!fs.existsSync(worktree)) {
       await run('git', ['-C', repo, 'worktree', 'prune']);
       return { done: true, reason: '目录早已不在' };
     }
     if (fs.realpathSync(worktree) === fs.realpathSync(repo)) return { done: false, reason: '它就是主目录' };
-    const ws = await run('git', ['-C', worktree, 'status', '--porcelain']);
+    if (mayClean && !(await mayClean(worktree))) return { done: false, reason: '它正被运行中或排队的任务使用' };
+    const ws = await run('git', ['-C', worktree, 'status', '--porcelain', '--untracked-files=all']);
     if (ws.code !== 0) return { done: false, reason: `读不到它的状态：${tailOf(ws.err, 200)}` };
     if (ws.out) return { done: false, reason: `里面有 ${ws.out.split('\n').length} 个文件的改动没有提交` };
-    const wh = await run('git', ['-C', worktree, 'rev-parse', 'HEAD']);
-    if (wh.code !== 0 || (await run('git', ['-C', repo, 'merge-base', '--is-ancestor', wh.out, head])).code !== 0) {
-      return { done: false, reason: '里面有没合并进去的提交' };
-    }
-    const rm = await run('git', ['-C', repo, 'worktree', 'remove', worktree]);
+    const sym = await run('git', ['-C', worktree, 'symbolic-ref', '-q', 'HEAD']);
+    if (sym.code !== 0 || sym.out !== `refs/heads/${branch}`) return { done: false, reason: `它现在不在分支 ${branch} 上` };
+    const wh = await run('git', ['-C', worktree, 'rev-parse', '--verify', '--quiet', 'HEAD']);
+    if (wh.code !== 0 || !wh.out || !head) return { done: false, reason: '读不到它或主目录的 HEAD' };
+    if ((await run('git', ['-C', repo, 'merge-base', '--is-ancestor', wh.out, head])).code !== 0) return { done: false, reason: '里面有没合并进去的提交' };
+    const rm = await run('git', ['-C', repo, 'worktree', 'remove', worktree], { timeoutSec: 600 }); // 目录大时删得慢，别中途杀掉
     if (rm.code !== 0) {
       log(`worktree cleanup failed: ${worktree} — ${tailOf(rm.err, 300).split('\n')[0]}`);
       return { done: false, reason: `git worktree remove 失败：${tailOf(rm.err, 200).replace(/\s*\n\s*/g, ' / ') || `退出码 ${rm.code}`}` };
@@ -133,7 +136,7 @@ async function cleanWorktreeAfterPush({ repo, worktree, head, log }) {
   }
 }
 
-async function doMerge({ repo, branch, push = false, verify = '', worktree = '', cleanWorktree = false, verifyTimeoutSec = 900, pushTimeoutSec = 120, log = () => {} }) {
+async function doMerge({ repo, branch, push = false, verify = '', worktree = '', cleanWorktree = false, mayClean = null, verifyTimeoutSec = 900, pushTimeoutSec = 120, log = () => {} }) {
   const r = {
     status: 'failed', ff: false, repo, branch, target: '', before: '', after: '', beforeFull: '', afterFull: '', commits: 0, conflicts: [],
     verify: null, pushed: false, push: null, pushSkipped: '', restored: false, reason: '', worktree, worktreeDirty: 0, cleanup: null, text: '',
@@ -274,7 +277,7 @@ async function doMerge({ repo, branch, push = false, verify = '', worktree = '',
   }
 
   // ---- 6. 清理任务 worktree：只在合并结果已经在远端时；失败只记下原因，不影响合并结果 ----
-  if (cleanWorktree && worktree && onRemote) r.cleanup = await cleanWorktreeAfterPush({ repo, worktree, head: await head(), log });
+  if (cleanWorktree && worktree && onRemote) r.cleanup = await cleanWorktreeAfterPush({ repo, worktree, branch, head: await head(), mayClean, log });
   return done(r.status);
 }
 

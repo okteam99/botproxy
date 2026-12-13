@@ -546,7 +546,7 @@ test('<merge>：这一轮立刻结束，后台合并，结果作为事件回来�
   assert.deepEqual(sent, [{ text: '开始合并', replyTo: 'u1', quote: true }]);
   assert.equal(router.inflight, 0); // 这一轮已经结束
   assert.equal(router.busy, true); // 但合并还在进行：自动更新要等它
-  assert.deepEqual(seen, [{ repo: '/repo', branch: 'botproxy/t1', push: true, worktree: '/wt/t1', cleanWorktree: true, verify: 'npm test', verifyTimeoutSec: 7, pushTimeoutSec: 8, log: seen[0].log }]);
+  assert.deepEqual(seen, [{ repo: '/repo', branch: 'botproxy/t1', push: true, worktree: '/wt/t1', cleanWorktree: true, mayClean: seen[0].mayClean, verify: 'npm test', verifyTimeoutSec: 7, pushTimeoutSec: 8, log: seen[0].log }]);
   assert.equal(Object.values(state.data.merges)[0].task, 't1');
   await router.enqueue('c1', '[用户消息]\n在吗', { msgId: 'u2', owner: true }); // 合并期间照常接话
   release();
@@ -574,6 +574,8 @@ test('<merge>：合并推送后 worktree 清理了就在任务状态里标成已
   };
   const ok = await run({ status: 'merged', target: 'main', pushed: true, cleanup: { done: true, reason: '' }, text: '已推送。任务的 worktree（/wt/t1）已清理，分支 botproxy/t1 保留。' });
   assert.equal(ok.seen[0].cleanWorktree, true);
+  assert.equal(ok.seen[0].mayClean('/wt/t1'), true);
+  assert.equal(ok.seen[0].mayClean('/wt/t3'), false); // t3 还在运行：它的目录不能删
   assert.equal(ok.state.data.tasks.t1.worktreeRemoved, true);
   assert.match(ok.asked[1], /worktree（\/wt\/t1）已清理/);
   const kept = await run({ status: 'merged', target: 'main', pushed: true, cleanup: { done: false, reason: 'git worktree remove 失败' }, text: '已推送。' });

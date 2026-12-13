@@ -377,8 +377,9 @@ test('清理 worktree：已合入且上游早已包含时也清理；没传 clea
 });
 
 test('清理 worktree：有没提交的改动 / 只合并没推送 / 推送被拒 / 冲突 / 有没合进去的提交时都不清理', async () => {
-  // 有没提交的改动（含未跟踪文件）
+  // 有没提交的改动（未跟踪文件；用户把 status.showUntrackedFiles 关了也要看得到）
   let s = mkTask();
+  git(s.repo, 'config', 'status.showUntrackedFiles', 'no');
   fs.writeFileSync(path.join(s.wt, 'wip.txt'), 'wip\n');
   let r = await mergeBranch({ repo: s.repo, branch: s.branch, push: true, worktree: s.wt, cleanWorktree: true });
   assert.equal(r.pushed, true);
@@ -418,7 +419,28 @@ test('清理 worktree：有没提交的改动 / 只合并没推送 / 推送被�
   commit(s.wt, 'd.txt', 'd\n');
   r = await mergeBranch({ repo: s.repo, branch: s.branch, push: true, worktree: s.wt, cleanWorktree: true });
   assert.equal(r.pushed, true);
+  assert.deepEqual(r.cleanup, { done: false, reason: '它现在不在分支 botproxy/fix-it 上' });
+  assert.equal(fs.existsSync(s.wt), true);
+  // 正被运行中的任务使用（调用方说不能删）
+  s = mkTask();
+  const asked = [];
+  r = await mergeBranch({ repo: s.repo, branch: s.branch, push: true, worktree: s.wt, cleanWorktree: true, mayClean: (p) => { asked.push(p); return false; } });
+  assert.equal(r.pushed, true);
+  assert.deepEqual(asked, [s.wt]);
+  assert.deepEqual(r.cleanup, { done: false, reason: '它正被运行中或排队的任务使用' });
+  assert.equal(fs.existsSync(s.wt), true);
+  // 合并之后、清理之前分支上又有了新提交（比如续接的任务刚提交）
+  s = mkTask();
+  r = await mergeBranch({ repo: s.repo, branch: s.branch, push: true, worktree: s.wt, cleanWorktree: true, mayClean: () => { commit(s.wt, 'late.txt', 'late\n'); return true; } });
+  assert.equal(r.pushed, true);
   assert.deepEqual(r.cleanup, { done: false, reason: '里面有没合并进去的提交' });
+  assert.equal(fs.existsSync(path.join(s.wt, 'late.txt')), true);
+  // mayClean 抛错：不清理，合并结果照常
+  s = mkTask();
+  r = await mergeBranch({ repo: s.repo, branch: s.branch, push: true, worktree: s.wt, cleanWorktree: true, mayClean: () => { throw new Error('boom'); } });
+  assert.equal(r.status, 'merged');
+  assert.equal(r.pushed, true);
+  assert.deepEqual(r.cleanup, { done: false, reason: '清理出错：boom' });
   assert.equal(fs.existsSync(s.wt), true);
 });
 
