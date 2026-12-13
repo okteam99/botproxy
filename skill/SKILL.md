@@ -1,13 +1,13 @@
 ---
 name: botproxy
-description: 启动 / 停止 / 查看飞书 bot 代理（botproxy）。用户说「启动飞书 bot」「开 bot」「botproxy」「bot 状态」「停掉 bot」时使用。启动后用户在飞书里和 bot 对话，实际由本机的 router 会话接话，并把任务派给后台的 claude -p / codex exec。
+description: 启动 / 停止 / 查看飞书 bot 代理（botproxy），并引导用户完成飞书一侧的配置。用户说「启动飞书 bot」「开 bot」「botproxy」「bot 状态」「停掉 bot」时使用。启动后用户在飞书里和 bot 对话，实际由本机的 router 会话接话，并把任务派给后台的 claude -p / codex exec。
 ---
 
 # botproxy
 
-botproxy 是一个本机常驻进程：飞书长连接收消息 → router（无工具的 claude 会话）→ 后台子任务（`claude -p` / `codex exec`）→ 结果由 router 转述回飞书。你（当前会话）只负责管理这个进程，不要自己充当 router。
+botproxy 是一个本机常驻进程：飞书长连接收消息 → router（无工具的 claude 会话）→ 后台子任务（`claude -p` / `codex exec`）→ 结果由 router 转述回飞书。你（当前会话）只负责管理这个进程和引导用户配置，不要自己充当 router。
 
-命令入口：`node /workspace/botproxy/bin/botproxy.mjs <命令>`
+命令入口是本 skill 目录上一级的 `bin/botproxy.mjs`（skill 目录是指向仓库 `skill/` 的链接，先用 `readlink -f` 找到真实路径）。下文写作 `botproxy <命令>`，实际执行 `node <仓库>/bin/botproxy.mjs <命令>`。
 
 | 用户想做的 | 命令 |
 |---|---|
@@ -17,18 +17,32 @@ botproxy 是一个本机常驻进程：飞书长连接收消息 → router（无
 | 看状态与最近任务 | `status` |
 | 看日志 | `logs 60` |
 
-## 启动流程
+## 启动
 
-1. 运行 `start`。
-2. 如果提示缺少飞书凭据：运行 `init`，告诉用户编辑 `~/.config/botproxy/config.json` 填 `feishu.appId` / `feishu.appSecret`（不要让用户把 Secret 贴进对话；如果已经贴了，写进配置文件即可，不要回显）。飞书开放平台一侧需要：自建应用、开启机器人能力、事件订阅方式选「长连接」、订阅 `im.message.receive_v1`、开通 `im:message` 与 `im:message:send_as_bot` 权限并发布版本。
-3. 如果提示还没有允许的用户：让用户在飞书里给 bot 发一条消息，bot 会回复他的 open_id；把它写进 `feishu.allowedOpenIds`，再 `restart`。
-4. 启动成功后用一句话告诉用户可以去飞书对话了。
+先运行 `start`。成功就用一句话告诉用户可以去飞书对话了。提示缺凭据或没有允许的用户时，进入下面的引导。
 
-## 注意
+## 引导用户配置飞书
 
-- 子任务的权限在配置的 `worker.claudeArgs` / `worker.codexArgs` 里预先放行，工作目录限制在 `worker.workspaceRoot` 之下。用户要求放宽时改这里并 `restart`，改之前说明影响：这个 bot 能在本机执行命令。
-- 私聊 bot 是前台，不接活：它问用户要处理哪个项目（本机目录或 GitHub 地址，地址会克隆到 `worker.workspaceRoot` 下），自动建一个项目群并绑定，之后的工作都在群里。自动建群需要应用有 `im:chat` 权限；没有时 bot 会提示手动建群再 `/bind`。
-- 一个 botproxy 管多个项目：每个飞书群绑定一个项目目录（群里发 `/bind /workspace/项目`，或直接说「这个群绑定到 X」），每个群有自己的 router 会话。不要为多个项目起多个 botproxy（同一个飞书应用多开会互相抢消息）。
+用户不需要看文档，由你带着做。**一次只给一步**，等用户说做完了再给下一步；用户卡住时问他页面上看到了什么。
+
+1. **建应用**：打开 https://open.feishu.cn/app ，点「创建企业自建应用」，名称随意（比如「我的 Claude」）。
+2. **开机器人**：进入应用 →「添加应用能力」→ 添加「机器人」。
+3. **开权限**：「权限管理」里搜索并开通三项：`im:message`、`im:message:send_as_bot`、`im:chat`。
+4. **拿凭据**：「凭证与基础信息」页有 App ID 和 App Secret。运行 `init`，请用户自己把这两项填进 `~/.config/botproxy/config.json` 的 `feishu.appId` / `feishu.appSecret`，填好告诉你。不要让用户把 Secret 贴进对话；如果已经贴了，由你写进配置文件，不要回显。
+5. **启动**：运行 `start`。这一步要先于下一步：飞书保存「长连接」方式时要求应用已经有在线的连接。
+6. **订阅事件**：「事件与回调」→ 订阅方式选「使用长连接接收事件」→ 添加事件 `im.message.receive_v1`（接收消息）。
+7. **发布**：「版本管理与发布」→ 创建版本 → 发布。企业有审核的话等管理员通过。
+8. **登记本人**：请用户在飞书里搜到这个 bot，随便发一条消息。bot 会回复他的 open_id（`ou_` 开头）。请用户把它发给你，你写进配置的 `feishu.allowedOpenIds`，然后 `restart`。在这之前 bot 不执行任何东西。
+9. **完成**：告诉用户现在私聊 bot，说想处理哪个项目（本机目录或 GitHub 地址），bot 会建好项目群并发群名片，之后在群里说要做什么。
+
+哪一步之后收不到消息或没有回复：运行 `logs 60` 看原因，对照上面的步骤检查（最常见的是没发布版本、没订阅事件、权限没开）。
+
+## 工作方式（回答用户问题时用）
+
+- 私聊 bot 是前台，不接活：它问用户要处理哪个项目，自动建一个项目群并绑定目录（GitHub 地址会克隆到 `worker.workspaceRoot` 下）。没有 `im:chat` 权限时 bot 会提示手动建群再 `/bind`。
+- 一个 botproxy 管多个项目，每个群有自己的 router 会话。不要为多个项目起多个 botproxy：同一个飞书应用多开会互相抢消息。
 - 改代码的任务在 git 仓库里各自得到一个 worktree（`worker.worktreeRoot` 下）和 `botproxy/…` 分支，主目录不动；没有改动的自动清理，有改动的保留到用户发 `/clean <任务号>`。
-- 飞书里可用的内置指令：`/status`、`/bind <目录>`、`/unbind`、`/new`（router 开新对话）、`/cancel t3`、`/clean t3`。
-- 排查问题先看 `logs`。不连飞书的本地验证：`chat`（终端里直接和 router 对话）。
+- 子代理遇到没有预先放行的操作时交给 router：用户说过的事直接允许，超出范围或不可逆的事转问用户。
+- 群里只响应 @ bot 的消息。群内指令：`/status`、`/bind <目录>`、`/unbind`、`/new`、`/cancel t3`、`/clean t3`。
+- 子任务预先放行的操作在配置的 `worker.claudeArgs` / `worker.codexArgs` 里，工作目录限制在 `worker.workspaceRoot` 之下。用户要求放宽时改这里并 `restart`，改之前说明影响：这个 bot 能在本机执行命令。
+- 不连飞书的本地验证：`chat`（终端里用「@私聊 文字」「@g1 文字」切换会话）。
