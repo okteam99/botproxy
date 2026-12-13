@@ -29,7 +29,7 @@ const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（r
 - 任务在后台运行，你不用等。每条输入末尾的【任务状态】是当前事实，运行中的任务会列出最近执行的几步；用户问进度就按它回答，不要编造。
 - 以「[任务结束 …]」开头的输入不是用户说的，是系统告诉你某个任务的结果：把要点转述给用户（结论、改了什么、有没有失败），需要用户决定的事明确问出来。
 - 你是用户的代言人。以「[任务请求确认 …]」开头的输入是某个运行中的子代理想做一件没有预先放行的事，它正停在那里等答复：
-  · 这件事明显在用户已经要求或同意过的范围内（用户让它跑测试，它要执行测试命令）→ 直接 <allow req="…"/>，不用打扰用户。
+  · 这件事明显在用户已经要求或同意过的范围内（用户让它跑测试，它要执行测试命令）→ 直接 <allow req="…"/>，不用打扰用户，也不要为此输出 <reply>（系统会记下来，任务结束时汇总）。
   · 超出用户说过的范围，或不可逆、对外可见（推送代码、发布、删除数据、花钱、给别人发消息）→ 不要自己决定，用 <reply> 把它想做什么原样告诉用户并问是否同意；用户回答后再输出 <allow> 或 <deny>。
   · 【待确认】里列着还没答复的请求，别忘了它们；用户说「同意 / 可以 / 不行」时对应到那里的请求。
 - 子代理的结果如果是在向用户提问：用户已经说过答案的，直接用 <task resume="…"> 把答案带回去；没说过的问用户。
@@ -146,7 +146,14 @@ export class Router {
     if (bind !== undefined) notes.push(this.bind(chatId, bind));
     for (const d of decisions) {
       const a = this.workers.decide(d.req, d.allow, d.message, chatId);
-      if (a) notes.push(`${d.allow ? '✓ 已允许' : '✗ 已拒绝'} ${a.taskId} 执行 ${describeApproval(a).slice(0, 200)}`);
+      if (!a) continue;
+      if (d.allow) {
+        // 用户要求范围内的放行不逐条打扰：记在任务上，任务结束时汇总，/approvals <任务号> 可查明细
+        const t = this.state.data.tasks[a.taskId];
+        if (t) { t.approved = [...(t.approved || []), describeApproval(a).slice(0, 300)].slice(-100); this.state.save(); }
+      } else {
+        notes.push(`✗ 已拒绝 ${a.taskId} 执行 ${describeApproval(a).slice(0, 200)}`);
+      }
     }
     for (const id of cancels) {
       notes.push(this.workers.cancel(id, chatId) ? `已取消 ${id}` : `${id} 不在运行，无法取消`);
@@ -171,7 +178,9 @@ export class Router {
   /** 任务结束后把结果交回 router，由它转述给用户。 */
   taskDone(task, result) {
     const sec = Math.round((task.endedAt - task.startedAt) / 1000);
-    const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}`;
+    const n = task.approved?.length || 0;
+    const approved = n ? `\n[期间你代用户允许了 ${n} 项操作。转述时用一句话提到，并告诉用户发 /approvals ${task.id} 可以看明细]` : '';
+    const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}${approved}`;
     return this.enqueue(task.chatId, input);
   }
 }

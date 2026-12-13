@@ -30,6 +30,12 @@ export async function runDaemon(transport, cfg = loadConfig()) {
     }
     if (cmd === '/unbind') { await send(chatId, router.bind(chatId, '')); return true; }
     if (cmd === '/clean') { await send(chatId, workers.cleanWorktree(arg, chatId)); return true; }
+    if (cmd === '/approvals') {
+      const t = state.data.tasks[arg];
+      const list = t && t.chatId === chatId ? (t.approved || []) : null;
+      await send(chatId, !list ? `找不到任务 ${arg || '（未指定）'}。` : list.length ? `${arg} 期间代你允许的操作：\n` + list.map((x, i) => `${i + 1}. ${x}`).join('\n') : `${arg} 没有需要确认的操作。`);
+      return true;
+    }
     if (cmd === '/new') {
       router.reset(chatId);
       await send(chatId, '已开始新的对话（正在运行的任务不受影响）。');
