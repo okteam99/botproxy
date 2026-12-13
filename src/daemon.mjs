@@ -168,8 +168,22 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     return false;
   };
 
-  const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned, rootId, parentId, messageId, inThread, threadTask, replyToNotice }) => {
+  // 表情的含义：明确表示同意 / 不同意的直接翻成话，其余把表情名交给 router 自己理解
+  const YES = new Set(['OK', 'THUMBSUP', 'DONE', 'Yes', 'LGTM', 'JIAYI', 'CheckMark', 'Get', 'OnIt', 'MUSCLE', 'APPLAUSE', 'SALUTE']);
+  const NO = new Set(['No', 'ThumbsDown', 'CrossMark', 'ERROR']);
+  const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned, rootId, parentId, messageId, inThread, threadTask, replyToNotice, reaction }) => {
     try {
+      if (reaction) {
+        // 只认点在「@ 他的通知」或任务起始消息上的表情，等于对那个任务回了一句话
+        const taskId = (state.data.notices || {})[parentId] || (state.data.anchors || {})[parentId];
+        const t = state.data.tasks[taskId];
+        if (!t) return;
+        chatId = t.chatId; chatType = 'group'; mentioned = true;
+        replyToNotice = (state.data.notices || {})[parentId] ? parentId : undefined;
+        if (!replyToNotice) rootId = parentId;
+        text = YES.has(reaction) ? `（点了表情 ${reaction}，表示同意 / 可以）` : NO.has(reaction) ? `（点了表情 ${reaction}，表示不同意 / 不要）` : `（点了表情 ${reaction}）`;
+        log(`reaction ${reaction} on ${parentId} -> task ${taskId}`);
+      }
       lastActivity = Date.now();
       if (chatType === 'group' && !mentioned) {
         // 没 @ 的群消息只有应用开通了「获取群组中所有消息」才会送到。

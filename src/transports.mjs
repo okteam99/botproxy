@@ -23,6 +23,9 @@ export function consoleTransport() {
         const th = text.match(/^#(\S+)\s+([\s\S]+)$/);
         if (th) text = th[2];
         // 「^ 文字」= 回复最近一条 @ 你的通知
+        // 「!OK」= 给最近一条 @ 你的通知点表情
+        const re = text.match(/^!(\w+)$/);
+        if (re) { onMessage({ reaction: re[1], parentId: lastMention, senderId: 'local', trusted: true }); return; }
         const rp = text.match(/^\^(m\d+)?\s+([\s\S]+)$/);
         if (rp) { text = rp[2]; rp[1] ||= lastMention; }
         if (text) onMessage({ chatId: current, chatType: current === 'p2p' ? 'p2p' : 'group', mentioned: true, threadTask: th ? th[1] : undefined, parentId: rp ? rp[1] : undefined, messageId: `u${++msgSeq}`, senderId: 'local', text, trusted: true });
@@ -82,6 +85,13 @@ export async function feishuTransport(cfg) {
     name: 'feishu',
     async start(onMessage) {
       const dispatcher = new lark.EventDispatcher({}).register({
+        // 用户给消息点表情（需要在后台订阅这个事件）。事件里没有会话 id，由守护进程按消息 id 对回任务
+        'im.message.reaction.created_v1': async (data) => {
+          const emoji = data?.reaction_type?.emoji_type;
+          const senderId = data?.user_id?.open_id;
+          if (!emoji || !senderId || data.operator_type !== 'user' || !data.message_id) return;
+          setImmediate(() => onMessage({ reaction: emoji, parentId: data.message_id, senderId }));
+        },
         'im.message.receive_v1': async (data) => {
           // 飞书 3 秒内没收到确认会重发：这里立即返回，处理放到后面。
           const { message, sender } = data;
