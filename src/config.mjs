@@ -27,6 +27,7 @@ export const DEFAULT_CONFIG = {
   router: {
     model: '', // 空 = claude 默认模型
     timeoutSec: 300,
+    ackAfterSec: 8, // 用户说话后超过这么久还没回复，先回一句「收到，正在看…」
     // 大总管自己能用的工具：一两分钟内能做完的事它直接做，耗时的活才派任务。空数组 = 不给工具。
     // 这里没列的操作（rm、push、装依赖等）它做不了，会转成派任务或来问用户
     tools: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'WebSearch', 'WebFetch',

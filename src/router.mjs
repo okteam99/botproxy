@@ -260,12 +260,19 @@ export class Router {
     const threadOf = (taskId) => tasksById[taskId]?.anchor || null;
     const home = ctx.taskId ? threadOf(ctx.taskId) : (ctx.replyTo || null);
     let raw;
+    // 用户说了话而大总管要看一会儿（读文件、查资料）：先回一句，别让人以为没反应
+    const userTurn = !ctx.kind || ctx.kind === 'notice' || ctx.kind === 'thread';
+    const ack = userTurn ? setTimeout(() => {
+      this.send(chatId, '收到，正在看…', { replyTo: ctx.kind === 'thread' ? home : (ctx.userMsgId || home), quote: ctx.kind === 'notice' && !ctx.userInThread }).catch(() => {});
+    }, (this.cfg.router.ackAfterSec ?? 8) * 1000) : null;
     try {
       raw = await this.ask(chatId, input + this.statusBlock(chatId));
     } catch (e) {
+      clearTimeout(ack);
       await this.send(chatId, `router 出错：${e.message}`, { replyTo: home });
       return;
     }
+    clearTimeout(ack);
     const parsed = parseRouterOutput(raw);
     const { reply, tasks, cancels, decisions, waits } = parsed;
     let { bind } = parsed;
