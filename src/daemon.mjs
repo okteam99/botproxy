@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { loadConfig, State, log } from './config.mjs';
 import { Workers } from './workers.mjs';
@@ -168,6 +169,77 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     return false;
   };
 
+  // ---- 咨询群：owner 以外的人来问问题 ----
+  const ownerId = cfg.feishu.allowedOpenIds[0] || 'local';
+  if (cfg.feishu.allowedOpenIds.length > 1) log('allowedOpenIds 里有多个人：只有第一个是 owner，其余的人按「提问人」对待');
+  state.data.consults ||= {}; state.data.guests ||= {}; state.data.consultAsk ||= {};
+  const fromGuest = async ({ chatId, chatType, senderId, text }) => {
+    let groupId = chatId;
+    let c = state.data.consults[chatId];
+    if (chatType === 'group') {
+      // 干活群和别的群里，owner 以外的人说话一律不理；咨询群里只认它的提问人
+      if (!c || c.guest !== senderId) { log(`ignored message from ${senderId} in ${chatId}`); return; }
+    } else {
+      const found = Object.entries(state.data.consults).find(([, x]) => x.guest === senderId && !x.declined);
+      if (found) [groupId, c] = found;
+      else {
+        try { groupId = await transport.createGroup({ name: '咨询群', userOpenIds: [ownerId, senderId] }); } catch (e) {
+          log('create consult group failed:', e.message);
+          await send(chatId, '我现在没法为你拉咨询群，请直接联系 bot 的主人。');
+          return;
+        }
+        const name = (transport.userName && await transport.userName(groupId, senderId).catch(() => '')) || '同事';
+        if (transport.renameGroup) await transport.renameGroup(groupId, `咨询 · ${name}`).catch((e) => log('rename consult group failed:', e.message));
+        c = state.data.consults[groupId] = { guest: senderId, name, createdAt: Date.now(), approved: Boolean(state.data.guests[senderId]?.approved), pending: [] };
+        state.save();
+        log(`consult group ${groupId} created for ${senderId} (${name})`);
+      }
+      if (transport.shareChat) await transport.shareChat(chatId, groupId).catch((e) => log('share consult group failed:', e.message));
+      await send(chatId, '问题在咨询群里处理（群里有我和主人），点上面的群名片过去看。你的问题我已经带过去了。');
+      await send(groupId, `${c.name} 的问题：${text}`);
+    }
+    if (!c.approved) {
+      c.pending.push(text);
+      if (!c.asked) {
+        c.asked = true;
+        const id = await send(groupId, `${c.name} 第一次来问问题。你回复「可以」或给这条消息点 OK，我就开始处理（只读地排查和调研，不改任何东西）；回复「不行」则不处理。同意之后他再来问就不用确认了。`, { mention: ownerId });
+        if (id) state.data.consultAsk[id] = groupId;
+      }
+      state.save();
+      return;
+    }
+    await router.enqueue(groupId, `[提问人 ${c.name}说]\n${text}`, { senderId, guest: true });
+  };
+  const ownerDecides = async (chatId, c, text) => {
+    const t = text.trim();
+    if (/^(可以|好|行|同意|ok|okay|yes|y|嗯|可)([\s，,。.!！]|$)/i.test(t)) {
+      c.approved = true;
+      state.data.guests[c.guest] = { approved: true, name: c.name, at: Date.now() };
+      const pending = c.pending.splice(0);
+      state.save();
+      await send(chatId, '好，开始处理。');
+      if (pending.length) await router.enqueue(chatId, `[提问人 ${c.name}说]\n${pending.join('\n')}`, { senderId: c.guest, guest: true });
+    } else if (/^(不行|不可以|不用|不同意|算了|no|n)([\s，,。.!！]|$)/i.test(t)) {
+      c.declined = true; c.pending = [];
+      state.save();
+      await send(chatId, '主人这边不方便处理这个问题。', { mention: c.guest });
+    } else {
+      await send(chatId, `还没决定要不要处理 ${c.name} 的问题：回复「可以」或「不行」。`);
+    }
+  };
+  // 主人在咨询群里同意了一项改动：交到那个项目的干活群去建任务
+  router.onHandoff = async (chatId, { project, title, body }) => {
+    const c = state.data.consults[chatId] || {};
+    let abs;
+    try { abs = workers.resolveCwd(project); } catch (e) { await send(chatId, `没能转到干活群：${e.message}`); return; }
+    const hit = Object.entries(state.data.bindings).find(([id, p]) => !state.data.consults[id] && (abs === p || abs.startsWith(p + path.sep)));
+    if (!hit) { await send(chatId, `「${abs}」还没有干活群。请主人私聊我说要处理这个项目，群开好后再在这里说一次。`); return; }
+    const [workChat] = hit;
+    await send(workChat, `（来自咨询群「${c.name || ''}」，你已同意要做）${title}`);
+    await router.enqueue(workChat, `[用户消息]\n${body}\n\n（背景：这件事由 ${c.name || '别人'} 在咨询群里提出，你已经在咨询群里同意要做。）`, { senderId: ownerId });
+    await send(chatId, `已交到「${state.data.groups?.[workChat]?.name || abs}」去做：${title}。进展在那个群里。`);
+  };
+
   // 表情的含义：明确表示同意 / 不同意的直接翻成话，其余把表情名交给 router 自己理解
   const YES = new Set(['OK', 'THUMBSUP', 'DONE', 'Yes', 'LGTM', 'JIAYI', 'CheckMark', 'Get', 'OnIt', 'MUSCLE', 'APPLAUSE', 'SALUTE']);
   const NO = new Set(['No', 'ThumbsDown', 'CrossMark', 'ERROR']);
@@ -177,26 +249,38 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
         // 只认点在「@ 他的通知」或任务起始消息上的表情，等于对那个任务回了一句话
         const taskId = (state.data.notices || {})[parentId] || (state.data.anchors || {})[parentId];
         const t = state.data.tasks[taskId];
-        if (!t) return;
-        chatId = t.chatId; chatType = 'group'; mentioned = true;
-        replyToNotice = (state.data.notices || {})[parentId] ? parentId : undefined;
-        if (!replyToNotice) rootId = parentId;
-        text = YES.has(reaction) ? `（点了表情 ${reaction}，表示同意 / 可以）` : NO.has(reaction) ? `（点了表情 ${reaction}，表示不同意 / 不要）` : `（点了表情 ${reaction}）`;
+        const askChat = (state.data.consultAsk || {})[parentId];
+        if (!t && askChat) {
+          // 点在「某人第一次来问，是否同意」那条消息上
+          if (!YES.has(reaction) && !NO.has(reaction)) return;
+          chatId = askChat; chatType = 'group'; mentioned = true; text = YES.has(reaction) ? '可以' : '不行';
+        }
+        if (!t && !askChat) return;
+        if (t) { chatId = t.chatId; chatType = 'group'; mentioned = true; }
+        if (t) replyToNotice = (state.data.notices || {})[parentId] ? parentId : undefined;
+        if (t && !replyToNotice) rootId = parentId;
+        if (t) text = YES.has(reaction) ? `（点了表情 ${reaction}，表示同意 / 可以）` : NO.has(reaction) ? `（点了表情 ${reaction}，表示不同意 / 不要）` : `（点了表情 ${reaction}）`;
         log(`reaction ${reaction} on ${parentId} -> task ${taskId}`);
       }
       lastActivity = Date.now();
       if (chatType === 'group' && !mentioned) {
         // 没 @ 的群消息只有应用开通了「获取群组中所有消息」才会送到。
         // 绑定了项目的群里每句话都算对 bot 说的；别的群里不 @ 就不理。
-        if (!state.data.bindings[chatId]) return;
+        if (!state.data.bindings[chatId] && !(state.data.consults || {})[chatId]) return;
         if (!state.data.groupMsgOk) { state.data.groupMsgOk = true; state.save(); }
       }
+      // 大总管只有一个 owner（allowedOpenIds 的第一个）。别人只能来问问题：进咨询群，只读
       const allowed = cfg.feishu.allowedOpenIds;
-      if (!trusted && !allowed.includes(senderId)) {
+      if (!trusted && allowed.length === 0) {
         log(`rejected message from ${senderId}`);
-        if (allowed.length === 0) {
-          await send(chatId, `这个 bot 还没有设置允许的用户。\n你的 open_id：${senderId}\n把它加进配置文件的 feishu.allowedOpenIds 后重启 botproxy。`);
-        }
+        await send(chatId, `这个 bot 还没有设置 owner。\n你的 open_id：${senderId}\n把它填进配置文件的 feishu.allowedOpenIds 后重启 botproxy。`);
+        return;
+      }
+      if (!trusted && senderId !== ownerId) { await fromGuest({ chatId, chatType, senderId, text }); return; }
+      const consult = chatType === 'group' ? (state.data.consults || {})[chatId] : null;
+      if (consult && !consult.approved) { await ownerDecides(chatId, consult, text); return; }
+      if (consult && text.startsWith('/') && !text.startsWith('/status') && !text.startsWith('/cancel') && !text.startsWith('/approvals')) {
+        await send(chatId, '咨询群里只做只读的排查和调研，这个指令请到项目的干活群里用。');
         return;
       }
       log(`message chat=${chatId} len=${text.length}`);
@@ -231,11 +315,11 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
         // 在话题里留一句，记录保持完整
         const name = (transport.userName && await transport.userName(chatId, senderId).catch(() => '')) || '用户';
         if (task.anchor) await send(chatId, `收到 ${name} 的回复：${text}`, { replyTo: task.anchor });
-        await router.enqueue(chatId, `[用户回复了任务 ${task.id}「${task.title}」的通知]\n${text}`, { taskId: task.id, kind: 'notice', userMsgId: messageId, userInThread: inThread, senderId });
+        await router.enqueue(chatId, `[${consult ? '主人' : '用户'}回复了任务 ${task.id}「${task.title}」的通知]\n${text}`, { taskId: task.id, kind: 'notice', userMsgId: messageId, userInThread: inThread, senderId, owner: true });
       } else if (task) {
-        await router.enqueue(chatId, `[用户在任务 ${task.id}「${task.title}」的话题里说]\n${text}`, { taskId: task.id, kind: 'thread', senderId });
+        await router.enqueue(chatId, `[${consult ? '主人' : '用户'}在任务 ${task.id}「${task.title}」的话题里说]\n${text}`, { taskId: task.id, kind: 'thread', senderId, owner: true });
       }
-      else await router.enqueue(chatId, `[用户消息]\n${text}`, { replyTo, senderId });
+      else await router.enqueue(chatId, consult ? `[主人说]\n${text}` : `[用户消息]\n${text}`, { replyTo, senderId, owner: true });
     } catch (e) {
       log('onMessage error', e);
     }

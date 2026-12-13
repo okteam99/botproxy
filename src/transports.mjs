@@ -23,12 +23,15 @@ export function consoleTransport() {
         const th = text.match(/^#(\S+)\s+([\s\S]+)$/);
         if (th) text = th[2];
         // 「^ 文字」= 回复最近一条 @ 你的通知
+        // 「~文字」= 以另一个人（不是 owner）的身份说话
+        const asGuest = text.startsWith('~');
+        if (asGuest) text = text.slice(1).trim();
         // 「!OK」= 给最近一条 @ 你的通知点表情
         const re = text.match(/^!(\w+)$/);
         if (re) { onMessage({ reaction: re[1], parentId: lastMention, senderId: 'local', trusted: true }); return; }
         const rp = text.match(/^\^(m\d+)?\s+([\s\S]+)$/);
         if (rp) { text = rp[2]; rp[1] ||= lastMention; }
-        if (text) onMessage({ chatId: current, chatType: current === 'p2p' ? 'p2p' : 'group', mentioned: true, threadTask: th ? th[1] : undefined, parentId: rp ? rp[1] : undefined, messageId: `u${++msgSeq}`, senderId: 'local', text, trusted: true });
+        if (text) onMessage({ chatId: current, chatType: current === 'p2p' ? 'p2p' : 'group', mentioned: true, threadTask: th ? th[1] : undefined, parentId: rp ? rp[1] : undefined, messageId: `u${++msgSeq}`, senderId: asGuest ? 'guest1' : 'local', text, trusted: !asGuest });
       });
       rl.on('close', () => process.emit('SIGTERM'));
     },
@@ -40,7 +43,7 @@ export function consoleTransport() {
     },
     async renameGroup(chatId, name) { console.log(`\n（群 ${chatId} 改名为「${name}」）\n`); },
     async pin(messageId, on) { console.log(`\n（${on ? '📌 Pin' : '取消 Pin'} ${messageId}）\n`); },
-    async userName() { return 'Liam'; },
+    async userName(chatId, id) { return id === 'guest1' ? '小王' : 'Liam'; },
     async sendPost(chatId, title, rows, opts = {}) {
       const body = rows.map((r) => r.map((x) => (x.href ? `[${x.text}](${x.href})` : x.text)).join('')).join('\n');
       return this.send(chatId, `${title}\n${body}`, opts);
@@ -130,12 +133,12 @@ export async function feishuTransport(cfg) {
       log(`${cfg.feishu.domain} long connection started`);
     },
     /** 建一个项目群：bot 是群主，把用户拉进来。需要应用有 im:chat 权限。 */
-    async createGroup({ name, userOpenId }) {
+    async createGroup({ name, userOpenId, userOpenIds }) {
       let res;
       try {
         res = await client.im.v1.chat.create({
           params: { user_id_type: 'open_id' },
-          data: { name, user_id_list: [userOpenId], chat_mode: 'group', chat_type: 'private' },
+          data: { name, user_id_list: userOpenIds || [userOpenId], chat_mode: 'group', chat_type: 'private' },
         });
       } catch (e) {
         const d = e?.response?.data || {};

@@ -25,7 +25,7 @@
 | `im:message.p2p_msg:readonly` | 接收私聊消息 | 私聊 bot 没反应 |
 | `im:message.group_at_msg:readonly` | 接收群里 @ bot 的消息 | 群里 @ 它也没反应 |
 | `im:message.group_msg` | 接收群里所有消息 | 项目群里每句话都得 @ bot |
-| `im:chat` | 自动建项目群、读群成员名字 | 不能自动建群，要手动建群再发 `/bind <目录>` |
+| `im:chat` | 自动建项目群和咨询群、改群名、读群成员名字 | 不能自动建群，要手动建群再发 `/bind <目录>`；别人来问问题时拉不了咨询群 |
 | `im:message.reactions:read` | 接收表情回复 | 在通知上点 OK 不算回复，要打字 |
 
 事件（「事件与回调」→ 订阅方式选「使用长连接接收事件」；要先启动 botproxy 才能保存）：

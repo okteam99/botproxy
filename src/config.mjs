@@ -34,6 +34,10 @@ export const DEFAULT_CONFIG = {
       'Bash(git status:*)', 'Bash(git log:*)', 'Bash(git diff:*)', 'Bash(git show:*)', 'Bash(git branch:*)', 'Bash(git worktree list:*)',
       'Bash(git add:*)', 'Bash(git commit:*)', 'Bash(git merge:*)'],
   },
+  // 咨询群：别人（不是 owner）来问问题时，拉一个群把 owner 和提问人放进去，只做只读的排查与调研
+  consult: {
+    excludeProjects: [], // 不让咨询群碰的项目目录名（工作区下的一级目录）
+  },
   worker: {
     // 任务的工作目录必须在这个目录之下
     workspaceRoot: '/workspace',

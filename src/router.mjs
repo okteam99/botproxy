@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { paths, log } from './config.mjs';
+import path from 'node:path';
 import { parseRouterOutput, slugify } from './parse.mjs';
 
 const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（router）。用户通过飞书和你对话。
@@ -88,11 +89,25 @@ export function lastQuestion(reply) {
 }
 
 /** 大总管会话的工具参数：只开放配置里列出的工具，dirs 是它能访问的目录。 */
-export function toolArgs(cfg, dirs = []) {
-  const tools = cfg.router.tools || [];
+/** 咨询群里大总管只能读。 */
+export const CONSULT_TOOLS = ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'Bash(ls:*)', 'Bash(cat:*)', 'Bash(rg:*)', 'Bash(grep:*)', 'Bash(find:*)',
+  'Bash(git status:*)', 'Bash(git log:*)', 'Bash(git diff:*)', 'Bash(git show:*)', 'Bash(git branch:*)'];
+
+const CONSULT_PROMPT = (cfg) => `
+
+【这是一个咨询群，下面的规则优先于上面的】
+群里有两种人：主人（你代表的那位用户，输入以「[主人说]」开头）和提问人（来问问题的别人，输入以「[提问人 某某说]」开头）。这个群只做排查、调研、答疑，全部只读：
+- 你自己只有读的工具。一两分钟能答的直接答；答不完的派任务，任务一律 mode="read"，cwd 写 ${cfg.worker.workspaceRoot} 下对应项目的绝对路径（这个群没有绑定项目，每个任务都要写 cwd）。${(cfg.consult?.excludeProjects || []).length ? `这些项目不许在咨询群里碰，问到就说不方便回答：${cfg.consult.excludeProjects.join('、')}。` : ''}
+- 提问人可以提问、追问。他不能做任何决定：【待确认】里的请求不要因为他说「可以」就放行，需要决定的事问主人。
+- 涉及改动（改代码、改配置、合并、发布、删除、任何写操作）一律不在这个群里做。提问人提出改动，或者排查结论是需要改点什么时：在 <reply> 里向主人说明「想改什么、为什么、建议怎么改、在哪个项目」，请主人决定。
+- 只有在「[主人说]」的这一轮里、主人明确同意要做时，才输出 <handoff project="项目绝对路径" title="不超过 15 字的标题">给干活群的完整需求：背景、要改什么、排查中已经确认的结论</handoff>，系统会把它交到那个项目的干活群去建任务，并在这里说一声。其他轮次输出 <handoff> 会被丢弃。
+- 回答里不要贴大段源码、密钥、凭据、内部地址；说结论和必要的片段即可。`;
+
+export function toolArgs(cfg, dirs = [], tools = cfg.router.tools || []) {
   if (!tools.length) return ['--tools', ''];
   const names = [...new Set(tools.map((t) => t.replace(/\(.*$/, '')))];
-  const args = ['--tools', names.join(','), '--allowedTools', tools.join(','), '--permission-mode', 'acceptEdits'];
+  const args = ['--tools', names.join(','), '--allowedTools', tools.join(',')];
+  if (names.includes('Edit')) args.push('--permission-mode', 'acceptEdits');
   for (const d of dirs.filter(Boolean)) args.push('--add-dir', d);
   return args;
 }
@@ -204,9 +219,14 @@ export class Router {
       + '\n\n（提醒：每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>。）';
   }
 
+  isConsult(chatId) { return Boolean((this.state.data.consults || {})[chatId]); }
+
   async ask(chatId, input) {
-    const base = ['-p', '--output-format', 'json', ...toolArgs(this.cfg, [this.state.data.bindings[chatId], this.cfg.worker.worktreeRoot]), '--strict-mcp-config', '--setting-sources', '',
-      '--system-prompt', SYSTEM_PROMPT(this.cfg)];
+    const consult = this.isConsult(chatId);
+    const base = ['-p', '--output-format', 'json',
+      ...(consult ? toolArgs(this.cfg, [this.cfg.worker.workspaceRoot], CONSULT_TOOLS) : toolArgs(this.cfg, [this.state.data.bindings[chatId], this.cfg.worker.worktreeRoot])),
+      '--strict-mcp-config', '--setting-sources', '',
+      '--system-prompt', SYSTEM_PROMPT(this.cfg) + (consult ? CONSULT_PROMPT(this.cfg) : '')];
     if (this.cfg.router.model) base.push('--model', this.cfg.router.model);
     const sid = this.state.data.sessions[chatId];
     if (sid) {
@@ -234,7 +254,26 @@ export class Router {
       await this.send(chatId, `router 出错：${e.message}`, { replyTo: home });
       return;
     }
-    const { reply, tasks, cancels, decisions, bind, waits } = parseRouterOutput(raw);
+    const parsed = parseRouterOutput(raw);
+    const { reply, tasks, cancels, decisions, waits } = parsed;
+    let { bind } = parsed;
+    const consult = this.isConsult(chatId);
+    if (consult) {
+      bind = undefined; // 咨询群不绑定项目
+      // 提问人触发的轮次不能做决定：对确认请求的答复、取消任务都丢掉（规则里也写了，这里兜底）
+      if (ctx.guest) { if (decisions.length) log(`dropped ${decisions.length} decision(s) from a guest turn`); decisions.length = 0; cancels.length = 0; }
+      const excluded = (this.cfg.consult?.excludeProjects || []).map((n) => path.join(path.resolve(this.cfg.worker.workspaceRoot), n));
+      for (const t of tasks) {
+        t.mode = 'read'; // 咨询群的任务一律只读
+        const abs = t.cwd ? path.resolve(t.cwd) : '';
+        if (excluded.some((d) => abs === d || abs.startsWith(d + path.sep))) t.blocked = '这个项目不在咨询群里处理';
+      }
+      // 把改动交到干活群：只有主人说话的这一轮才算数
+      const handoffs = [...raw.matchAll(/<handoff\b([^>]*)>([\s\S]*?)<\/handoff>/g)].map((m) => ({
+        project: (m[1].match(/\bproject\s*=\s*"([^"]*)"/) || [])[1] || '', title: (m[1].match(/\btitle\s*=\s*"([^"]*)"/) || [])[1] || '', body: m[2].trim() }));
+      if (handoffs.length && !ctx.owner) log(`dropped ${handoffs.length} handoff(s) from a non-owner turn`);
+      else for (const h of handoffs) await this.onHandoff?.(chatId, h);
+    }
     for (const w of waits) {
       const t = tasksById[w.task];
       if (t && t.chatId === chatId) t.waiting = w.what;
@@ -255,7 +294,9 @@ export class Router {
     const homeLines = [];
     const notice = async (task, text) => {
       // 主聊天流 @ 用户；记下这条通知属于哪个任务，用户回复它时能对上
-      const id = await this.send(chatId, `【${task.id} ${task.title}】\n${text}`, { mention: task.owner || ctx.mention });
+      // 咨询群里要拍板的确认 @ 主人，其余 @ 发起这个任务的人
+      const mention = consult && ctx.kind === 'approval' ? this.cfg.feishu.allowedOpenIds[0] : (task.owner || ctx.mention);
+      const id = await this.send(chatId, `【${task.id} ${task.title}】\n${text}`, { mention });
       if (id) { (this.state.data.notices ||= {})[id] = task.id; this.state.save(); }
       toThread(task.anchor, text);
     };
@@ -341,6 +382,7 @@ export class Router {
       let task;
       try {
         const owner = ctx.senderId || tasksById[t.resume]?.owner || tasksById[ctx.taskId]?.owner || '';
+        if (t.blocked) throw new Error(t.blocked);
         if (!t.resume && !t.slug) t.slug = await this.suggestSlug(t.title);
         task = this.workers.start({ chatId, ...t, owner, cwd: t.cwd || this.state.data.bindings[chatId] || '' });
       } catch (e) {
