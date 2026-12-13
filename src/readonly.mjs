@@ -213,8 +213,9 @@ function sedScan(s, info) {
           break;
         }
       }
-    } else if (c === 'v') {
-      i += /^[^;\n}]*/.exec(s.slice(i))[0].length;
+    } else if (c === 'v') { // 只认一个版本号；后面紧跟别的命令（GNU sed 会照样执行）由下面的检查按认不出处理
+      ws();
+      while (i < n && /[0-9.]/.test(s[i])) i++;
     } else return odd(`命令 ${c} 认不出`);
     ws();
     if (i < n && !/[;\n}#]/.test(s[i])) return odd('命令后面的写法认不出');
@@ -236,7 +237,7 @@ export function sedViolation(info) {
 const AWK_SAFE_FLAGS = new Set(['-b', '--characters-as-bytes', '-c', '--traditional', '-N', '--use-lc-numeric', '-P', '--posix', '-r', '--re-interval',
   '-s', '--no-optimize', '-S', '--sandbox', '-t', '--lint-old', '-V', '--version', '-h', '--help', '-O', '--optimize']);
 // 这些词后面的「/」是正则的开头，不是除号
-const AWK_BEFORE_REGEX = new Set(['print', 'printf', 'return', 'in', 'getline', 'case', 'do', 'else']);
+const AWK_BEFORE_REGEX = new Set(['print', 'printf', 'return', 'in', 'case', 'do', 'else']);
 
 /**
  * 解析 awk 的参数和程序。返回 { exec, write, env, read, odd }（各是原因，'' = 没有）：
@@ -268,9 +269,16 @@ export function awkInfo(args) {
 }
 
 function awkScan(src, info) {
+  // 兜底：不管词法分析认成什么，程序里出现这些就按危险处理（防止字符串 / 正则认错位置把它们藏起来）
+  if (/\bsystem\s*\(/.test(src)) info.exec ||= 'awk 脚本调用 system() 执行命令';
+  if (/\|\s*(getline\b|")|\|&/.test(src)) info.exec ||= 'awk 脚本里有管道（cmd | getline 或 print | cmd）';
+  if (/\b(ENVIRON|PROCINFO)\b/.test(src)) info.env ||= 'awk 脚本读取 ENVIRON / PROCINFO（可能含密钥）';
+  if (/\b(ARGV|ARGC)\b/.test(src)) info.read ||= 'awk 脚本改写要读的文件（ARGV / ARGC）';
   const n = src.length;
   let i = 0;
   let value = false; // 上一个记号是值（标识符、数字、字符串、右括号）：此时「/」是除号
+  let amb = false; // 上一个记号之后的「/」是除号还是正则各家 awk 认法不一（++、--、getline、length 之后）：遇到就不猜
+  let cont = false; // 上一个记号是 , && ||：后面的换行不结束语句
   let inPrint = false; // 在 print / printf 语句里：语句顶层的 > 和 >> 是输出重定向
   let depth = 0;
   let getline = false;
@@ -279,8 +287,14 @@ function awkScan(src, info) {
     const c = src[i];
     if (c === '\\' && src[i + 1] === '\n') { i += 2; continue; }
     if (c === ' ' || c === '\t' || c === '\r') { i++; continue; }
+    if (c === '\n' && cont) { i++; continue; }
+    if (c === '#') { while (i < n && src[i] !== '\n') i++; continue; } // 注释不改变「换行是否续行」
+    const wasAmb = amb;
+    amb = false;
+    cont = c === ',' || ((c === '&' || c === '|') && src[i + 1] === c);
     if (c === '\n' || c === ';' || c === '{' || c === '}') { inPrint = false; getline = false; depth = 0; value = false; i++; continue; }
-    if (c === '#') { while (i < n && src[i] !== '\n') i++; continue; }
+    if (c === '/' && wasAmb) return odd('「/」是除号还是正则说不准');
+    if (c === '&' && src[i + 1] === '&') { i += 2; value = false; continue; }
     if (c === '"') {
       for (i++; i < n && src[i] !== '"'; i++) { if (src[i] === '\\') i++; if (src[i] === '\n') return odd('字符串没有闭合'); }
       if (i >= n) return odd('字符串没有闭合');
@@ -313,6 +327,7 @@ function awkScan(src, info) {
       if (w === 'print' || w === 'printf') { inPrint = true; depth = 0; }
       if (w === 'getline') getline = true;
       value = !AWK_BEFORE_REGEX.has(w);
+      amb = w === 'getline' || w === 'length';
       continue;
     }
     if (/[0-9.]/.test(c)) { i += /^[0-9.]*([eE][+-]?[0-9]+)?/.exec(src.slice(i))[0].length || 1; value = true; continue; }
@@ -335,7 +350,7 @@ function awkScan(src, info) {
     if (c === '@') return odd('gawk 的 @ 指令');
     if (c === '(' || c === '[') { if (c === '(') depth++; i++; value = false; continue; }
     if (c === ')' || c === ']') { if (c === ')') depth--; i++; value = true; continue; }
-    if ((c === '+' || c === '-') && src[i + 1] === c) { i += 2; continue; } // ++ / --：不改变「上一个是不是值」
+    if ((c === '+' || c === '-') && src[i + 1] === c) { i += 2; amb = true; continue; } // ++ / --
     if (c === '$') { i++; value = false; continue; }
     i++; value = false;
   }

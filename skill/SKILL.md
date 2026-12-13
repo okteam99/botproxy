@@ -102,7 +102,7 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
 - 子代理遇到没有预先放行的操作时，先过系统的确认处理层，只有需要用户拍板的才进 router 的队列：
   - 硬规则（代码写死，任何模型都放行不了，宁可多报）：git push（含强推、删远端分支）、删自己 worktree 之外的东西、`rm -rf`、发布 / 部署（npm publish、docker push、kubectl、terraform apply 等）、改生产配置、花钱、对外发消息或邮件、读写密钥文件、sudo、改主目录或别的 worktree 的 git 状态等，一律上报给 router，由它问用户。
   - 密钥文件只认真正装密钥的：`.env` / `.env.*`（示例文件除外）、名字就叫 credentials / secrets / token / api_key 的数据文件（如 credentials.json、secrets.yaml）和这类目录、`*.pem` / `*.key` / `id_rsa` 等私钥、`~/.ssh`、`~/.aws`、`~/.config` 下的凭据文件、botproxy 自己的 `config.json`（含备份）和 `state.json`。不按 token、key 这类单词匹配文件名：源码和测试（如 `test/tokens.test.mjs`）不算。命令里的相对路径按 `cd` 之后的目录解析；递归读取（`grep -r`、`rg`、`cp -r`、`tar`、`find -exec`、Grep 工具）覆盖到这些目录、或通配符会展开到其中的文件时同样上报。
-  - 规则直接放行：读文件、搜索、查看类命令（和后台查询同一套只读名单，含按语法确认只读的 `awk`、不带 `-i` 的 `sed`；只读任务里每一段都是纯读、没有重定向写文件的管道也放行）、构建和测试、在自己的 worktree 或临时目录里写文件、改名、提交到自己的任务分支（提交说明里提到 git push、.env 之类的文字不算）、`node …/botproxy.mjs preview …`。awk 带 `system()`、管道、重定向写文件，sed 带 `w` / `e`，都不自动放行。
+  - 规则直接放行：读文件、搜索、查看类命令（和后台查询同一套只读名单，含按语法确认只读的 `awk`、不带 `-i` 的 `sed`；只读任务里每一段都是纯读、没有重定向写文件的管道也放行）、构建和测试、在自己的 worktree 或临时目录里写文件、改名、提交到自己的任务分支（提交说明里提到 git push、.env 之类的文字不算）、`node …/botproxy.mjs preview …`、`git push --help` 这类只看帮助的命令（文件名带 publish / release / deploy 的测试也照常放行）、`for` / `while read` 循环和 `$(…)` 里都是放行命令的（如循环查看 `gh pr view`）。awk 带 `system()`、管道、重定向写文件，sed 带 `w` / `e`，都不自动放行。
   - 拿不准的交给小模型（`worker.approval.model`，默认 haiku，不带工具，`timeoutSec` 默认 30 秒）：放行；放行并告知（装依赖、改项目外的文件、改配置、调用写类的外部接口——系统在任务话题里说一句）；上报。小模型出错或超时一律上报。
   - 放行的都记在任务上，`/approvals <任务号>` 能看，标明是「规则放行」「小模型放行」还是「你同意的」。
   - 开关：`worker.approval.auto: false` 整层关掉，全部交给 router（旧做法）；`worker.approval.judge: false` 只关小模型，规则拿不准的都上报。`allowRmRfInWorktree`（默认 false）决定 worktree 里的 `rm -rf` 是否不用上报。

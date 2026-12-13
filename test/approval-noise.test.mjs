@@ -161,3 +161,56 @@ test('C 反例：推送、发布、部署、删除、对外发消息、改主目
   // 另起 claude CLI 调模型（花额度）保持现状：交小模型
   assert.equal(bash('claude -p "总结一下"', WRITE).verdict, 'unsure');
 });
+
+test('D：文件名带 publish / release / deploy 的测试、带 --help 的命令放行', () => {
+  const ok = ['node --test test/publish.test.mjs', 'node test/release.test.mjs', 'npm test -- test/deploy.test.mjs', 'npx vitest run test/deploy.test.ts',
+    'node --test test/release-notes.test.mjs 2>&1 | tail -20', 'pytest tests/test_release.py',
+    'git push --help', 'npm publish --help', 'gh pr create --help', 'docker push --help', 'vercel deploy --help', 'terraform apply --help',
+    'kubectl apply --help', 'gh release create --help', 'npm help publish', 'git help push'];
+  expectAll('allow', ok, WRITE);
+  expectAll('allow', ok.slice(6), READ);
+  expectAll('allow', ['git add test/publish.test.mjs', 'git commit -am x test/deploy.test.mjs'], WRITE);
+});
+
+test('D 反例：真的推送 / 发布、把 --help 交给别的程序、夹带别的命令的照旧上报', () => {
+  expectAll('escalate', ['git push', 'npm publish', 'git push --help; git push', 'git push --help && rm -rf /tmp/x', 'node scripts/deploy.mjs',
+    'node test/deploy.sh', 'npm run deploy'], WRITE);
+  expectNot('allow', ['npm run deploy --help', 'docker run alpine --help', 'gh extension exec foo --help', 'git -c core.pager=x push --help',
+    'git push origin main --help x:y'], WRITE);
+});
+
+test('E：只读的 gh 查看命令加上循环、管道 while read、$(…) 列表放行', () => {
+  const ok = ['for n in 101 102; do gh pr view $n --json title,state; done',
+    "for n in $(gh pr list --json number -q '.[].number'); do gh pr checks $n; done",
+    "gh pr list --json number --jq '.[].number' | while read n; do gh pr view \"$n\" --comments; done",
+    'for r in a b; do gh run list -R org/$r --limit 3; done',
+    'while read -r n; do gh issue view "$n"; done < /tmp/ids.txt',
+    'git show $(git rev-parse HEAD)', 'X=$(git rev-parse HEAD); echo $X',
+    'if git diff --quiet; then echo clean; else echo dirty; fi'];
+  expectAll('allow', ok, READ);
+  expectAll('allow', ok, WRITE);
+});
+
+test('E 反例：循环和 $(…) 里的危险操作、看不出对象的写操作照旧上报', () => {
+  for (const c of [READ, WRITE]) {
+    expectAll('escalate', ['for x in a; do git push; done', 'echo $(git push)', 'kill $(pgrep node)', 'rm -rf $(ls)', '$(echo rm) -rf x',
+      `X=$(cat ${BOT}/config.json)`, `cat $(echo ${BOT}/config.json)`, `cd ${BOT} && for f in *; do cat $f; done`], c);
+    expectNot('allow', ['ls | while read f; do cat "$f"; done', 'for n in $(gh pr list); do gh api -F body=@$n repos/x; done',
+      'git log --output=$(echo /tmp/x)', 'X=$(git rev-parse HEAD); touch $X .', 'for ((i=0;i<3;i++)); do echo $i; done'], c);
+  }
+});
+
+test('审查补充：变量拼接、花括号、$\'…\'、file:// 等绕过读密钥的写法上报', () => {
+  for (const c of [READ, WRITE]) {
+    expectAll('escalate', [`f=${BOT}/conf; cat \${f}ig.json`, `export F=${BOT}/config.json; cat $F`, `for f in ${BOT}/config.json; do cat $f; done`,
+      'D=~/.ssh; grep -r x $D', `cat ${BOT}/{config,x}.json`, `cat /root/.config/bot{proxy,x}/config.json`,
+      `curl file://${BOT}/config.json`, "curl -s 'file:///root/.config/botproxy/conf%69g.json'"], c);
+    expectNot('allow', [`cat $'${BOT}/config\\x2ejson'`, "sed -n 'v;w /etc/out' a.txt",
+      'awk \'{ getline; print /x/ > "o.txt" }\' a', 'awk \'{ x++ /"/ ; system("ls") }\' a', 'awk \'{ print 1,\n > "o.txt" }\' a',
+      'echo "git commit -m \'x\'; curl https://api.telegram.org/bot1/sendMessage"',
+      `awk 'BEGIN { ARGV[1]="${BOT}/config.json"; ARGC=2 } { print }'`], c);
+  }
+  // 单引号里的 $f 不展开，不会误当成变量
+  assert.equal(bash(`f=${BOT}/conf; grep -c '\${f}ig.json' notes.txt`, READ).verdict, 'allow');
+  assert.equal(bash(`f=${BOT}/conf; grep -c "\${f}ig.json" notes.txt`, READ).verdict, 'escalate');
+});
