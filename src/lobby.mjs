@@ -1,5 +1,6 @@
 // 私聊 = 前台。这里不派任务，只做一件事：问清用户要处理哪个项目（目录或 git 地址），
 // 找到或新建那个项目的群，把用户带过去。干活都在项目群里。
+import { rulesBlock, applyMemory, MEMORY_PROMPT } from './memory.mjs';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -29,7 +30,8 @@ const LOBBY_PROMPT = (cfg) => `你是用户的飞书 bot 的前台。这是用�
 - 用户给的是仓库地址（https://github.com/owner/repo、git@github.com:owner/repo.git、owner/repo 形式）时，target 原样写仓库地址；owner/repo 形式补成 https://github.com/owner/repo。
 - 用户在私聊里直接提需求（「帮我改一下 X」）时不要接活：告诉他这要到项目群里做，并问是哪个项目；如果从话里能确定项目，直接 <open>（带 need）并告诉他到群里看结果，不用提醒他把需求再说一遍。
 - 输出 <open> 时不用自己编造「群已建好」之类的话，系统会补上实际结果。
-- 你有工具：读写文件、搜索、上网查资料、ls / mkdir、git 的查看命令以及 add / commit / merge，可访问 ${cfg.worker.workspaceRoot}。一两分钟内能做完的小事（看一眼某个目录或文件、查个资料、改一两处文字）自己做了直接答，不要说「我没有工具」。属于某个项目的需求、改 bug 等要花时间的活，按上面的规则带到项目群里做。`;
+- 你有工具：读写文件、搜索、上网查资料、ls / mkdir、git 的查看命令以及 add / commit / merge，可访问 ${cfg.worker.workspaceRoot}。一两分钟内能做完的小事（看一眼某个目录或文件、查个资料、改一两处文字）自己做了直接答，不要说「我没有工具」。属于某个项目的需求、改 bug 等要花时间的活，按上面的规则带到项目群里做。
+${MEMORY_PROMPT}`;
 
 /** 项目群的名字：项目名 + 干活群。 */
 export const groupName = (project) => `${path.basename(project)} 干活群`;
@@ -124,9 +126,11 @@ export class Lobby {
 
   async turn(chatId, senderId, text) {
     const send = (t) => this.transport.send(chatId, t);
-    const input = `[用户消息]\n${text}\n\n【项目群】\n${this.overview(senderId)}\n\n【本机目录】（${this.cfg.worker.workspaceRoot} 之下）\n${this.localDirs()}`;
+    const input = `[用户消息]\n${text}\n\n【项目群】\n${this.overview(senderId)}\n\n【本机目录】（${this.cfg.worker.workspaceRoot} 之下）\n${this.localDirs()}${rulesBlock(this.state)}`;
     let raw;
     try { raw = await this.ask(chatId, input); } catch (e) { return send(`出错了：${e.message}`); }
+    const note = applyMemory(this.state, raw, { by: senderId });
+    if (note) await send(note);
     const replies = [...raw.matchAll(/<reply>([\s\S]*?)<\/reply>/g)].map((m) => m[1].trim()).filter(Boolean);
     const attr = (tag, name) => (tag.match(new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"`)) || [])[1];
     const targets = [...raw.matchAll(/<open\b[^>]*\/?>/g)].map((m) => ({ target: attr(m[0], 'target'), create: Boolean(attr(m[0], 'create')), need: attr(m[0], 'need') })).filter((x) => x.target);

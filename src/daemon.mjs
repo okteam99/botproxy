@@ -26,8 +26,10 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     list.push({ at: Date.now(), who, text: String(text).slice(0, 300) });
     if (list.length > 12) list.splice(0, list.length - 12);
   };
+  const lastSaid = {}; // 每个会话里 bot 最近一次说话的时间
   const send = async (chatId, text, opts) => {
     const r = (await transport.send(chatId, text, opts)) || {};
+    lastSaid[chatId] = Date.now();
     if (!opts?.replyTo || opts.quote) remember(chatId, 'bot', text);
     noteThread(opts, r);
     return r.id;
@@ -91,6 +93,14 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     log(`group ${chatId} disbanded`);
   };
   router.onDisband = disband;
+  // 大总管按 owner 的话指定 / 撤销副 owner：人只能从这条消息 @ 到的人里选
+  router.onDeputy = async (chatId, ctx, action, name) => {
+    if (!ctx.realOwner) { await send(chatId, '只有 owner 能指定或撤销副 owner。'); return; }
+    const list = ctx.mentions || [];
+    const hit = list.filter((m) => !name || m.name === name || m.name.includes(name) || name.includes(m.name));
+    if (!hit.length) { await send(chatId, '没认出是谁：请在这句话里直接 @ 那个人，比如「把 @某人 设为副 owner」。'); return; }
+    await deputyCmd(chatId, ownerId, action === 'remove' ? '/deputy remove' : '/deputy', hit);
+  };
   router.onDigest = (chatId) => { Object.assign((state.data.digests[chatId] ||= {}), { at: Date.now(), posted: Date.now() }); state.save(); };
   const digestOf = (chatId) => {
     const last = state.data.digests[chatId];
@@ -171,6 +181,18 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       await say(arg ? router.bind(chatId, arg) : `当前项目：${state.data.bindings[chatId] || '（未绑定）'}。用法：/bind /workspace/项目目录`);
       return true;
     }
+    if (cmd === '/rules') {
+      const rs = state.data.rules || [];
+      await say(rs.length ? rs.map((r) => `#${r.id}（${r.scope === 'global' ? '所有项目' : path.basename(r.scope)}）${r.text}`).join('\n') : '还没有记下任何规则。对我说「以后都…」「记住…」这类话，我会记下来。');
+      return true;
+    }
+    if (cmd === '/forget') {
+      const i = (state.data.rules || []).findIndex((r) => r.id === Number(arg));
+      if (i < 0) { await say('没有这个编号，/rules 看全部。'); return true; }
+      const [r] = state.data.rules.splice(i, 1); state.save();
+      await say(`已去掉规则 #${r.id}：${r.text}`);
+      return true;
+    }
     if (cmd === '/disband') { await disband(chatId); return true; }
     if (cmd === '/unbind') { await say(router.bind(chatId, '')); return true; }
     if (cmd === '/clean') { await say(workers.cleanWorktree(arg, chatId)); return true; }
@@ -196,6 +218,30 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   const ownerId = cfg.feishu.allowedOpenIds[0] || 'local';
   if (cfg.feishu.allowedOpenIds.length > 1) log('allowedOpenIds 里有多个人：只有第一个是 owner，其余的人按「提问人」对待');
   state.data.consults ||= {}; state.data.guests ||= {}; state.data.consultAsk ||= {};
+  // 副 owner：owner 指定的人，除了不能再指定 / 撤销副 owner，其余和 owner 一样
+  state.data.deputies ||= {};
+  const isBoss = (id) => id === ownerId || Boolean(state.data.deputies[id]);
+  const deputyCmd = async (chatId, senderId, text, mentions) => {
+    const say = (t) => send(chatId, t);
+    const names = () => Object.values(state.data.deputies).map((d) => d.name).join('、') || '（没有）';
+    const arg = text.split(/\s+/).slice(1).filter(Boolean);
+    const remove = ['remove', 'del', 'rm', '移除', '取消'].includes(arg[0]);
+    const who = mentions.length ? mentions : arg.filter((a) => /^(ou_|guest)/.test(a)).map((id) => ({ id, name: id }));
+    if (!who.length) { await say(`副 owner：${names()}\n指定：/deputy @某人　撤销：/deputy remove @某人（只有 owner 能用）`); return; }
+    if (senderId !== ownerId) { await say('只有 owner 能指定或撤销副 owner。'); return; }
+    for (const m of who) {
+      if (!m.id || m.id === ownerId) continue;
+      if (remove) delete state.data.deputies[m.id];
+      else {
+        state.data.deputies[m.id] = { name: m.name || '副 owner', addedAt: Date.now() };
+        // 之前以提问人身份留下的记录不再需要
+        delete state.data.guests[m.id];
+      }
+      log(`deputy ${remove ? 'removed' : 'added'}: ${m.id}`);
+    }
+    state.save();
+    await say(remove ? `已撤销。现在的副 owner：${names()}` : `已指定。现在的副 owner：${names()}\n副 owner 可以私聊我、在干活群里派活和确认，和你一样；只是不能指定别人做副 owner。`);
+  };
   const fromGuest = async ({ chatId, chatType, senderId, text }) => {
     let groupId = chatId;
     let c = state.data.consults[chatId];
@@ -272,7 +318,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   // 表情的含义：明确表示同意 / 不同意的直接翻成话，其余把表情名交给 router 自己理解
   const YES = new Set(['OK', 'THUMBSUP', 'DONE', 'Yes', 'LGTM', 'JIAYI', 'CheckMark', 'Get', 'OnIt', 'MUSCLE', 'APPLAUSE', 'SALUTE']);
   const NO = new Set(['No', 'ThumbsDown', 'CrossMark', 'ERROR']);
-  const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned, rootId, parentId, messageId, inThread, threadTask, replyToNotice, reaction, quoted }) => {
+  const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned, rootId, parentId, messageId, inThread, threadTask, replyToNotice, reaction, quoted, mentions = [] }) => {
     try {
       if (reaction) {
         // 只认点在「@ 他的通知」或任务起始消息上的表情，等于对那个任务回了一句话
@@ -297,7 +343,12 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
         // 绑定了项目的群里每句话都算对 bot 说的；别的群里不 @ 就不理。
         const cg = (state.data.consults || {})[chatId];
         // bot 自己建的群（干活群、咨询群）里每句话都算对它说的，即使项目已经解绑；普通群（含临时咨询群）里不 @ 不理
-        if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg && !cg.adhoc)) return;
+if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg && !cg.adhoc)) {
+          // 例外：owner / 副 owner 用过我的普通群里，他们说的每句话我都看，不用 @；是不是对我说的由大总管判断
+          const talking = cg?.adhoc && (trusted || isBoss(senderId));
+          if (!talking) return;
+          text = `${text}\n（这句没有 @ 你。owner / 副 owner 的话你要重点留意：是接着你的话说的、是在交代或回答你的事，就照常处理；明显是在和群里别人聊天、与你无关，只输出 <silent/>）`;
+        }
         if (!state.data.groupMsgOk) { state.data.groupMsgOk = true; state.save(); }
       }
       // 大总管只有一个 owner（allowedOpenIds 的第一个）。别人只能来问问题：进咨询群，只读
@@ -320,7 +371,9 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
           if (lines.length) text = `${text}\n\n[群里最近的聊天记录，旧 → 新；其中没 @ 你的消息你之前没见过]\n${lines.join('\n').slice(-6000)}`;
         } catch (e) { log('fetch chat history failed:', e?.response?.data?.msg || e.message); }
       }
-            if (!trusted && senderId !== ownerId) { await fromGuest({ chatId, chatType, senderId, text }); return; }
+      if (!trusted && !isBoss(senderId)) { await fromGuest({ chatId, chatType, senderId, text }); return; }
+      if (mentions.length && !text.startsWith('/')) text = `${text}\n[这条消息里 @ 了：${mentions.map((m) => m.name).join('、')}]`;
+      if (/^\/deputy(\s|$)/.test(text)) { await deputyCmd(chatId, trusted ? ownerId : senderId, text, mentions); return; }
       // owner 在一个普通群（没绑定项目的群）里 @ 我：这个群按咨询群对待——群里其他人 @ 我也可以问，只读；要改动走干活群
       if (chatType === 'group' && !state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !state.data.consults[chatId] && !text.startsWith('/bind')) {
         state.data.consults[chatId] = { adhoc: true, open: true, approved: true, name: '群聊', createdAt: Date.now(), pending: [] };
@@ -330,7 +383,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       if (chatType === 'group' && state.data.consults[chatId]?.adhoc && text.startsWith('/bind')) { delete state.data.consults[chatId]; state.save(); }
       const consult = chatType === 'group' ? (state.data.consults || {})[chatId] : null;
       if (consult && !consult.approved) { await ownerDecides(chatId, consult, text); return; }
-      if (consult && text.startsWith('/') && !text.startsWith('/status') && !text.startsWith('/cancel') && !text.startsWith('/approvals') && !text.startsWith('/disband')) {
+      if (consult && text.startsWith('/') && !text.startsWith('/status') && !text.startsWith('/cancel') && !text.startsWith('/approvals') && !text.startsWith('/disband') && !text.startsWith('/deputy') && !text.startsWith('/rules')) {
         await send(chatId, '咨询群里只做只读的排查和调研，这个指令请到项目的干活群里用。');
         return;
       }
@@ -370,7 +423,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       } else if (task) {
         await router.enqueue(chatId, `[${consult ? '主人' : '用户'}在任务 ${task.id}「${task.title}」的话题里说]\n${text}`, { taskId: task.id, kind: 'thread', senderId, owner: true });
       }
-      else await router.enqueue(chatId, consult ? `[主人说]\n${text}` : `[用户消息]\n${text}`, { replyTo, senderId, owner: true });
+      else await router.enqueue(chatId, consult ? `[主人说]\n${text}` : `[用户消息]\n${text}`, { replyTo, senderId, owner: true, mentions, realOwner: Boolean(trusted) || senderId === ownerId });
     } catch (e) {
       log('onMessage error', e);
     }
@@ -411,7 +464,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     for (const chatId of ids) {
       try {
         const members = await transport.groupMembers(chatId);
-        if (members && members.includes(ownerId)) continue;
+        if (members && members.some(isBoss)) continue;
         if (Object.values(state.data.tasks).some((t) => t.chatId === chatId && t.status === 'running')) continue;
         if (members) await transport.disbandGroup(chatId).catch((e) => log(`disband ${chatId} failed:`, e?.response?.data?.msg || e.message));
         for (const k of ['bindings', 'groups', 'consults', 'digests', 'sessions', 'sent']) delete (state.data[k] || {})[chatId];

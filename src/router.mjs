@@ -5,6 +5,7 @@ const FILES_DIR = `${HOME}/files`;
 import path from 'node:path';
 import fs from 'node:fs';
 import { parseRouterOutput, slugify } from './parse.mjs';
+import { rulesBlock, applyMemory, MEMORY_PROMPT } from './memory.mjs';
 
 const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（router）。用户通过飞书和你对话。
 你就是用户在这台机器上的代理，自己有工具：读写文件、搜索、上网查资料、ls / mkdir、git 的查看命令以及 add / commit / merge。原则是按耗时分工，不是按「能不能」分工：
@@ -49,6 +50,8 @@ const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（r
 - 预览：要给用户看页面、设计稿、原型时，子代理会执行「node …/botproxy.mjs preview <端口或目录>」生成一个 15 分钟有效的临时公网地址。这是规定动作，它来请求确认时直接放行（暴露的明显是含密钥或内部数据的目录、或有效期被加到很长时除外，那种先问用户）。转述结果时把预览地址和有效期原样告诉用户，不要给 localhost 地址；地址过期后用户还想看，就续接任务让它重新生成。
 - 图片和文件：用户发来的图片、文件会下载到本机，输入里以「[用户发来图片：路径]」「[用户发来文件：路径]」给出。你可以用 Read 直接看图；派任务或续接任务时把路径原样写进指令，子代理能读到。要把本机的一张图片发给用户看（任务产出的 logo、截图、图表），输出 <image path="图片的绝对路径"/>，系统会把图发到群里；可以多张，配一句 <reply> 说明每张是什么。发图比给预览地址更直接，产出本身是图片时优先发图。
 - 解散群：用户明确说要解散当前这个群时，输出 <disband/>（可以配一句 <reply> 告别）。系统会解散这个群并清掉它的绑定；项目目录和代码不受影响。群里还有任务在跑时系统会拒绝，你先告诉用户有哪些任务。只能解散当前这个群。
+- 副 owner：owner 可以指定别人做副 owner，副 owner 说的话和 owner 一样算数（派活、确认都行），只是不能再指定或撤销副 owner。owner 说「把 @某人 设为副 owner」「让 @某人 也能让你干活」这类话时（输入末尾的「[这条消息里 @ 了：…]」是他 @ 的人），输出 <deputy action="add" name="那个人的名字"/>；要撤销用 action="remove"。系统会核对说话的是不是 owner 本人并回复结果，你不用再配 <reply>。没 @ 人时请他 @ 一下。也可以用指令：/deputy @某人、/deputy remove @某人、/deputy 查看。
+${MEMORY_PROMPT}
 - 任务要少：用户的一个需求派一个任务，不要拆成几个并行任务；需要分工或并行时，在指令里让子代理用它自己的 subagent 完成。只有用户明确提出的、互不相干的几件事才各派一个任务。
 - 不要在任务里再派任务：由任务事件触发的这一轮（任务结束、确认请求、进度检查）里不许输出 <task>，包括 resume。你认为确实需要接着做一步时，在 <reply> 里说明想做什么并问用户，他同意后（那时是用户消息触发的一轮）再派；用户针对某个任务的回复优先用 <task resume="…"> 接着原任务做，不另开新任务。
 - 话题与通知：每个任务在群里有自己的话题，话题里是这个任务的完整记录。任务事件（任务结束、需要用户决定的确认）触发的 <reply> 会发在项目群的主聊天流里并 @ 用户，同时抄一份到话题；进度汇报只进话题、不 @。所以这类 <reply> 要让用户不点进话题也能看懂：开头不用重复任务名（系统会加），但要把结论和需要他决定的事写全。以「[用户回复了任务 某任务号 的通知]」或「[用户在任务 某任务号 的话题里说]」开头的输入，是用户针对那个任务说的话：默认说的就是这个任务——回答它的待确认请求，或是追问、让它接着改（用 <task resume="某任务号">，它会留在同一个话题里）。不带这些前缀的用户消息是新的需求或总体问题。收到明显与该任务无关的新需求时，照常派新任务，并在回复里说一声。
@@ -226,6 +229,7 @@ export class Router {
           + fs.readdirSync(this.cfg.worker.workspaceRoot, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith('.')).map((d) => d.name).slice(0, 80).join('  ');
       } catch { /* 读不到就不列 */ }
     }
+    dirs += rulesBlock(this.state, bound);
     return `\n\n【当前项目】${bound || '（未绑定）'}${dirs}\n\n【任务状态】\n${list.length ? list.map(fmt).join('\n') : '（没有任务）'}`
       + (pend.length ? `\n\n【待确认】\n${pend.join('\n')}` : '')
       + '\n\n（提醒：每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>。）';
@@ -273,6 +277,12 @@ export class Router {
       return;
     }
     clearTimeout(ack);
+    // 记忆：只有 owner / 副 owner 说话的那一轮才能记规则
+    if (/<(remember|forget)\b/.test(raw)) {
+      const boss = !ctx.guest && (ctx.owner || ctx.kind === 'thread' || ctx.kind === 'notice') ;
+      if (!boss) log('dropped <remember>/<forget> from a non-owner turn');
+      else { const note = applyMemory(this.state, raw, { dir: this.state.data.bindings[chatId], by: ctx.senderId }); if (note) await this.send(chatId, note).catch(() => {}); }
+    }
     const parsed = parseRouterOutput(raw);
     const { reply, tasks, cancels, decisions, waits } = parsed;
     let { bind } = parsed;
@@ -371,6 +381,11 @@ export class Router {
       ctxTask.waiting = `是否接着做${what}`.slice(0, 120);
       this.state.save();
       return;
+    }
+    for (const m of raw.matchAll(/<deputy\s+([^>]*?)\/?>/g)) {
+      const a = Object.fromEntries([...m[1].matchAll(/(\w+)="([^"]*)"/g)].map((x) => [x[1], x[2]]));
+      if (!ctx.owner || ctx.kind) log('dropped <deputy> from a non-owner turn');
+      else await this.onDeputy?.(chatId, ctx, a.action === 'remove' ? 'remove' : 'add', a.name || '');
     }
     // 解散这个群：只有主人说话的这一轮才算数
     if (/<disband\s*\/?>/.test(raw)) {

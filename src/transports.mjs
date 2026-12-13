@@ -36,7 +36,7 @@ export function consoleTransport() {
         if (re) { onMessage({ reaction: re[1], parentId: lastMention, senderId: 'local', trusted: true }); return; }
         const rp = text.match(/^\^(m\d+)?\s+([\s\S]+)$/);
         if (rp) { text = rp[2]; rp[1] ||= lastMention; }
-        if (text) onMessage({ chatId: current, chatType: current === 'p2p' ? 'p2p' : 'group', mentioned: true, threadTask: th ? th[1] : undefined, parentId: rp ? rp[1] : undefined, messageId: `u${++msgSeq}`, senderId: asGuest ? 'guest1' : 'local', text, trusted: !asGuest });
+        if (text) onMessage({ chatId: current, chatType: current === 'p2p' ? 'p2p' : 'group', mentioned: true, threadTask: th ? th[1] : undefined, parentId: rp ? rp[1] : undefined, messageId: `u${++msgSeq}`, senderId: asGuest ? 'guest1' : 'local', text, trusted: !asGuest, mentions: /小王/.test(text) ? [{ id: 'guest1', name: '小王' }] : [] });
       });
       rl.on('close', () => process.emit('SIGTERM'));
     },
@@ -119,6 +119,7 @@ export async function feishuTransport(cfg) {
   if (!['feishu', 'lark'].includes(cfg.feishu.domain)) throw new Error(`feishu.domain 只能是 feishu 或 lark：${cfg.feishu.domain}`);
   const domain = cfg.feishu.domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu;
   const client = new lark.Client({ appId, appSecret, domain });
+  let botId;
   const seen = new Set();
   const startedAt = Date.now();
   let loggedThreadKeys = false;
@@ -146,7 +147,14 @@ export async function feishuTransport(cfg) {
           if (Number(message.create_time) < startedAt - 60_000) return;
           if (sender?.sender_type !== 'user') return;
           const isGroup = message.chat_type !== 'p2p';
-          const mentioned = (message.mentions || []).length > 0;
+          // bot 自己的 open_id：用来分清「@ 的是我」还是「@ 的是别人」；取不到时退回「有 @ 就算」
+          if (botId === undefined) {
+            botId = null;
+            try { botId = (await client.request({ method: 'GET', url: '/open-apis/bot/v3/info' }))?.bot?.open_id || null; } catch (e) { log('get bot info failed:', e?.response?.data?.msg || e.message); }
+          }
+          const all = (message.mentions || []).map((m) => ({ id: m.id?.open_id || '', name: m.name || '' }));
+          const others = botId ? all.filter((m) => m.id !== botId) : all;
+          const mentioned = botId ? all.some((m) => m.id === botId) : all.length > 0;
           const got = extractContent(message);
           if (got === null) {
             setImmediate(() => this.send(message.chat_id, '这种消息我还看不了：目前支持文字、图片、文件和图文混排。').catch(() => {}));
@@ -201,6 +209,7 @@ export async function feishuTransport(cfg) {
             chatId: message.chat_id,
             chatType: isGroup ? 'group' : 'p2p',
             mentioned,
+            mentions: others,
             rootId: message.root_id || undefined,
             parentId: message.parent_id || undefined,
             messageId: message.message_id,
