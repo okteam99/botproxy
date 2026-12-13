@@ -153,7 +153,7 @@ const commands = {
     try {
       const s = JSON.parse(fs.readFileSync(paths.state, 'utf8'));
       const tasks = Object.values(s.tasks || {}).slice(-10);
-      for (const t of tasks) console.log(`  ${t.id} [${t.status}] ${t.title}（${t.engine} · ${t.cwd}）`);
+      for (const t of tasks) console.log(`  ${t.id} [${t.status}${t.status !== 'running' && !t.closedAt && s.closeSince ? '·待关闭' : ''}] ${t.title}（${t.engine} · ${t.cwd}）`);
     } catch { /* 还没有状态 */ }
   },
 

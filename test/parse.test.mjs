@@ -5,7 +5,7 @@ import { topLevel as topLevelTags, parseRouterOutput, chunkText, slugify } from 
 test('plain text is a reply', () => {
   const { merges, replies, ...rest } = parseRouterOutput('你好');
   assert.deepEqual([merges, replies], [[], ['你好']]);
-  assert.deepEqual(rest, { reply: '你好', tasks: [], lookups: [], cancels: [], decisions: [], bind: undefined, waits: [] });
+  assert.deepEqual(rest, { reply: '你好', tasks: [], lookups: [], cancels: [], decisions: [], bind: undefined, waits: [], closes: [] });
 });
 
 test('reply + task + cancel', () => {

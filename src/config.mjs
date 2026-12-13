@@ -90,6 +90,8 @@ export const DEFAULT_CONFIG = {
     digestMin: 5, // 每隔几分钟让 digestModel 看一眼要不要发任务概况；0 关闭
     digestModel: 'haiku',
     digestDirect: true, // 概况由观察员直接生成并发送；false = 观察员只提出来，由 router 决定发不发（旧做法）
+    // 任务跑完后要用户确认才关闭。待关闭超过这么多小时还没关的，在任务概况里提醒一次；0 = 不提醒
+    closeRemindHours: 24,
     // 后台查询小兵（router 的 <lookup>）：只读的 claude -p，不开话题、不算任务。
     lookup: {
       timeoutSec: 300, // 单次查询最长跑多久，超时会中止并告诉 router

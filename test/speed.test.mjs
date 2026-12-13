@@ -824,3 +824,17 @@ test('查询小兵的目录权限覆盖用户发来的图片和文件（files �
   assert.ok(args[args.indexOf('--allowedTools') + 1].split(',').includes('Read'));
   assert.deepEqual(w.lookupApproval({ id: 'Q1' }, 'Read', { file_path: `${HOME}/files/a.png` }), { allow: true });
 });
+
+test('和「任务关闭」合在一起：<close> 只在 owner 亲口说话的轮次生效，合并结果 / 查询结果 / 转交过来的需求触发的轮次里丢弃', async () => {
+  const tasks = { t1: { id: 't1', chatId: 'c1', title: '修登录', status: 'done', mode: 'write', engine: 'claude', startedAt: 1, endedAt: 2, anchor: 'a1' } };
+  const { router, workers, sent } = setup({ raws: ['<close task="t1"/>', '<close task="t1"/>', '<close task="t1"/>', '<reply>好</reply><close task="t1"/>'], tasks });
+  const closed = [];
+  workers.closeTask = (id, chatId, opts) => { closed.push({ id, ...opts }); return { task: tasks[id], message: `${id} 已关闭。` }; };
+  await router.enqueue('c1', '[合并结果 任务=t1 状态=merged]', { kind: 'merge', owner: true, msgId: 'u1' });
+  await router.enqueue('c1', '[查询结果 Q1]', { kind: 'lookup', owner: true, msgId: 'u1' });
+  await router.enqueue('c1', '[用户消息]\n私聊里转交过来的需求', { owner: true, relay: true });
+  assert.deepEqual(closed, []);
+  await router.enqueue('c1', '[用户消息]\n关闭吧', { owner: true, msgId: 'u2' });
+  assert.deepEqual(closed, [{ id: 't1', force: false, by: 'user', needAsked: true }]);
+  assert.ok(sent.some((m) => m.text.includes('t1 已关闭。')));
+});
