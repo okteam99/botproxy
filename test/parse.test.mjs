@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { parseRouterOutput, chunkText, slugify } from '../src/parse.mjs';
 
 test('plain text is a reply', () => {
-  assert.deepEqual(parseRouterOutput('你好'), { reply: '你好', tasks: [], cancels: [], decisions: [], bind: undefined });
+  assert.deepEqual(parseRouterOutput('你好'), { reply: '你好', tasks: [], cancels: [], decisions: [], bind: undefined, waits: [] });
 });
 
 test('reply + task + cancel', () => {
@@ -55,4 +55,13 @@ test('slug', () => {
   assert.equal(parseRouterOutput('<task slug="Upgrade SuperCLI!" title="x">做</task>').tasks[0].slug, 'upgrade-supercli');
   assert.equal(slugify('升级'), '');
   assert.equal(slugify('a'.repeat(40) + '-b').length, 32);
+});
+
+test('silent means no reply', () => {
+  assert.equal(parseRouterOutput('<silent/>').reply, '');
+  assert.equal(parseRouterOutput('没什么新进展 <silent/>').reply, '');
+});
+
+test('waiting', () => {
+  assert.deepEqual(parseRouterOutput('<reply>改完了</reply><waiting task="fix-login">是否合并分支</waiting>').waits, [{ task: 'fix-login', what: '是否合并分支' }]);
 });

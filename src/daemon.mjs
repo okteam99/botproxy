@@ -3,6 +3,8 @@ import { loadConfig, State, log } from './config.mjs';
 import { Workers } from './workers.mjs';
 import { Router } from './router.mjs';
 import { Lobby } from './lobby.mjs';
+import { buildDigest, shouldPost } from './digest.mjs';
+import { describeApproval } from './router.mjs';
 
 /** 把传输层（飞书 / 本地终端）、router、子任务接在一起。 */
 export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}) {
@@ -12,19 +14,51 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   let router;
   const workers = new Workers(cfg, state,
     (task, result) => { lastActivity = Date.now(); return router.taskDone(task, result); },
-    (task, a) => router.approvalRequested(task, a));
+    (task, a) => router.approvalRequested(task, a),
+    (task, info) => router.progress(task, info));
   workers.listen();
   router = new Router(cfg, state, workers, send);
   const lobby = new Lobby(cfg, state, workers, transport);
+
+  // 任务概况：进行中 / 等用户确认 / 最近完成
+  state.data.digests ||= {};
+  const digestOf = (chatId) => {
+    const last = state.data.digests[chatId];
+    return buildDigest({
+      tasks: Object.values(state.data.tasks).filter((t) => t.chatId === chatId),
+      approvals: workers.pendingApprovals(chatId).map((a) => ({ taskId: a.taskId, asked: a.asked, text: describeApproval(a).slice(0, 80) })),
+      since: last?.at || Date.now() - 30 * 60_000,
+    });
+  };
+  const postDigest = async (chatId, d, opts) => {
+    await send(chatId, d.text, opts);
+    state.data.digests[chatId] = { hash: d.hash, at: Date.now(), running: d.running };
+    state.save();
+  };
+  if (cfg.worker.digestMin) {
+    setInterval(async () => {
+      for (const chatId of Object.keys(state.data.bindings)) {
+        try {
+          const d = digestOf(chatId);
+          const last = state.data.digests[chatId];
+          // 新的一批任务刚开始：「▶ …」那几条消息刚发过，这里只记个起点，不重复发
+          if ((!last || last.running === 0) && d.running > 0) {
+            state.data.digests[chatId] = { hash: d.hash, at: Date.now(), running: d.running };
+            state.save();
+            continue;
+          }
+          if (shouldPost(d, state.data.digests[chatId], { everyMin: cfg.worker.digestMin })) await postDigest(chatId, d);
+        } catch (e) { log('digest error', e.message); }
+      }
+    }, 30_000).unref();
+  }
 
   const builtin = async (chatId, text, opts) => {
     const say = (t) => send(chatId, t, opts);
     const [cmd, arg] = text.split(/\s+/);
     if (cmd === '/status') {
-      const list = workers.recent(chatId);
-      await say(`项目：${state.data.bindings[chatId] || '（未绑定）'}\n` + (list.length
-        ? list.map((t) => `${t.id} [${t.status}] ${t.title}（${t.engine} · ${t.project || t.cwd}${t.worktree ? ` · ${t.worktree.branch}` : ''}）`).join('\n')
-        : '没有任务。'));
+      await say(`项目：${state.data.bindings[chatId] || '（未绑定）'}`);
+      await postDigest(chatId, digestOf(chatId), opts);
       return true;
     }
     if (cmd === '/bind') {
@@ -84,6 +118,10 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
         if (first) task = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && t.anchor === first.anchor).pop();
       }
       if (task && task.chatId !== chatId) task = null;
+      // 用户在话题里开口了：这个话题里等他决定的事算有了答复
+      if (task) {
+        for (const t of Object.values(state.data.tasks)) if (t.chatId === chatId && t.anchor === task.anchor) delete t.waiting;
+      }
       const replyTo = task?.anchor || rootId || undefined;
       if (text.startsWith('/') && await builtin(chatId, text, { replyTo })) return;
       if (task) await router.enqueue(chatId, `[用户在任务 ${task.id}「${task.title}」的话题里说]\n${text}`, { taskId: task.id, senderId });

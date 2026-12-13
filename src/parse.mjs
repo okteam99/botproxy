@@ -69,8 +69,16 @@ export function parseRouterOutput(text) {
   }
   if (/<unbind\s*\/?>/.test(src)) { sawTag = true; bind = ''; }
 
+  const waits = []; // 任务结束后还有事等用户决定
+  for (const m of src.matchAll(/<waiting\b([^>]*)>([\s\S]*?)<\/waiting>/g)) {
+    sawTag = true;
+    const task = attrs(m[1]).task;
+    if (task && m[2].trim()) waits.push({ task, what: m[2].trim().slice(0, 120) });
+  }
+  if (/<silent\s*\/?>/.test(src)) sawTag = true; // 明确表示这一轮不需要说话
+
   if (!sawTag && src.trim()) replies.push(src.trim());
-  return { reply: replies.join('\n\n'), tasks, cancels, decisions, bind };
+  return { reply: replies.join('\n\n'), tasks, cancels, decisions, bind, waits };
 }
 
 /** 按长度切分消息，尽量在换行处断开。 */

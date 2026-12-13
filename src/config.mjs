@@ -41,6 +41,10 @@ export const DEFAULT_CONFIG = {
     resultMaxChars: 6000,
     // 子任务遇到没有预先放行的操作时交给 router 决定；超过这个时间没有答复按拒绝处理
     approvalTimeoutMin: 30,
+    // 任务运行多久后让 router 看一眼进度并决定要不要向用户汇报（分钟）；用完后按最后一个间隔重复。空数组 = 不汇报
+    progressMin: [2, 5, 10],
+    // 项目群里主动发「任务概况」的最短间隔（分钟）；只在情况有变化时发。0 = 不主动发
+    digestMin: 15,
     // 飞书那头没人能点「允许」，权限只能在这里预先放行。
     claudeArgs: [
       '--permission-mode', 'acceptEdits',
@@ -88,7 +92,7 @@ export function loadConfig() {
 export class State {
   constructor(file = paths.state) {
     this.file = file;
-    this.data = { sessions: {}, tasks: {}, bindings: {}, anchors: {}, inbox: [], pendingStarts: [], seq: 0 };
+    this.data = { sessions: {}, tasks: {}, bindings: {}, anchors: {}, inbox: [], pendingStarts: [], digests: {}, seq: 0 };
     if (fs.existsSync(file)) {
       try { this.data = { ...this.data, ...JSON.parse(fs.readFileSync(file, 'utf8')) }; } catch { /* 损坏则从空开始 */ }
     }

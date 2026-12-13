@@ -10,7 +10,8 @@ const APPROVE_MCP = fileURLToPath(new URL('./approve-mcp.mjs', import.meta.url))
 
 /** 子任务：每个任务一个后台 `claude -p` 或 `codex exec` 进程。 */
 export class Workers {
-  constructor(cfg, state, onDone, onApproval) {
+  constructor(cfg, state, onDone, onApproval, onProgress) {
+    this.onProgress = onProgress || (() => {});
     this.cfg = cfg.worker;
     this.state = state;
     this.onDone = onDone;
@@ -63,6 +64,11 @@ export class Workers {
     log(`approval ${req} ${allow ? 'allowed' : 'denied'}`);
     a.resolve({ allow, message });
     return a;
+  }
+
+  markAsked(req) {
+    const a = this.approvals.get(req);
+    if (a) a.asked = true;
   }
 
   pendingApprovals(chatId) {
@@ -158,6 +164,8 @@ export class Workers {
     this.procs.set(id, child);
     let stdout = '';
     let stderr = '';
+    const fresh = []; // 上次进度检查之后的新动作
+    let lastEventAt = Date.now();
     let final = null; // claude 流式输出里的 result 行
     let pending = '';
     const onLine = (line) => {
@@ -166,11 +174,15 @@ export class Workers {
       if (ev.type === 'result') { final = ev; return; }
       if (ev.type !== 'assistant') return;
       for (const b of ev.message?.content || []) {
+        // 子代理中途说的话（它对自己进展的描述）和动作都记下来，供进度汇报用
+        if (b.type === 'text' && b.text?.trim()) { fresh.push(`说：${b.text.trim().replace(/\s+/g, ' ').slice(0, 300)}`); lastEventAt = Date.now(); }
         if (b.type !== 'tool_use') continue;
         const i = b.input || {};
         const detail = String(i.command || i.file_path || i.pattern || i.description || i.query || i.url || '').replace(/\s+/g, ' ').slice(0, 80);
         task.steps = [...(task.steps || []), `${b.name}${detail ? ' ' + detail : ''}`].slice(-3);
-        task.stepCount = (task.stepCount || 0) + 1;
+        task.stepCount = (task.stepCount || 0) + 1;        fresh.push(`做：${b.name}${detail ? ' ' + detail : ''}`);
+        if (fresh.length > 40) fresh.splice(0, fresh.length - 40);
+        lastEventAt = Date.now();
       }
     };
     child.stdout.on('data', (d) => {
@@ -189,11 +201,32 @@ export class Workers {
       this.kill(id);
     }, this.cfg.timeoutMin * 60_000);
 
+    // 进度检查：到点把新动作交给 router，由它判断值不值得向用户汇报
+    const gaps = this.cfg.progressMin || [];
+    let checkNo = 0;
+    let progressTimer = null;
+    const scheduleCheck = () => {
+      if (!gaps.length || eng !== 'claude') return;
+      const min = gaps[Math.min(checkNo, gaps.length - 1)];
+      checkNo++;
+      progressTimer = setTimeout(() => {
+        if (task.status !== 'running') return;
+        const idleMin = Math.round((Date.now() - lastEventAt) / 60_000);
+        // 没有新动作也不算久：不打扰 router；很久没动静才报一次可能卡住
+        if (fresh.length || idleMin >= 10) {
+          this.onProgress(task, { entries: fresh.splice(0), idleMin, stepCount: task.stepCount || 0 });
+        }
+        scheduleCheck();
+      }, min * 60_000);
+    };
+    scheduleCheck();
+
     let finished = false;
     const finish = (code, err) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      clearTimeout(progressTimer);
       this.procs.delete(id);
       for (const a of this.pendingApprovals(task.chatId)) if (a.taskId === id) this.decide(a.req, false, '任务已结束');
       task.endedAt = Date.now();

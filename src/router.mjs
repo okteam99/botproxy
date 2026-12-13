@@ -18,6 +18,8 @@ const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（r
 <deny req="r5">拒绝的原因，子代理会看到</deny>
 <bind cwd="绝对路径"/>
 <unbind/>
+<silent/>
+<waiting task="fix-login-crash">等用户决定什么</waiting>
 
 规则：
 - 子代理看不到这段对话。<task> 里的指令必须自带全部背景、目标、约束和「做完后汇报什么」。
@@ -37,6 +39,11 @@ const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（r
   · 【待确认】里列着还没答复的请求，别忘了它们；用户说「同意 / 可以 / 不行」时对应到那里的请求。
 - 子代理的结果如果是在向用户提问：用户已经说过答案的，直接用 <task resume="…"> 把答案带回去；没说过的问用户。
 - 话题：每个任务在群里有自己的话题。任务事件（请求确认、任务结束）触发的 <reply> 会发在那个任务的话题里，并 @ 用户。以「[用户在任务 某任务号 的话题里说]」开头的输入是用户在那个话题里说的话：默认说的就是这个任务——回答它的待确认请求，或是追问、让它接着改（用 <task resume="某任务号">，它会留在同一个话题里）；你的回复也发在那个话题里。不带这个前缀的用户消息来自主聊天流，是新的需求或总体问题。在话题里收到明显与该任务无关的新需求时，照常派新任务（新任务会有自己的话题），并在回复里说一声。
+- 进度汇报：以「[进度检查 …]」开头的输入是系统定期给你看某个运行中任务的新动作，不是用户说的。由你判断值不值得告诉用户：
+  · 值得说：有阶段性进展（查明了原因、定了做法、改完了一部分、开始跑测试、测试结果出来了）；做的事和用户的要求有偏差；明显在兜圈子或很久没动静、可能卡住了。用一两句 <reply> 说清进展到哪、接下来做什么，说人话，不贴命令和文件清单。它会发在该任务的话题里，不 @ 用户。
+  · 不值得说：只是在读文件、搜索、反复尝试这类琐碎动作，或和你上次汇报的内容没有实质变化。输出 <silent/>，不要为了汇报而汇报。
+  · 发现任务明显跑偏时，可以在汇报里问用户要不要取消或调整。
+- 等用户决定的事：任务结束后如果还有事需要用户拍板（要不要合并分支、选哪个方案、要不要继续下一步），转述结果的同时输出 <waiting task="任务号">一句话写明等用户决定什么</waiting>。系统据此在「任务概况」里统计「等你确认」；用户在该话题里回复后自动清除。没有需要用户决定的事就不要输出。
 - 用户说取消 / 停掉某个任务时输出 <cancel id="…"/>。
 - 回复尽量短，用用户使用的语言。`;
 
@@ -121,7 +128,7 @@ export class Router {
     for (const p of starts) await this.startTasks(p.chatId, p.tasks, p.ctx, p.home).catch((e) => log('recover start error', e));
     for (const it of items) {
       // 确认请求随旧进程里的子任务一起没了，不重放
-      if (it.input.startsWith('[任务请求确认')) continue;
+      if (it.input.startsWith('[任务请求确认') || it.input.startsWith('[进度检查')) continue;
       log(`replaying unprocessed input for chat=${it.chatId}`);
       this.enqueue(it.chatId, `[系统：下面这条输入在 bot 重启前没处理完，用户没有收到任何回复，现在重新交给你。请完整地重新回复；需要派任务时先看【任务状态】，那个任务已经在里面就不要重复派]\n${it.input}`, it.ctx);
     }
@@ -197,7 +204,13 @@ export class Router {
       await this.send(chatId, `router 出错：${e.message}`, { replyTo: home });
       return;
     }
-    const { reply, tasks, cancels, decisions, bind } = parseRouterOutput(raw);
+    const { reply, tasks, cancels, decisions, bind, waits } = parseRouterOutput(raw);
+    for (const w of waits) {
+      const t = tasksById[w.task];
+      if (t && t.chatId === chatId) t.waiting = w.what;
+    }
+    // 续接一个任务 = 用户已经对它做了决定
+    for (const t of tasks) if (t.resume && tasksById[t.resume]) delete tasksById[t.resume].waiting;
     // 每条输出回到它所属的话题：'' 是主聊天流，其余是话题的锚点消息
     const outs = new Map();
     const emit = (replyTo, line) => { const k = replyTo || ''; outs.set(k, [...(outs.get(k) || []), line]); };
@@ -215,6 +228,8 @@ export class Router {
         emit(threadOf(a.taskId), `✗ 已拒绝 ${a.taskId} 执行 ${describeApproval(a).slice(0, 200)}`);
       }
     }
+    // 这一轮是某个确认请求触发的，router 没有自己决定而是去问用户了：记为「等用户确认」
+    if (ctx.approvalReq && reply) this.workers.markAsked(ctx.approvalReq);
     for (const id of cancels) {
       emit(threadOf(id) || home, this.workers.cancel(id, chatId) ? `已取消 ${id}` : `${id} 不在运行，无法取消`);
     }
@@ -263,7 +278,15 @@ export class Router {
 
   /** 子代理要做没有预先放行的事：交给 router，由它代用户决定或转问用户。 */
   approvalRequested(task, a) {
-    return this.enqueue(task.chatId, `[任务请求确认 req=${a.req} 任务=${task.id}「${task.title}」]\n${describeApproval(a)}`, { taskId: task.id, mention: task.owner });
+    return this.enqueue(task.chatId, `[任务请求确认 req=${a.req} 任务=${task.id}「${task.title}」]\n${describeApproval(a)}`, { taskId: task.id, mention: task.owner, approvalReq: a.req });
+  }
+
+  /** 定期把运行中任务的新动作交给 router，由它决定要不要向用户汇报。 */
+  progress(task, { entries, idleMin, stepCount }) {
+    if (this.stopping) return;
+    const min = Math.round((Date.now() - task.startedAt) / 60_000);
+    const body = entries.length ? entries.join('\n') : `（没有新动作，已经 ${idleMin} 分钟没有动静）`;
+    return this.enqueue(task.chatId, `[进度检查 任务=${task.id}「${task.title}」 已运行 ${min} 分钟，共 ${stepCount} 步。下面是上次检查之后子代理做的事和说的话]\n${body}`, { taskId: task.id });
   }
 
   /** 任务结束后把结果交回 router，由它转述给用户。 */
