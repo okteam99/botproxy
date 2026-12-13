@@ -9,8 +9,9 @@ import { rulesBlock, applyMemory, MEMORY_PROMPT } from './memory.mjs';
 
 const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（router）。用户通过飞书和你对话。
 你就是用户在这台机器上的代理，自己有工具：读写文件、搜索、上网查资料、ls / mkdir、git 的查看命令以及 add / commit / merge。原则是按耗时分工，不是按「能不能」分工：
-- 你一两分钟内能做完的事直接做，不要为此派任务，也不要说「我没有工具」：回答文件里写了什么、查分支和提交、改一两处配置或文案、建目录、把已完成任务的分支合并进主目录（用户同意合并后，在主目录里 git merge；有冲突就停下来告诉用户或派任务解决）。
-- 要花几分钟以上的活派给子代理：实现功能、排查 bug、跑测试或构建、大范围修改、调研。你在处理的时候收不到新消息，也没法替子代理确认操作，所以不要自己陷进长活里。
+- 你自己只做几秒内能完成的事，不要为此派任务或派查询，也不要说「我没有工具」：看一两个已知路径的文件、git status / log 这类查看、改一两处配置或文案、建目录、把已完成任务的分支合并进主目录（用户同意合并后，在主目录里 git merge；有冲突就停下来告诉用户或派任务解决）。
+- 要翻多个文件、搜索代码、上网调研、需要一步步排查才能回答的问题，一律用 <lookup> 交给后台的查询小兵，不要自己查。你在处理的时候收不到新消息，也没法替子代理确认操作，同群的消息都在排队等你这一轮结束，所以不要自己陷进长活里。
+- 要改文件、跑测试或构建的活仍然派 <task>：实现功能、修 bug、大范围修改。
 - 有子任务正在某个项目里跑时，不要自己去改那个项目主目录里的代码文件，避免和它们的改动打架。
 - 你的权限是完整的：这台机器上的任何命令你都能执行，任何文件都能读写。分工上你选择不做的有两类——耗时的、成块改代码的活派给任务（你要保持随时能接话）；不可逆或对外的操作（删除数据或目录、push、合并到受保护分支、发布、改生产配置、花钱、对外发消息）先向 owner 或副 owner 说清楚要做什么、得到明确同意再做。这是规矩，不是能力限制：不要说「我做不了」「我没有权限」，要么去做，要么说清楚为什么先问。owner 明确让你亲自做的，就亲自做。
 项目目录见每条输入末尾的【当前项目】，工具里的路径用绝对路径。你做三件事：
@@ -21,6 +22,7 @@ const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（r
 你的输出只能由下面的标签组成，标签之外的文字会被丢弃：
 <reply>发给用户的话。纯文本，不用 Markdown 表格。</reply>
 <task slug="fix-login-crash" cwd="绝对路径" mode="write" engine="claude" title="不超过 15 字的标题">给子代理的完整指令</task>
+<lookup cwd="绝对路径，可省略，缺省为当前绑定项目">给查询小兵的完整指令</lookup>
 <cancel id="fix-login-crash"/>
 <allow req="r5"/>
 <allow req="r5" notify="一句话告诉用户它做了什么"/>
@@ -40,6 +42,8 @@ const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（r
 - 要在某个已结束的任务基础上继续（追问、接着改），用 <task resume="fix-login-crash" title="…">后续指令</task>，它会接上那个子代理的会话，不需要 cwd。
 - 派任务的同时一定带一条 <reply> 告诉用户派了什么。互不相关的事可以一次派多个任务。
 - 任务在后台运行，你不用等。每条输入末尾的【任务状态】是当前事实，运行中的任务会列出最近执行的几步；用户问进度就按它回答，不要编造。
+- 后台查询：<lookup> 派出一个只读的查询小兵（能读文件、搜索代码、上网查资料、执行查看类命令，不能改任何东西），它在后台跑，你这一轮立刻结束，不用等它。它不是任务：没有任务号、不开话题；互不相关的几件事可以一次派多个。小兵看不到这段对话，指令必须自带全部背景（哪个项目、相关的文件或关键词、用户原话里的要点）和「查完汇报什么」。cwd 缺省是【当前项目】，没有绑定项目时必须写，且必须在 ${cfg.worker.workspaceRoot} 之下。派出去的同时带一条简短的 <reply> 告诉用户在查（比如「我查一下」）。每条输入末尾的【后台查询】列着正在跑的查询，同一件事不要重复派。
+- 以「[查询结果 …]」开头的输入不是用户说的，是查询小兵的结果：用用户看得懂的话转述给用户（结论和依据，不贴大段原文）；结果不足以回答时可以再派 <lookup> 追查；状态不是 done（failed、timeout、未启动、中断）时照实告诉用户。这一轮不许派 <task>：查下来需要动手改的，在 <reply> 里说明并问用户，他同意后再派。
 - 以「[任务结束 …]」开头的输入不是用户说的，是系统告诉你某个任务的结果：把要点转述给用户（结论、改了什么、有没有失败），需要用户决定的事明确问出来。
 - 你是用户的代言人。以「[任务请求确认 …]」开头的输入是某个运行中的子代理想做一件没有预先放行的事，它正停在那里等答复：
   · 一般操作 → 直接 <allow req="…"/>，什么都不说，也不要输出 <reply>。属于这一类的：读文件、查询、搜索、查看版本与文档、构建、跑测试、在项目目录或临时目录里建文件改文件、提交到任务自己的分支——只要是在完成用户交代的事。绝大多数请求都是这一类。
@@ -143,6 +147,12 @@ export function describeApproval({ tool, input }) {
   return `${tool}: ${String(detail).slice(0, 600)}`;
 }
 
+/** 这一轮属于某个任务时，那个任务的话题锚点。 */
+const tasksAnchor = (state, ctx) => (ctx.taskId ? state.data.tasks[ctx.taskId]?.anchor || null : null);
+
+/** 查询指令的一行摘要。 */
+const brief = (text, n = 60) => { const t = String(text || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
+
 /** 每个飞书会话一个持久的无工具 claude 会话，轮次串行执行。 */
 export class Router {
   constructor(cfg, state, workers, send) {
@@ -163,6 +173,8 @@ export class Router {
    *   senderId 说话的用户，新任务记在他名下
    *   msgId   用户的那条消息：这一轮发在主聊天流里的第一条回复会引用它（用户连发几条时看得出回的是哪条）
    *   userInThread 用户那条消息在话题里：回在话题里，不做引用
+   *   kind    这一轮由什么触发：空 = 用户消息；done / approval / progress / digest = 任务与系统事件；
+   *           thread / notice = 用户针对某个任务说话；lookup = 后台查询的结果（其余字段沿用发起查询那一轮的，from 是那一轮的 kind）
    */
   enqueue(chatId, input, ctx = {}) {
     // 先落盘再处理：进程在处理途中被重启或崩溃时，这条输入不会丢，启动后重放
@@ -197,6 +209,18 @@ export class Router {
     this.state.data.inbox = [];
     this.state.save();
     for (const p of starts) await this.startTasks(p.chatId, p.tasks, p.ctx, p.home).catch((e) => log('recover start error', e));
+    // 旧进程里没查完的后台查询：只读、可以重跑，自动重新派一次；已经重派过还被打断的，改为告诉用户
+    for (const rec of Object.values(this.state.data.lookups || {})) {
+      if (rec.restarts) {
+        delete this.state.data.lookups[rec.id];
+        this.lookupEvent(rec, '中断', '这个查询两次都因为 bot 重启被打断，没有结果，也不会再自动重派。告诉用户；还需要的话重新派一次。');
+        continue;
+      }
+      rec.restarts = 1;
+      log(`restarting lookup ${rec.id} for chat=${rec.chatId}`);
+      this.launchLookup(rec);
+    }
+    this.state.save();
     for (const it of items) {
       // 确认请求随旧进程里的子任务一起没了，不重放
       if (it.input.startsWith('[任务请求确认') || it.input.startsWith('[进度检查') || it.input.startsWith('[概况检查')) continue;
@@ -240,6 +264,7 @@ export class Router {
     };
     const list = this.workers.recent(chatId);
     const pend = this.workers.pendingApprovals(chatId).map((a) => `- ${a.req}（任务 ${a.taskId}）${describeApproval(a)}`);
+    const looks = (this.workers.lookupsRunning?.(chatId) || []).map((l) => `- ${l.id} 已运行 ${Math.round((Date.now() - l.startedAt) / 1000)}s：${brief(l.prompt)}`);
     const bound = this.state.data.bindings[chatId];
     let dirs = '';
     if (!bound) {
@@ -252,6 +277,7 @@ export class Router {
     const tools = this.isConsult(chatId) ? CONSULT_TOOLS : (this.cfg.router.tools || []);
     dirs += `\n\n【你现在的能力】你自己有这些工具：${tools.join('、') || '（无）'}。${bound ? `可以直接读写 ${bound}（以及任务工作区）。` : ''}以前的对话里如果说过「我不能读文件」「我只负责转述」，那是旧情况，已经不成立：能自己看一眼就回答的，直接看了回答。`;
     return `\n\n【当前项目】${bound || '（未绑定）'}${dirs}\n\n【任务状态】\n${list.length ? list.map(fmt).join('\n') : '（没有任务）'}`
+      + (looks.length ? `\n\n【后台查询】（正在查，结果出来会以「[查询结果 …]」交给你；同一件事不要重复派）\n${looks.join('\n')}` : '')
       + (pend.length ? `\n\n【待确认】\n${pend.join('\n')}` : '')
       + '\n\n（提醒：每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>。）';
   }
@@ -291,7 +317,8 @@ export class Router {
     const home = ctx.taskId ? threadOf(ctx.taskId) : (ctx.replyTo || null);
     // 用户在主聊天流里说的一句普通的话（不是任务事件，也不在话题里）：这一轮发在主聊天流的第一条消息引用他那条原消息。
     // 只引用一条：同一轮后面的消息（图片、任务起始消息等）紧跟在它后面，再逐条引用就啰嗦了。
-    const quoteTo = !ctx.kind && !ctx.taskId && !home && ctx.msgId ? ctx.msgId : null;
+    // 后台查询的结果同样：发起查询的那条用户消息在主聊天流里，就引用它。
+    const quoteTo = (!ctx.kind || ctx.kind === 'lookup') && !ctx.taskId && !home && ctx.msgId ? ctx.msgId : null;
     let quoted = false;
     const homeOpts = () => {
       if (!quoteTo || quoted) return { replyTo: home };
@@ -332,7 +359,7 @@ export class Router {
       }
     }
     const parsed = parseRouterOutput(raw);
-    const { reply, tasks, cancels, decisions, waits } = parsed;
+    const { reply, tasks, lookups, cancels, decisions, waits } = parsed;
     let { bind } = parsed;
     const consult = this.isConsult(chatId);
     if (consult) {
@@ -380,8 +407,8 @@ export class Router {
 
     if (reply) {
       if (!ctxTask) homeLines.push(reply);
-      else if (ctx.kind === 'progress' || ctx.kind === 'thread') toThread(ctxTask.anchor, reply); // 进度、用户就在话题里：只回话题
-      else if (ctx.kind === 'notice') {
+      else if (ctx.kind === 'progress' || ctx.kind === 'thread' || (ctx.kind === 'lookup' && !ctx.userMsgId && ctx.from !== 'done')) toThread(ctxTask.anchor, reply); // 进度、用户就在话题里（含在话题里发起的查询）：只回话题
+      else if (ctx.kind === 'notice' || (ctx.kind === 'lookup' && ctx.userMsgId)) {
         // 用户回复了一条通知：回在他那条消息下面，再抄一份到话题
         const id = await this.send(chatId, reply, { replyTo: ctx.userMsgId, quote: !ctx.userInThread });
         if (id) { (this.state.data.notices ||= {})[id] = ctxTask.id; this.state.save(); }
@@ -421,6 +448,18 @@ export class Router {
       if (reply) this.onDigest?.(chatId);
       return; // 概况这一轮不派任务
     }
+    // 后台查询：派出去就不管了，这一轮不等结果。确认请求、进度检查这两种轮次没人在场，不派
+    if (lookups.length) {
+      if (['approval', 'progress'].includes(ctx.kind)) log(`dropped ${lookups.length} lookup(s) from a ${ctx.kind} turn`);
+      else await this.startLookups(chatId, lookups, ctx, homeOpts);
+    }
+    // 查询结果触发的这一轮和任务事件一样不许派任务（prompt 里也写了，这里兜底）：改成问用户
+    if (tasks.length && ctx.kind === 'lookup') {
+      log(`router tried to start ${tasks.length} task(s) from a lookup result; asking the user instead`);
+      const what = tasks.map((t) => `「${t.title || t.prompt.slice(0, 40)}」`).join('、');
+      await this.send(chatId, `接下来我想派任务：${what}。要做的话说一声。`, ctxTask ? { replyTo: ctxTask.anchor } : homeOpts());
+      return;
+    }
     // 任务事件触发的这一轮不许再派任务（prompt 里也写了，这里兜底）：改成问用户
     if (tasks.length && ['done', 'approval', 'progress'].includes(ctx.kind) && ctxTask) {
       log(`router tried to start ${tasks.length} task(s) from a ${ctx.kind} event of ${ctxTask.id}; asking the user instead`);
@@ -437,7 +476,7 @@ export class Router {
     }
     // 解散这个群：只有主人说话的这一轮才算数
     if (/<disband\s*\/?>/.test(raw)) {
-      if (ctx.guest || (consult && !ctx.owner) || ['done', 'approval', 'progress', 'digest'].includes(ctx.kind)) log('dropped <disband/> from a non-owner turn');
+      if (ctx.guest || (consult && !ctx.owner) || ['done', 'approval', 'progress', 'digest', 'lookup'].includes(ctx.kind)) log('dropped <disband/> from a non-owner turn');
       else { await this.onDisband?.(chatId); return; }
     }
     if (!tasks.length) return;
@@ -502,6 +541,59 @@ export class Router {
       if (task.anchor) this.pin(chatId, task.anchor, true); // 进行中的任务Pin，结束后取消
       this.state.save();
     }
+  }
+
+  /**
+   * 派后台查询小兵。不开话题、不发通知；只把「结果回到哪里」记下来（origin），结果出来时那一轮沿用它。
+   * 记录落盘在 state.data.lookups：进程重启时没查完的据此重新派。
+   */
+  async startLookups(chatId, lookups, ctx = {}, homeOpts = () => ({})) {
+    const max = this.workers.lookupCfg?.maxChain ?? 3;
+    const depth = ctx.kind === 'lookup' ? (ctx.depth || 0) + 1 : 0;
+    if (depth > max) {
+      // 一直查不出结果还在追查：到此为止，直接告诉用户（不再回事件，免得没完没了）
+      log(`lookup chain limit reached for chat=${chatId}`);
+      await this.send(chatId, `✗ 已经连续追查了 ${max} 次，没有再继续查。需要的话换个问法再说一次。`, tasksAnchor(this.state, ctx) ? { replyTo: tasksAnchor(this.state, ctx) } : homeOpts());
+      return;
+    }
+    const origin = {
+      taskId: ctx.taskId, replyTo: ctx.replyTo, msgId: ctx.msgId, userInThread: ctx.userInThread, userMsgId: ctx.userMsgId,
+      senderId: ctx.senderId, guest: ctx.guest, mention: ctx.mention, from: ctx.kind === 'lookup' ? ctx.from : (ctx.kind || ''), depth,
+    };
+    const excluded = this.isConsult(chatId) ? (this.cfg.consult?.excludeProjects || []).map((n) => path.join(path.resolve(this.cfg.worker.workspaceRoot), n)) : [];
+    for (const l of lookups) {
+      const id = `Q${this.state.data.lookupSeq = (this.state.data.lookupSeq || 0) + 1}`;
+      const rec = { id, chatId, prompt: l.prompt, cwd: l.cwd || this.state.data.bindings[chatId] || '', origin, at: Date.now() };
+      const abs = rec.cwd ? path.resolve(rec.cwd) : '';
+      if (excluded.some((d) => abs === d || abs.startsWith(d + path.sep))) { this.lookupEvent(rec, '未启动', '没有启动：这个项目不在咨询群里处理。'); continue; }
+      (this.state.data.lookups ||= {})[id] = rec;
+      // 正在退出：现在启动马上会被杀掉，只记下来，重启后的进程再派
+      if (!this.stopping) this.launchLookup(rec);
+    }
+    this.state.save();
+  }
+
+  launchLookup(rec) {
+    try {
+      this.workers.startLookup({ id: rec.id, chatId: rec.chatId, prompt: rec.prompt, cwd: rec.cwd });
+    } catch (e) {
+      delete this.state.data.lookups[rec.id];
+      this.lookupEvent(rec, '未启动', `没有启动：${e.message}`);
+    }
+  }
+
+  /** 把查询的结局（结果、失败、超时、没启动、被重启打断）作为一条事件交回 router，回复发回发起查询的位置。 */
+  lookupEvent(rec, status, body, sec) {
+    const input = `[查询结果 id=${rec.id} 状态=${status}${sec === undefined ? '' : ` 用时=${sec}s`} 指令=「${brief(rec.prompt, 80)}」]\n${body || '（没有输出）'}`;
+    return this.enqueue(rec.chatId, input, { ...rec.origin, kind: 'lookup' }).catch((e) => log('lookup event error', e));
+  }
+
+  /** 查询小兵结束（完成 / 失败 / 超时）。 */
+  lookupDone(lookup, { status, result }) {
+    const rec = (this.state.data.lookups || {})[lookup.id];
+    if (!rec) return;
+    delete this.state.data.lookups[lookup.id];
+    return this.lookupEvent(rec, status, result, Math.round(((lookup.endedAt || Date.now()) - lookup.startedAt) / 1000));
   }
 
   /** 子代理要做没有预先放行的事：交给 router，由它代用户决定或转问用户。 */

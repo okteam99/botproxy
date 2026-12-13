@@ -7,13 +7,40 @@ import { fileURLToPath } from 'node:url';
 import { paths, log, HOME } from './config.mjs';
 const PREVIEW_BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
 import { repoInfo, createWorktree, summarize, removeWorktree } from './worktree.mjs';
+import { LOOKUP_TOOLS, readOnlyViolation } from './readonly.mjs';
 
 const APPROVE_MCP = fileURLToPath(new URL('./approve-mcp.mjs', import.meta.url));
 
+/** 后台查询（lookup）的缺省配置，可在配置文件的 worker.lookup 里改。 */
+export const LOOKUP_DEFAULTS = { timeoutSec: 300, maxConcurrent: 4, maxChain: 3, model: '' };
+
+/** 把子进程的标准输出按行切开交给 onLine；flush 处理最后没有换行的一截。 */
+function lineReader(onLine) {
+  let pending = '';
+  return {
+    push(d) {
+      pending += d;
+      const lines = pending.split('\n');
+      pending = lines.pop();
+      for (const l of lines) if (l.trim()) onLine(l);
+    },
+    flush() { if (pending.trim()) onLine(pending); pending = ''; },
+  };
+}
+
+/** claude 流式输出里一次工具调用的简短描述，如「Read /a/b.mjs」。 */
+function stepOf(b) {
+  const i = b.input || {};
+  const detail = String(i.command || i.file_path || i.pattern || i.description || i.query || i.url || '').replace(/\s+/g, ' ').slice(0, 80);
+  return `${b.name}${detail ? ' ' + detail : ''}`;
+}
+
 /** 子任务：每个任务一个后台 `claude -p` 或 `codex exec` 进程。 */
 export class Workers {
-  constructor(cfg, state, onDone, onApproval, onProgress) {
+  constructor(cfg, state, onDone, onApproval, onProgress, onLookupDone) {
     this.onProgress = onProgress || (() => {});
+    this.onLookupDone = onLookupDone || (() => {});
+    this.lookups = new Map(); // 正在跑的后台查询：id -> { id, chatId, prompt, cwd, startedAt, steps }
     this.cfg = cfg.worker;
     this.state = state;
     this.onDone = onDone;
@@ -39,7 +66,9 @@ export class Workers {
         try {
           const { taskId, tool, input } = JSON.parse(body);
           const task = this.state.data.tasks[taskId];
-          if (task && task.status === 'running') answer = await this.requestApproval(task, tool, input);
+          const lookup = this.lookups.get(taskId);
+          if (lookup) answer = this.lookupApproval(lookup, tool, input);
+          else if (task && task.status === 'running') answer = await this.requestApproval(task, tool, input);
         } catch (e) { log('approval request error', e.message); }
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify(answer));
@@ -161,8 +190,7 @@ export class Workers {
       if (prev) args.push('--resume', prev.sessionId);
       if (taskMode === 'read') args.push('--disallowedTools', 'Edit,Write,NotebookEdit');
       // 没有预先放行的操作不直接拒绝，而是经这个工具交给 router 决定
-      const mcp = { mcpServers: { botproxy: { command: process.execPath, args: [APPROVE_MCP], env: { BOTPROXY_SOCKET: paths.socket, BOTPROXY_TASK_ID: id } } } };
-      args.push('--mcp-config', JSON.stringify(mcp), '--permission-prompt-tool', 'mcp__botproxy__approve');
+      args.push(...this.approvalArgs(id));
     } else {
       cmd = 'codex';
       const codexArgs = taskMode === 'read' ? ['--sandbox', 'read-only'] : this.cfg.codexArgs;
@@ -181,7 +209,6 @@ export class Workers {
     const fresh = []; // 上次进度检查之后的新动作
     let lastEventAt = Date.now();
     let final = null; // claude 流式输出里的 result 行
-    let pending = '';
     const onLine = (line) => {
       let ev;
       try { ev = JSON.parse(line); } catch { return; }
@@ -191,20 +218,17 @@ export class Workers {
         // 子代理中途说的话（它对自己进展的描述）和动作都记下来，供进度汇报用
         if (b.type === 'text' && b.text?.trim()) { fresh.push(`说：${b.text.trim().replace(/\s+/g, ' ').slice(0, 300)}`); lastEventAt = Date.now(); }
         if (b.type !== 'tool_use') continue;
-        const i = b.input || {};
-        const detail = String(i.command || i.file_path || i.pattern || i.description || i.query || i.url || '').replace(/\s+/g, ' ').slice(0, 80);
-        task.steps = [...(task.steps || []), `${b.name}${detail ? ' ' + detail : ''}`].slice(-3);
-        task.stepCount = (task.stepCount || 0) + 1;        fresh.push(`做：${b.name}${detail ? ' ' + detail : ''}`);
+        const step = stepOf(b);
+        task.steps = [...(task.steps || []), step].slice(-3);
+        task.stepCount = (task.stepCount || 0) + 1;        fresh.push(`做：${step}`);
         if (fresh.length > 40) fresh.splice(0, fresh.length - 40);
         lastEventAt = Date.now();
       }
     };
+    const reader = lineReader(onLine);
     child.stdout.on('data', (d) => {
       if (eng !== 'claude') { stdout += d; if (stdout.length > 8e6) stdout = stdout.slice(-4e6); return; }
-      pending += d;
-      const lines = pending.split('\n');
-      pending = lines.pop();
-      for (const l of lines) if (l.trim()) onLine(l);
+      reader.push(d);
     });
     child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-4000); });
     child.stdin.on('error', () => {});
@@ -246,7 +270,7 @@ export class Workers {
       task.endedAt = Date.now();
       let result = '';
       if (eng === 'claude') {
-        if (pending.trim()) onLine(pending);
+        reader.flush();
         if (final) {
           result = final.result || '';
           task.sessionId = final.session_id;
@@ -274,6 +298,101 @@ export class Workers {
 
     log(`task ${id} started (${eng}) cwd=${dir} title=${title}`);
     return task;
+  }
+
+  /** 子进程的确认请求经 approve-mcp 回到本进程（listen）；id 是任务号或查询号。 */
+  approvalArgs(id) {
+    const mcp = { mcpServers: { botproxy: { command: process.execPath, args: [APPROVE_MCP], env: { BOTPROXY_SOCKET: paths.socket, BOTPROXY_TASK_ID: id } } } };
+    return ['--mcp-config', JSON.stringify(mcp), '--permission-prompt-tool', 'mcp__botproxy__approve'];
+  }
+
+  get lookupCfg() { return { ...LOOKUP_DEFAULTS, ...(this.cfg.lookup || {}) }; }
+
+  lookupsRunning(chatId) {
+    return [...this.lookups.values()].filter((l) => !chatId || l.chatId === chatId);
+  }
+
+  /** 查询小兵中途的确认请求：只读的直接放行，其余拒绝并说明原因；都不经过 router。 */
+  lookupApproval(lookup, tool, input) {
+    const why = readOnlyViolation(tool, input);
+    if (!why) return { allow: true };
+    log(`lookup ${lookup.id} denied ${tool}: ${why}`);
+    return { allow: false, message: `这是只读查询，这个操作被拒绝：${why}。只能读文件、搜索、上网查、执行查看类命令（ls / cat / rg / grep / find / git status、log、diff、show 等）；换一种只读的办法，做不到就在结果里说明还差什么。` };
+  }
+
+  /**
+   * 后台查询小兵：一个只读的 `claude -p`，在原目录里跑，不建 worktree、不进任务记录。
+   * 结束（完成 / 失败 / 超时）时调用 onLookupDone(lookup, { status, result })。参数不合法或超过并发上限时抛错。
+   */
+  startLookup({ id, chatId, prompt, cwd }) {
+    const lc = this.lookupCfg;
+    if (this.stopped) throw new Error('bot 正在退出');
+    if (this.lookups.size >= lc.maxConcurrent) throw new Error(`同时运行的查询已达上限 ${lc.maxConcurrent}，等前面的查完再派`);
+    const dir = this.resolveCwd(cwd);
+    const lookup = { id, chatId, prompt, cwd: dir, startedAt: Date.now(), steps: [], stepCount: 0 };
+    const input = prompt
+      + '\n\n[查询说明] 这是一次只读查询：可以读文件、搜索、上网查资料、执行查看类命令；不能修改任何文件，也不要跑测试、构建或安装依赖。'
+      + '项目根目录如果有 CLAUDE.md / AGENTS.md，需要了解项目约定时自己去读。查完直接给出结论和依据（文件路径、行号、链接），没查到的地方照实说。'
+      + rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || dir);
+    // 权限：读、搜索、上网直接放行；Bash 每条命令都经确认通道由 lookupApproval 判定。不读用户和项目的设置文件，免得里面放行了写操作
+    const args = ['-p', '--output-format', 'stream-json', '--verbose',
+      '--tools', LOOKUP_TOOLS.join(','), '--allowedTools', LOOKUP_TOOLS.filter((t) => t !== 'Bash').join(','),
+      '--strict-mcp-config', '--setting-sources', '', '--add-dir', path.join(HOME, 'files'),
+      ...this.approvalArgs(id)];
+    if (lc.model) args.push('--model', lc.model);
+    const child = spawn('claude', args, {
+      cwd: dir, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, MCP_TOOL_TIMEOUT: String((this.cfg.approvalTimeoutMin + 5) * 60_000) },
+    });
+    this.lookups.set(id, lookup);
+    this.procs.set(id, child);
+    let final = null;
+    let stderr = '';
+    let timedOut = false;
+    const reader = lineReader((line) => {
+      let ev;
+      try { ev = JSON.parse(line); } catch { return; }
+      if (ev.type === 'result') { final = ev; return; }
+      if (ev.type !== 'assistant') return;
+      for (const b of ev.message?.content || []) {
+        if (b.type !== 'tool_use') continue;
+        lookup.steps = [...lookup.steps, stepOf(b)].slice(-3);
+        lookup.stepCount++;
+      }
+    });
+    child.stdout.on('data', (d) => reader.push(d));
+    child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-4000); });
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+    const timer = setTimeout(() => { timedOut = true; this.kill(id); }, lc.timeoutSec * 1000);
+    let finished = false;
+    const finish = (code, err) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      this.procs.delete(id);
+      this.lookups.delete(id);
+      // 进程退出时被一并杀掉的查询不回事件：记录留在状态里，重启后由 router 重新派
+      if (this.stopped) return;
+      reader.flush();
+      lookup.endedAt = Date.now();
+      let result = final?.result || '';
+      const okay = !timedOut && !err && code === 0 && final && !final.is_error;
+      const status = timedOut ? 'timeout' : okay ? 'done' : 'failed';
+      if (status === 'timeout') {
+        result = `查询超过 ${lc.timeoutSec} 秒被中止，没有拿到结论。已执行 ${lookup.stepCount} 步${lookup.steps.length ? `，最后几步：${lookup.steps.join(' → ')}` : ''}。`;
+      } else if (status === 'failed' && !result) {
+        result = (err ? String(err.message || err) : stderr.trim()) || `claude 退出码 ${code}，没有输出`;
+      }
+      const max = this.cfg.resultMaxChars || 6000;
+      if (result.length > max) result = result.slice(0, max) + `\n…（已截断，共 ${result.length} 字）`;
+      log(`lookup ${id} ${status} (${Math.round((lookup.endedAt - lookup.startedAt) / 1000)}s)`);
+      this.onLookupDone(lookup, { status, result });
+    };
+    child.on('error', (e) => finish(1, e));
+    child.on('close', (code) => finish(code ?? 1));
+    log(`lookup ${id} started cwd=${dir}`);
+    return lookup;
   }
 
   /** 任务结束时看 worktree 里留下了什么；什么都没留下就直接清掉。 */
@@ -316,6 +435,7 @@ export class Workers {
   }
 
   killAll() {
+    this.stopped = true;
     this.server?.close();
     fs.rmSync(paths.socket, { force: true });
     for (const id of [...this.procs.keys()]) this.kill(id);

@@ -3,6 +3,7 @@
 //   <task cwd="/abs/path" engine="claude|codex" title="短标题" resume="fix-login">交给子代理的完整指令</task>
 //   <cancel id="fix-login"/>
 //   <allow req="r5"/>   <deny req="r5">原因</deny>
+//   <lookup cwd="/abs/path">交给后台查询小兵的完整指令</lookup>
 // 没有任何标签时，整段文字当作回复。
 
 function attrs(s) {
@@ -43,6 +44,12 @@ export function parseRouterOutput(text) {
       mode: a.mode === 'read' ? 'read' : 'write',
     });
   }
+  const lookups = []; // 后台只读查询，一轮可以有多个
+  for (const m of src.matchAll(/<lookup\b([^>]*)>([\s\S]*?)<\/lookup>/g)) {
+    sawTag = true;
+    const prompt = m[2].trim();
+    if (prompt) lookups.push({ prompt, cwd: attrs(m[1]).cwd || '' });
+  }
   for (const m of src.matchAll(/<cancel\b([^>]*?)\/?>(?:\s*<\/cancel>)?/g)) {
     sawTag = true;
     const id = attrs(m[1]).id;
@@ -78,7 +85,7 @@ export function parseRouterOutput(text) {
   if (/<silent\s*\/?>/.test(src)) sawTag = true; // 明确表示这一轮不需要说话
 
   if (!sawTag && src.trim()) replies.push(src.trim());
-  return { reply: replies.join('\n\n'), tasks, cancels, decisions, bind, waits };
+  return { reply: replies.join('\n\n'), tasks, lookups, cancels, decisions, bind, waits };
 }
 
 /** 按长度切分消息，尽量在换行处断开。 */

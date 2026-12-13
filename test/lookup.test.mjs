@@ -1,0 +1,305 @@
+// 后台查询小兵（<lookup>）：解析、派发、结果回到发起的位置、超时 / 失败 / 并发上限、只读判定、重启。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'botproxy-lookup-'));
+process.env.BOTPROXY_HOME = path.join(tmp, 'home');
+// 假的 claude：把收到的参数记下来，按指令里的关键字决定行为
+const bin = path.join(tmp, 'bin');
+const argLog = path.join(tmp, 'args.log');
+fs.mkdirSync(bin);
+fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
+const fs = require('node:fs');
+let input = '';
+process.stdin.on('data', (d) => { input += d; });
+process.stdin.on('end', () => {
+  fs.appendFileSync(${JSON.stringify(argLog)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), input }) + '\\n');
+  if (input.includes('HANG')) return setInterval(() => {}, 1000);
+  if (input.includes('FAIL')) { process.stderr.write('boom'); process.exit(2); }
+  const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+  out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Grep', input: { pattern: 'foo' } }] } });
+  out({ type: 'result', is_error: false, result: '答案：' + input.split('\\n')[0], session_id: 's1' });
+});
+`, { mode: 0o755 });
+process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+const root = path.join(tmp, 'ws');
+fs.mkdirSync(path.join(root, 'proj'), { recursive: true });
+
+const { parseRouterOutput } = await import('../src/parse.mjs');
+const { Router } = await import('../src/router.mjs');
+const { Workers } = await import('../src/workers.mjs');
+const { paths, ensureHome } = await import('../src/config.mjs');
+const { bashViolation, readOnlyViolation } = await import('../src/readonly.mjs');
+ensureHome();
+
+// ---------- 解析 ----------
+test('解析 <lookup>：一轮可以有多个，cwd 可省略', () => {
+  const r = parseRouterOutput('<reply>我查一下</reply><lookup cwd="/workspace/a">查 x 在哪里定义\n汇报文件和行号</lookup><lookup>查 y</lookup><lookup>  </lookup>');
+  assert.equal(r.reply, '我查一下');
+  assert.deepEqual(r.lookups, [{ prompt: '查 x 在哪里定义\n汇报文件和行号', cwd: '/workspace/a' }, { prompt: '查 y', cwd: '' }]);
+  assert.deepEqual(r.tasks, []);
+  assert.deepEqual(parseRouterOutput('<lookup>只有查询</lookup>').reply, ''); // 有标签时标签外不当回复
+});
+
+// ---------- router ----------
+const cfg = { router: { tools: [], ackAfterSec: 999 }, worker: { workspaceRoot: root, defaultEngine: 'claude' }, feishu: { allowedOpenIds: ['owner'] } };
+
+/** raws：每一轮 router 的输出，按顺序取。 */
+function setup(raws, { tasks = {}, limit = 99, maxChain = 3 } = {}) {
+  const state = { data: { sessions: {}, tasks, bindings: { c1: path.join(root, 'proj') }, anchors: {}, inbox: [], pendingStarts: [], lookups: {} }, save() {} };
+  const started = [];
+  const running = new Map();
+  const workers = {
+    lookupCfg: { maxChain },
+    recent: () => [], pendingApprovals: () => [], decide: () => null, cancel: () => false, markAsked() {},
+    start: () => { throw new Error('不该派任务'); },
+    lookupsRunning: (chatId) => [...running.values()].filter((l) => l.chatId === chatId),
+    startLookup: (l) => {
+      if (running.size >= limit) throw new Error(`同时运行的查询已达上限 ${limit}`);
+      const lk = { ...l, startedAt: Date.now() - 42_000 };
+      started.push(lk); running.set(l.id, lk);
+      return lk;
+    },
+  };
+  const sent = [];
+  let seq = 0;
+  const send = async (chatId, text, opts = {}) => { sent.push({ text, ...opts }); return `m${++seq}`; };
+  const router = new Router(cfg, state, workers, send);
+  const asked = [];
+  const queue = [].concat(raws);
+  router.ask = async (chatId, input) => { asked.push(input); return queue.shift() ?? '<silent/>'; };
+  const finish = (id, status = 'done', result = '查到了') => { const lk = running.get(id); running.delete(id); return router.lookupDone({ ...lk, endedAt: lk.startedAt + 42_000 }, { status, result }); };
+  return { router, state, sent, asked, started, finish, workers };
+}
+
+test('派 lookup：本轮立即结束，只发那句回复，不开话题不发通知；状态里能看到正在跑的查询', async () => {
+  const { router, state, sent, asked, started } = setup(['<reply>我查一下</reply><lookup>查登录在哪里实现，汇报文件和行号</lookup>', '<reply>嗯</reply>']);
+  await router.enqueue('c1', '[用户消息]\n登录在哪实现的', { msgId: 'u1', senderId: 'owner', owner: true });
+  assert.deepEqual(sent, [{ text: '我查一下', replyTo: 'u1', quote: true }]);
+  assert.equal(started.length, 1);
+  assert.deepEqual({ id: started[0].id, chatId: started[0].chatId, cwd: started[0].cwd }, { id: 'Q1', chatId: 'c1', cwd: path.join(root, 'proj') });
+  assert.deepEqual(state.data.tasks, {});
+  assert.deepEqual(state.data.anchors, {});
+  assert.equal(router.inflight, 0); // 这一轮已经结束，队列空着
+  assert.doesNotMatch(asked[0], /【后台查询】/);
+  // 查询还在跑时，同群的下一条消息照常处理，并且看得到正在跑的查询
+  await router.enqueue('c1', '[用户消息]\n在吗', { msgId: 'u2', owner: true });
+  assert.match(asked[1], /【后台查询】[^\n]*\n- Q1 已运行 \d+s：查登录在哪里实现/);
+  assert.deepEqual(sent[1], { text: '嗯', replyTo: 'u2', quote: true });
+});
+
+test('结果事件入队，回复引用发起查询的那条用户消息', async () => {
+  const { router, state, sent, asked, finish } = setup(['<reply>我查一下</reply><lookup cwd="' + root + '">查 A</lookup><lookup>查 B</lookup>', '<reply>A 在 a.mjs 第 3 行</reply>']);
+  await router.enqueue('c1', '[用户消息]\n查一下', { msgId: 'u1', senderId: 'owner', owner: true });
+  assert.deepEqual(Object.keys(state.data.lookups), ['Q1', 'Q2']);
+  await finish('Q1');
+  assert.match(asked[1], /^\[查询结果 id=Q1 状态=done 用时=42s 指令=「查 A」\]\n查到了/);
+  assert.match(asked[1], /【后台查询】[\s\S]*- Q2 /); // 另一个还在跑
+  assert.deepEqual(sent[1], { text: 'A 在 a.mjs 第 3 行', replyTo: 'u1', quote: true });
+  assert.deepEqual(Object.keys(state.data.lookups), ['Q2']);
+  assert.deepEqual(state.data.inbox, []);
+});
+
+test('话题里发起的查询回在话题里', async () => {
+  // 不属于任务的话题
+  const a = setup(['<reply>查一下</reply><lookup>查</lookup>', '<reply>结果</reply>']);
+  await a.router.enqueue('c1', '[用户消息]\n?', { msgId: 'u1', replyTo: 'root1', owner: true });
+  await a.finish('Q1');
+  assert.deepEqual(a.sent, [{ text: '查一下', replyTo: 'root1' }, { text: '结果', replyTo: 'root1' }]);
+  // 任务的话题：只回话题，不在主聊天流 @ 人
+  const tasks = { t1: { id: 't1', title: '任务', anchor: 'a1', chatId: 'c1', owner: 'owner' } };
+  const b = setup(['<reply>查一下</reply><lookup>查</lookup>', '<reply>结果</reply>'], { tasks });
+  await b.router.enqueue('c1', '[用户在任务 t1 的话题里说]\n?', { taskId: 't1', kind: 'thread', msgId: 'u1', owner: true });
+  await b.finish('Q1');
+  assert.deepEqual(b.sent, [{ text: '查一下', replyTo: 'a1' }, { text: '结果', replyTo: 'a1' }]);
+  // 用户回复任务通知时发起的：和那一轮一样，引用他那条消息并抄一份到话题
+  const c = setup(['<lookup>查</lookup>', '<reply>结果</reply>'], { tasks });
+  await c.router.enqueue('c1', '[用户回复了任务 t1 的通知]\n?', { taskId: 't1', kind: 'notice', msgId: 'u9', userMsgId: 'u9', userInThread: false, owner: true });
+  await c.finish('Q1');
+  assert.deepEqual(c.sent, [{ text: '结果', replyTo: 'u9', quote: true }, { text: '结果', replyTo: 'a1' }]);
+  // 提问人在话题里发起的：回进他那条消息的话题
+  const d = setup(['<lookup cwd="' + root + '">查</lookup>', '<reply>结果</reply>']);
+  await d.router.enqueue('c1', '[提问人 小王说]\n?', { msgId: 'u3', guest: true, userInThread: true });
+  await d.finish('Q1');
+  assert.deepEqual(d.sent, [{ text: '结果', replyTo: 'u3', quote: false }]);
+});
+
+test('失败、超时也有事件', async () => {
+  const { router, sent, asked, finish } = setup(['<lookup>查 A</lookup><lookup>查 B</lookup>', '<reply>没查成</reply>', '<reply>超时了</reply>']);
+  await router.enqueue('c1', '[用户消息]\n查', { msgId: 'u1', owner: true });
+  await finish('Q1', 'failed', 'boom');
+  await finish('Q2', 'timeout', '查询超过 300 秒被中止');
+  assert.match(asked[1], /^\[查询结果 id=Q1 状态=failed [^\n]*\]\nboom/);
+  assert.match(asked[2], /^\[查询结果 id=Q2 状态=timeout [^\n]*\]\n查询超过 300 秒/);
+  assert.deepEqual(sent.map((m) => m.text), ['没查成', '超时了']);
+});
+
+test('并发上限：超出的不启动，并以事件告诉 router', async () => {
+  const { router, state, sent, asked, started } = setup(['<reply>查一下</reply><lookup>查 A</lookup><lookup>查 B</lookup>', '<reply>B 暂时没查</reply>'], { limit: 1 });
+  await router.enqueue('c1', '[用户消息]\n查', { msgId: 'u1', owner: true });
+  await router.drain();
+  assert.deepEqual(started.map((l) => l.id), ['Q1']);
+  assert.match(asked[1], /^\[查询结果 id=Q2 状态=未启动 指令=「查 B」\]\n没有启动：同时运行的查询已达上限 1/);
+  assert.deepEqual(sent[1], { text: 'B 暂时没查', replyTo: 'u1', quote: true });
+  assert.deepEqual(Object.keys(state.data.lookups), ['Q1']);
+});
+
+test('cwd 不合法（未启动）同样有事件', async () => {
+  const { router, asked, workers } = setup(['<lookup cwd="/etc">查</lookup>', '<reply>查不了</reply>']);
+  workers.startLookup = () => { throw new Error('工作目录必须在 /ws 之下：/etc'); };
+  await router.enqueue('c1', '[用户消息]\n查', { msgId: 'u1', owner: true });
+  await router.drain();
+  assert.match(asked[1], /状态=未启动[^\n]*\n没有启动：工作目录必须在/);
+});
+
+test('查询结果的这一轮：可以再派 lookup，不许派 task；连续追查有上限', async () => {
+  const again = '<reply>再查一下</reply><lookup>追查</lookup><task slug="fix-it" mode="write" title="修掉">改</task>';
+  const { router, sent, started, finish } = setup(['<lookup>查</lookup>', again, '<lookup>追查2</lookup>', '<lookup>追查3</lookup>'], { maxChain: 1 });
+  await router.enqueue('c1', '[用户消息]\n查', { msgId: 'u1', senderId: 'owner', owner: true });
+  await finish('Q1');
+  assert.deepEqual(started.map((l) => l.id), ['Q1', 'Q2']); // 追查派出去了
+  assert.deepEqual(sent[0], { text: '再查一下', replyTo: 'u1', quote: true });
+  assert.match(sent[1].text, /^接下来我想派任务：「修掉」/); // 任务没派（workers.start 会抛错），改成问用户
+  await finish('Q2'); // 第 2 次追查超过上限 1：不派，直接告诉用户
+  assert.equal(started.length, 2);
+  assert.match(sent[2].text, /^✗ 已经连续追查了 1 次/);
+  assert.equal(sent[2].replyTo, 'u1');
+});
+
+test('确认请求、进度检查、概况的轮次不派查询', async () => {
+  const tasks = { t1: { id: 't1', title: '任务', anchor: 'a1', chatId: 'c1', owner: 'owner' } };
+  for (const ctx of [{ taskId: 't1', kind: 'approval' }, { taskId: 't1', kind: 'progress' }, { kind: 'digest' }]) {
+    const { router, started } = setup(['<lookup>查</lookup>'], { tasks });
+    await router.enqueue('c1', '[事件]', ctx);
+    assert.equal(started.length, 0);
+  }
+});
+
+test('重启：没查完的自动重派一次，再被打断就告诉用户；退出过程中派的查询留到重启后', async () => {
+  const origin = { msgId: 'u1', senderId: 'owner', from: '', depth: 0 };
+  const a = setup(['<reply>查到了</reply>']);
+  a.state.data.lookups = { Q7: { id: 'Q7', chatId: 'c1', prompt: '查 A', cwd: root, origin, at: 1 } };
+  await a.router.recover();
+  assert.deepEqual(a.started.map((l) => [l.id, l.prompt]), [['Q7', '查 A']]);
+  assert.equal(a.state.data.lookups.Q7.restarts, 1);
+  await a.finish('Q7');
+  assert.deepEqual(a.sent, [{ text: '查到了', replyTo: 'u1', quote: true }]);
+
+  const b = setup(['<reply>查询被打断了</reply>']);
+  b.state.data.lookups = { Q7: { id: 'Q7', chatId: 'c1', prompt: '查 A', cwd: root, origin, at: 1, restarts: 1 } };
+  await b.router.recover();
+  await b.router.drain();
+  assert.equal(b.started.length, 0);
+  assert.match(b.asked[0], /^\[查询结果 id=Q7 状态=中断 指令=「查 A」\]/);
+  assert.deepEqual(b.sent, [{ text: '查询被打断了', replyTo: 'u1', quote: true }]);
+  assert.deepEqual(b.state.data.lookups, {});
+
+  const c = setup(['<reply>我查一下</reply><lookup>查</lookup>']);
+  const turn = c.router.enqueue('c1', '[用户消息]\n查', { msgId: 'u1', owner: true });
+  c.router.stopping = true;
+  await turn;
+  assert.equal(c.started.length, 0);
+  assert.equal(c.state.data.lookups.Q1.prompt, '查');
+});
+
+// ---------- 只读判定 ----------
+test('只读判定：查看类命令放行，其余拒绝', () => {
+  for (const cmd of ['ls -la src', 'cat a.txt | head -5', 'rg -n "a|b" src', "grep -rn 'x;y' . 2>/dev/null | wc -l", 'git log --oneline -5', 'git -C /w/p status',
+    'git diff HEAD~1 -- src', 'git branch -a', "sed -n '10,20p' a.mjs", 'find . -name "*.mjs" -type f', 'cd src && ls', 'git show HEAD:src/a.mjs']) {
+    assert.equal(bashViolation(cmd), '', cmd);
+  }
+  for (const cmd of ['rm -rf x', 'echo hi > a.txt', 'cat a >> b', 'git commit -m x', 'git branch new', 'git push', 'git checkout main', 'npm test', 'node x.js',
+    'find . -delete', 'find . -exec rm {} ;', 'ls; rm x', 'ls && touch y', 'cat $(rm x)', 'echo "`rm x`"', 'sed -i s/a/b/ f', 'git diff --output=x', 'sort -o out in',
+    'FOO=1 ls', 'ls &', 'curl http://x', 'xargs rm', 'rg --pre cat x', '']) {
+    assert.notEqual(bashViolation(cmd), '', cmd);
+  }
+  assert.equal(readOnlyViolation('Read', { file_path: '/etc/hosts' }), '');
+  assert.equal(readOnlyViolation('WebFetch', { url: 'https://x' }), '');
+  assert.match(readOnlyViolation('Edit', { file_path: '/a' }), /不属于只读/);
+  assert.match(readOnlyViolation('mcp__x__write', {}), /不属于只读/);
+});
+
+// ---------- 真的 spawn（假 claude） ----------
+function realWorkers(lookup = {}) {
+  const state = { data: { tasks: {}, bindings: {}, seq: 0 }, save() {} };
+  const done = [];
+  const approvals = [];
+  let wake = () => {};
+  const w = new Workers({ worker: { workspaceRoot: root, defaultCwd: root, approvalTimeoutMin: 1, resultMaxChars: 6000, maxConcurrent: 6, lookup } }, state,
+    () => { throw new Error('不该有任务结束事件'); }, (t, a) => approvals.push(a), () => {}, (l, r) => { done.push({ id: l.id, ...r }); wake(); });
+  const next = (n = 1) => new Promise((resolve) => { const check = () => { if (done.length >= n) resolve(done); }; wake = check; check(); });
+  return { w, state, done, approvals, next };
+}
+const lastArgs = () => JSON.parse(fs.readFileSync(argLog, 'utf8').trim().split('\n').pop());
+
+test('小兵：只读参数、在原目录跑、不建 worktree、不进任务记录，结束有结果', async () => {
+  const { w, state, next } = realWorkers();
+  const lk = w.startLookup({ id: 'Q1', chatId: 'c1', prompt: '查 foo', cwd: path.join(root, 'proj') });
+  assert.equal(w.lookupsRunning('c1').length, 1);
+  assert.equal(w.running().length, 0); // 不算任务
+  const [r] = await next();
+  assert.deepEqual(r, { id: 'Q1', status: 'done', result: '答案：查 foo' });
+  assert.equal(lk.stepCount, 1);
+  const { args, cwd, input } = lastArgs();
+  assert.equal(fs.realpathSync(cwd), fs.realpathSync(path.join(root, 'proj')));
+  assert.equal(args[args.indexOf('--tools') + 1], 'Read,Glob,Grep,WebSearch,WebFetch,Bash');
+  assert.equal(args[args.indexOf('--allowedTools') + 1], 'Read,Glob,Grep,WebSearch,WebFetch'); // Bash 不预先放行，逐条判定
+  assert.equal(args[args.indexOf('--permission-prompt-tool') + 1], 'mcp__botproxy__approve');
+  assert.ok(!args.includes('acceptEdits') && !args.includes('--resume'));
+  assert.match(args[args.indexOf('--mcp-config') + 1], /"BOTPROXY_TASK_ID":"Q1"/);
+  assert.match(input, /\[查询说明\] 这是一次只读查询/);
+  assert.deepEqual(state.data.tasks, {});
+  assert.equal(w.lookupsRunning().length, 0);
+  assert.equal(w.procs.size, 0);
+  assert.deepEqual(fs.readdirSync(root), ['proj']); // 没有 worktree 目录
+});
+
+test('小兵：失败和超时都回事件', async () => {
+  const { w, next } = realWorkers({ timeoutSec: 0.3 });
+  w.startLookup({ id: 'Q1', chatId: 'c1', prompt: 'FAIL', cwd: root });
+  w.startLookup({ id: 'Q2', chatId: 'c1', prompt: 'HANG', cwd: root });
+  const done = await next(2);
+  const byId = Object.fromEntries(done.map((d) => [d.id, d]));
+  assert.equal(byId.Q1.status, 'failed');
+  assert.match(byId.Q1.result, /boom/);
+  assert.equal(byId.Q2.status, 'timeout');
+  assert.match(byId.Q2.result, /查询超过 0.3 秒被中止/);
+  assert.equal(w.procs.size, 0);
+});
+
+test('小兵：并发上限、cwd 限制；确认请求只读放行、其余拒绝，不经过 router；退出时被杀的不回事件', async () => {
+  const { w, done, approvals } = realWorkers({ maxConcurrent: 2 });
+  w.startLookup({ id: 'Q1', chatId: 'c1', prompt: 'HANG', cwd: root });
+  w.startLookup({ id: 'Q2', chatId: 'c2', prompt: 'HANG', cwd: root });
+  assert.throws(() => w.startLookup({ id: 'Q3', chatId: 'c1', prompt: 'HANG', cwd: root }), /同时运行的查询已达上限 2/);
+  assert.throws(() => realWorkers().w.startLookup({ id: 'Q9', chatId: 'c1', prompt: 'x', cwd: '/etc' }), /工作目录必须在/);
+  assert.deepEqual(w.lookupsRunning('c1').map((l) => l.id), ['Q1']);
+
+  w.listen();
+  await new Promise((r) => w.server.once('listening', r));
+  const post = (body) => new Promise((resolve, reject) => {
+    const req = http.request({ socketPath: paths.socket, path: '/approve', method: 'POST' }, (res) => { let o = ''; res.on('data', (d) => { o += d; }); res.on('end', () => resolve(JSON.parse(o))); });
+    req.on('error', reject);
+    req.end(JSON.stringify(body));
+  });
+  assert.deepEqual(await post({ taskId: 'Q1', tool: 'Bash', input: { command: 'git log --oneline | head -3' } }), { allow: true });
+  assert.deepEqual(await post({ taskId: 'Q1', tool: 'Read', input: { file_path: '/etc/hosts' } }), { allow: true });
+  const no = await post({ taskId: 'Q1', tool: 'Bash', input: { command: 'rm -rf proj' } });
+  assert.equal(no.allow, false);
+  assert.match(no.message, /只读查询[\s\S]*rm/);
+  assert.equal((await post({ taskId: 'Q1', tool: 'Write', input: { file_path: '/a' } })).allow, false);
+  assert.equal(approvals.length, 0);
+  assert.equal(w.approvals.size, 0);
+
+  const pids = [...w.procs.values()].map((c) => c.pid);
+  const closed = Promise.all([...w.procs.values()].map((c) => new Promise((r) => c.once('close', r))));
+  w.killAll();
+  await closed;
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(done.length, 0);
+  assert.equal(pids.length, 2);
+});
