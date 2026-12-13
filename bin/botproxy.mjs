@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { HOME, paths, initConfig, loadConfig, ensureHome } from '../src/config.mjs';
 import { ROOT, version, headCommit, selfUpdate } from '../src/update.mjs';
 import { startPreview, runPreview, stopPreviews } from '../src/preview.mjs';
+import { askApproval, askResult } from '../src/ask.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 
@@ -177,6 +178,13 @@ const commands = {
     await runPreview({ id: process.argv[3], target: process.argv[4], minutes: Number(process.argv[5]) || 15 });
   },
 
+  /** 子代理请求确认：botproxy ask "要做什么、为什么"。等到 router 或用户答复为止，输出同意或拒绝和原因；拒绝时退出码 2。 */
+  async ask() {
+    const a = await askApproval(process.argv.slice(3).join(' '));
+    console.log(askResult(a));
+    if (!a.allow) process.exitCode = 2;
+  },
+
   'install-skill'() {
     const src = path.join(ROOT, 'skill');
     for (const base of [path.join(os.homedir(), '.claude', 'skills'), path.join(os.homedir(), '.codex', 'skills')]) {
@@ -192,7 +200,7 @@ const commands = {
 
 const cmd = process.argv[2];
 if (!commands[cmd]) {
-  console.log('用法：botproxy <init|start|stop|restart|update|status|logs [n]|preview <端口|目录> [分钟]|run|chat|install-skill>');
+  console.log('用法：botproxy <init|start|stop|restart|update|status|logs [n]|preview <端口|目录> [分钟]|ask "要做什么、为什么"|run|chat|install-skill>');
   process.exit(cmd ? 1 : 0);
 }
 await commands[cmd]();

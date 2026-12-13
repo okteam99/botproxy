@@ -33,7 +33,6 @@ const { parseRouterOutput } = await import('../src/parse.mjs');
 const { Router } = await import('../src/router.mjs');
 const { Workers } = await import('../src/workers.mjs');
 const { paths, ensureHome } = await import('../src/config.mjs');
-const { bashViolation, readOnlyViolation } = await import('../src/readonly.mjs');
 ensureHome();
 
 // ---------- 解析 ----------
@@ -206,23 +205,6 @@ test('重启：没查完的自动重派一次，再被打断就告诉用户；�
   assert.equal(c.state.data.lookups.Q1.prompt, '查');
 });
 
-// ---------- 只读判定 ----------
-test('只读判定：查看类命令放行，其余拒绝', () => {
-  for (const cmd of ['ls -la src', 'cat a.txt | head -5', 'rg -n "a|b" src', "grep -rn 'x;y' . 2>/dev/null | wc -l", 'git log --oneline -5', 'git -C /w/p status',
-    'git diff HEAD~1 -- src', 'git branch -a', "sed -n '10,20p' a.mjs", 'find . -name "*.mjs" -type f', 'cd src && ls', 'git show HEAD:src/a.mjs']) {
-    assert.equal(bashViolation(cmd), '', cmd);
-  }
-  for (const cmd of ['rm -rf x', 'echo hi > a.txt', 'cat a >> b', 'git commit -m x', 'git branch new', 'git push', 'git checkout main', 'npm test', 'node x.js',
-    'find . -delete', 'find . -exec rm {} ;', 'ls; rm x', 'ls && touch y', 'cat $(rm x)', 'echo "`rm x`"', 'sed -i s/a/b/ f', 'git diff --output=x', 'sort -o out in',
-    'FOO=1 ls', 'ls &', 'curl http://x', 'xargs rm', 'rg --pre cat x', '']) {
-    assert.notEqual(bashViolation(cmd), '', cmd);
-  }
-  assert.equal(readOnlyViolation('Read', { file_path: '/etc/hosts' }), '');
-  assert.equal(readOnlyViolation('WebFetch', { url: 'https://x' }), '');
-  assert.match(readOnlyViolation('Edit', { file_path: '/a' }), /不属于只读/);
-  assert.match(readOnlyViolation('mcp__x__write', {}), /不属于只读/);
-});
-
 // ---------- 真的 spawn（假 claude） ----------
 function realWorkers(lookup = {}) {
   const state = { data: { tasks: {}, bindings: {}, seq: 0 }, save() {} };
@@ -247,10 +229,12 @@ test('小兵：只读参数、在原目录跑、不建 worktree、不进任务�
   const { args, cwd, input } = lastArgs();
   assert.equal(fs.realpathSync(cwd), fs.realpathSync(path.join(root, 'proj')));
   assert.equal(args[args.indexOf('--tools') + 1], 'Read,Glob,Grep,WebSearch,WebFetch,Bash');
-  assert.equal(args[args.indexOf('--allowedTools') + 1], 'Read,Glob,Grep,WebSearch,WebFetch'); // Bash 不预先放行，逐条判定
-  assert.equal(args[args.indexOf('--permission-prompt-tool') + 1], 'mcp__botproxy__approve');
+  assert.equal(args[args.indexOf('--allowedTools') + 1], 'Read,Glob,Grep,WebSearch,WebFetch'); // Bash 不预先放行
+  assert.equal(args[args.indexOf('--permission-mode') + 1], 'default');
+  assert.ok(args.includes('--strict-mcp-config'));
+  assert.equal(args[args.indexOf('--setting-sources') + 1], '');
+  assert.ok(!args.includes('--permission-prompt-tool') && !args.includes('--mcp-config') && !args.includes('--settings'));
   assert.ok(!args.includes('acceptEdits') && !args.includes('--resume'));
-  assert.match(args[args.indexOf('--mcp-config') + 1], /"BOTPROXY_TASK_ID":"Q1"/);
   assert.match(input, /\[查询说明\] 这是一次只读查询/);
   assert.deepEqual(state.data.tasks, {});
   assert.equal(w.lookupsRunning().length, 0);
@@ -271,7 +255,7 @@ test('小兵：失败和超时都回事件', async () => {
   assert.equal(w.procs.size, 0);
 });
 
-test('小兵：并发上限、cwd 限制；确认请求只读放行、其余拒绝，不经过 router；退出时被杀的不回事件', async () => {
+test('小兵：并发上限、cwd 限制；查询小兵请求确认一律拒绝，不经过 router；退出时被杀的不回事件', async () => {
   const { w, done, approvals } = realWorkers({ maxConcurrent: 2 });
   w.startLookup({ id: 'Q1', chatId: 'c1', prompt: 'HANG', cwd: root });
   w.startLookup({ id: 'Q2', chatId: 'c2', prompt: 'HANG', cwd: root });
@@ -282,16 +266,15 @@ test('小兵：并发上限、cwd 限制；确认请求只读放行、其余拒�
   w.listen();
   await new Promise((r) => w.server.once('listening', r));
   const post = (body) => new Promise((resolve, reject) => {
-    const req = http.request({ socketPath: paths.socket, path: '/approve', method: 'POST' }, (res) => { let o = ''; res.on('data', (d) => { o += d; }); res.on('end', () => resolve(JSON.parse(o))); });
+    const req = http.request({ socketPath: paths.socket, path: '/ask', method: 'POST' }, (res) => { let o = ''; res.on('data', (d) => { o += d; }); res.on('end', () => resolve(JSON.parse(o))); });
     req.on('error', reject);
     req.end(JSON.stringify(body));
   });
-  assert.deepEqual(await post({ taskId: 'Q1', tool: 'Bash', input: { command: 'git log --oneline | head -3' } }), { allow: true });
-  assert.deepEqual(await post({ taskId: 'Q1', tool: 'Read', input: { file_path: '/etc/hosts' } }), { allow: true });
-  const no = await post({ taskId: 'Q1', tool: 'Bash', input: { command: 'rm -rf proj' } });
+  // 查询小兵不是任务，不能请求确认：一律拒绝，也不会到 router
+  const no = await post({ taskId: 'Q1', text: '想删掉 proj 目录，因为用不上了' });
   assert.equal(no.allow, false);
-  assert.match(no.message, /只读查询[\s\S]*rm/);
-  assert.equal((await post({ taskId: 'Q1', tool: 'Write', input: { file_path: '/a' } })).allow, false);
+  assert.match(no.message, /只有运行中的任务才能请求确认/);
+  assert.equal((await post({ taskId: 'Q1', text: '读 /etc/hosts' })).allow, false);
   assert.equal(approvals.length, 0);
   assert.equal(w.approvals.size, 0);
 

@@ -44,7 +44,7 @@ test('提醒间隔：缺省 5、10、20 分钟，用完按最后一个重复；�
 
 test('等了 5 分钟提醒第一次，之后隔 10、20 分钟；同一任务的几条合成一条提醒', () => {
   const t0 = 1_000_000_000;
-  const a = { req: 'r1', taskId: 'fix-x', chatId: 'c1', tool: 'Bash', input: { command: 'git push' }, at: t0 };
+  const a = { req: 'r1', taskId: 'fix-x', chatId: 'c1', text: '要 push 到远端', at: t0 };
   const due = (now) => dueReminders([a], { gaps: [5, 10, 20], now });
   assert.deepEqual(due(t0 + 4 * MIN + 59_000), []);
   const first = due(t0 + 5 * MIN);
@@ -59,8 +59,8 @@ test('等了 5 分钟提醒第一次，之后隔 10、20 分钟；同一任务�
   assert.equal(due(t0 + 35 * MIN).length, 1); // 之后每 20 分钟
 
   // 同一个任务同时有两条在等：合成一条提醒；别的任务分开
-  const b = { req: 'r2', taskId: 'fix-x', chatId: 'c1', tool: 'Bash', input: { command: 'npm publish' }, at: t0 };
-  const c = { req: 'r3', taskId: 'other', chatId: 'c1', tool: 'Bash', input: { command: 'rm -rf dist' }, at: t0 };
+  const b = { req: 'r2', taskId: 'fix-x', chatId: 'c1', text: '要发布到 npm', at: t0 };
+  const c = { req: 'r3', taskId: 'other', chatId: 'c1', text: '要清掉 dist 目录', at: t0 };
   const groups = dueReminders([{ ...a, reminds: 0 }, b, c], { now: t0 + 6 * MIN });
   assert.deepEqual(groups.map((g) => [g.taskId, g.items.map((x) => x.req)]), [['fix-x', ['r1', 'r2']], ['other', ['r3']]]);
   // 不提醒：间隔为空、请求没有发出时间
@@ -79,15 +79,15 @@ test('答复后计时清零：答复的请求不再提醒，同一任务的下�
   assert.equal(dueReminders([...pending.values()], { now: t0 + 25 * MIN }).length, 1);
 });
 
-test('提醒的文字：写明哪个任务、等了多久、在等哪条确认和原因、多久后按拒绝处理', () => {
+test('提醒的文字：写明哪个任务、等了多久、在等哪条确认（子代理的说明）、多久后按拒绝处理', () => {
   const t0 = 3_000_000_000;
   const task = { id: 'fix-approval-noise', title: '确认判断太严' };
-  const items = [{ req: 'r7', taskId: task.id, tool: 'Bash', input: { command: 'git push origin main' }, why: 'git push（推送到远端）', at: t0 }];
+  const items = [{ req: 'r7', taskId: task.id, text: '要把分支 push 到远端，\n因为用户要求发 PR', at: t0 }];
   const text = reminderText(task, items, { now: t0 + 7 * MIN, timeoutMin: 30, describe: describeApproval });
   assert.match(text, /^【fix-approval-noise 确认判断太严】\n/);
   assert.match(text, /等你确认，已经等了 7 分钟/);
-  assert.match(text, /Bash: git push origin main/);
-  assert.match(text, /要确认的原因：git push（推送到远端）/);
+  assert.match(text, /· 要把分支 push 到远端， 因为用户要求发 PR/); // 空白折成一个空格
+  assert.doesNotMatch(text, /要确认的原因/);
   assert.match(text, /再过约 23 分钟没答复会按拒绝处理/);
   assert.doesNotMatch(text, /卡住|跑偏/);
   assert.doesNotMatch(reminderText(task, items, { now: t0 + 40 * MIN, timeoutMin: 30, describe: describeApproval }), /再过约/);
@@ -99,12 +99,11 @@ test('任务有没答复的确认请求时：进度检查跳过，不报卡住�
   const progress = [];
   const asked = [];
   const w = new Workers({ worker: { workspaceRoot: root, defaultCwd: root, worktreeRoot: path.join(tmp, 'wts'), defaultEngine: 'claude', maxConcurrent: 6, maxPerProject: 3,
-    timeoutMin: 5, approvalTimeoutMin: 1, resultMaxChars: 6000, claudeArgs: [], codexArgs: [], progressMin: [0.003], approval: { auto: true } } },
+    timeoutMin: 5, approvalTimeoutMin: 1, resultMaxChars: 6000, claudeArgs: [], codexArgs: [], progressMin: [0.003] } },
   state, () => {}, (t, a) => asked.push(a), (t, info) => progress.push(info), () => {});
-  w.gate = { review: async () => ({ verdict: 'escalate', by: 'hard', reason: 'git push（推送到远端）' }) };
   const task = w.start({ chatId: 'c1', prompt: '查一下日志', title: '查日志', mode: 'read', slug: 'look-log' });
   // 一开始就停下来等确认
-  const pending = w.requestApproval(task, 'Bash', { command: 'git push' });
+  const { promise: pending } = w.requestApproval(task, '要 push 到远端，因为用户要求发 PR');
   await until(() => asked.length === 1);
   assert.equal(w.waitingApproval(task.id), true);
   const a = w.pendingApprovals('c1')[0];

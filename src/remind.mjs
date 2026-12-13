@@ -38,17 +38,14 @@ export function markReminded(items, now = Date.now()) {
 const mins = (ms) => Math.max(1, Math.round(ms / 60_000));
 
 /**
- * 提醒的文字：哪个任务、等了多久、在等哪条确认（连同系统上报的原因），以及多久后没答复会按拒绝处理。
+ * 提醒的文字：哪个任务、等了多久、在等哪条确认（子代理自己写的说明），以及多久后没答复会按拒绝处理。
  * describe(a) 把一条请求写成一行（router.mjs 的 describeApproval）；timeoutMin = worker.approvalTimeoutMin。
  */
-export function reminderText(task, items, { now = Date.now(), timeoutMin = 0, describe = (a) => a.tool } = {}) {
+export function reminderText(task, items, { now = Date.now(), timeoutMin = 0, describe = (a) => a.text } = {}) {
   const t = task || {};
   const first = Math.min(...items.map((a) => a.at || now));
   const lines = [`【${t.id || items[0]?.taskId || ''} ${t.title || ''}】`, `⏰ 这个任务停在这里等你确认，已经等了 ${mins(now - first)} 分钟：`];
-  for (const a of items) {
-    lines.push(`· ${String(describe(a)).slice(0, 200)}`);
-    if (a.why) lines.push(`  （要确认的原因：${String(a.why).slice(0, 120)}）`);
-  }
+  for (const a of items) lines.push(`· ${String(describe(a)).slice(0, 300)}`);
   const left = timeoutMin ? Math.round(timeoutMin - (now - first) / 60_000) : 0;
   lines.push(`回复这条消息说同意或拒绝，任务就接着跑${left > 0 ? `；再过约 ${left} 分钟没答复会按拒绝处理` : ''}。`);
   return lines.join('\n');

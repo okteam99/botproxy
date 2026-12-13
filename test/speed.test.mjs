@@ -86,7 +86,7 @@ function setup({ raws, cfg = makeCfg(), tasks = {}, bound = true } = {}) {
   const decided = [];
   const workers = {
     lookupCfg: { maxChain: 3 }, recent: (chatId) => Object.values(state.data.tasks).filter((t) => t.chatId === chatId), pendingApprovals: () => [],
-    decide: (req, allow) => { decided.push({ req, allow }); return { req, taskId: 't1', tool: 'Bash', input: { command: 'git push' } }; },
+    decide: (req, allow) => { decided.push({ req, allow }); return { req, taskId: 't1', text: '要 push 到 origin/main' }; },
     cancel: () => false, markAsked() {}, lookupsRunning: () => [], startLookup: (l) => ({ ...l, startedAt: Date.now() }),
     start: (t) => ({ id: t.slug || 'task-1', title: t.title, engine: 'claude', mode: t.mode, project: '/p' }),
   };
@@ -480,7 +480,7 @@ test('会话过长：后台生成摘要，下一轮换新会话并带上摘要�
 test('缺省不给 router 任何工具；提示词按开关换说法；模型和思考力度是配置项', async () => {
   assert.deepEqual(DEFAULT_CONFIG.router.tools, []);
   assert.deepEqual(toolArgs(DEFAULT_CONFIG, ['/a']), ['--tools', '']);
-  assert.deepEqual(features(DEFAULT_CONFIG), { tools: false, merge: true, autoApprove: true, progressDirect: true, digestDirect: true });
+  assert.deepEqual(features(DEFAULT_CONFIG), { tools: false, merge: true, progressDirect: true, digestDirect: true });
   const sysOf = async (cfg, { consult = false } = {}) => {
     const { router, state } = setup({ cfg });
     if (consult) state.data.consults = { c1: { approved: true } };
@@ -495,7 +495,8 @@ test('缺省不给 router 任何工具；提示词按开关换说法；模型和
   assert.match(now.sys, /一律用 <lookup>/);
   assert.match(now.sys, /<merge task="fix-login-crash" push="true"\/>/);
   assert.match(now.sys, /先输出 <reply>，再输出其他标签/);
-  assert.match(now.sys, /你不要自己决定放行/);
+  assert.match(now.sys, /子代理的命令系统不做预先检查/);
+  assert.doesNotMatch(now.sys, /你不要自己决定放行|小模型放行|确认处理层/);
   assert.doesNotMatch(now.sys, /自己有工具|几秒内能完成的事|一两分钟|你可以用 Read 直接看图|\[进度检查|\[概况检查|notify="/);
   assert.match(now.input, /【分工】你没有任何工具/);
   assert.doesNotMatch(now.input, /【你现在的能力】/);
@@ -505,11 +506,10 @@ test('缺省不给 router 任何工具；提示词按开关换说法；模型和
   assert.equal(consult.args[consult.args.indexOf('--tools') + 1], '');
   assert.match(consult.sys, /你自己没有工具：不用查就能答的直接答/);
   // 配置改回来：旧的工具、旧的说法都回来
-  const legacy = await sysOf(makeCfg({ router: { tools: ['Read', 'Bash'], model: 'sonnet', effort: 'low', merge: { enabled: false } }, worker: { approval: { auto: false }, progressDirect: false } }));
+  const legacy = await sysOf(makeCfg({ router: { tools: ['Read', 'Bash'], model: 'sonnet', effort: 'low', merge: { enabled: false } }, worker: { progressDirect: false } }));
   assert.match(legacy.sys, /自己有工具/);
   assert.match(legacy.sys, /用户要合并时派一个 write 任务去做/);
   assert.match(legacy.sys, /\[进度检查 …\]/);
-  assert.match(legacy.sys, /一般操作 → 直接 <allow req="…"\/>/);
   assert.doesNotMatch(legacy.sys, /<merge /);
   assert.match(legacy.input, /【你现在的能力】你自己有这些工具：Read、Bash/);
   assert.equal(legacy.args[legacy.args.indexOf('--tools') + 1], 'Read,Bash');
@@ -688,67 +688,45 @@ test('<merge>：真实的 git 仓库里走一遍（快进合并 + 推送到上�
 });
 
 // ---------- 1. 确认处理层的接线 ----------
-function gatedWorkers(review, approval = {}) {
+// 确认请求由子代理自己提出（botproxy ask），系统不预先检查它的命令
+function askWorkers() {
   const state = { data: { tasks: {}, bindings: {}, seq: 0 }, save() {} };
   const asked = [];
-  const notes = [];
-  const w = new Workers({ worker: { workspaceRoot: root, defaultCwd: root, approvalTimeoutMin: 1, approval: { auto: true, ...approval } } }, state, () => {}, (t, a) => asked.push(a), () => {}, () => {});
-  const seen = [];
-  w.gate = { review: async (task, tool, input, extra) => { seen.push({ tool, input, extra }); return review(tool, input); } };
-  w.onAutoNotify = (t, note) => notes.push(note);
+  const w = new Workers({ worker: { workspaceRoot: root, defaultCwd: root, approvalTimeoutMin: 1 } }, state, () => {}, (t, a) => asked.push(a), () => {}, () => {});
   const task = { id: 't1', chatId: 'c1', title: '任务', status: 'running', cwd: root };
   state.data.tasks.t1 = task;
-  return { w, task, asked, notes, seen };
+  return { w, task, asked };
 }
 
-test('确认请求先过确认处理层：规则放行、小模型放行（含告知）不进 router，记进 approved 并标明来源；上报的才交给 router', async () => {
-  const { w, task, asked, notes, seen } = gatedWorkers((tool, input) => {
-    if (input.command === 'npm test') return { verdict: 'allow', by: 'rule', reason: '构建测试' };
-    if (input.command === 'node -e 1') return { verdict: 'allow', by: 'model', reason: '' };
-    if (input.command === 'npm install left-pad') return { verdict: 'notify', by: 'model', note: '安装了依赖 left-pad' };
-    return { verdict: 'escalate', by: 'hard', reason: 'git push 是对外操作' };
-  });
-  assert.deepEqual(await w.requestApproval(task, 'Bash', { command: 'npm test' }), { allow: true });
-  assert.deepEqual(await w.requestApproval(task, 'Bash', { command: 'node -e 1' }), { allow: true });
-  assert.deepEqual(await w.requestApproval(task, 'Bash', { command: 'npm install left-pad' }), { allow: true });
-  assert.deepEqual([asked.length, w.approvals.size], [0, 0]); // 都没进 router
-  assert.deepEqual(notes, ['安装了依赖 left-pad']);
-  assert.deepEqual(task.approved, ['〔规则放行〕Bash: npm test', '〔小模型放行〕Bash: node -e 1', '〔小模型放行〕Bash: npm install left-pad']);
-  assert.equal(seen[0].extra.home, HOME);
-  assert.match(seen[0].extra.previewBin, /bin\/botproxy\.mjs$/);
-  // 上报：进 router，带上原因；router 答复前一直等着
-  const pending = w.requestApproval(task, 'Bash', { command: 'git push origin main' });
+test('子代理的确认请求：直接进 router，只带它自己写的说明；答复前一直等着；记进 approved 的只有 router / 用户放行的', async () => {
+  const { w, task, asked } = askWorkers();
+  const { promise: pending } = w.requestApproval(task, '要 push 到 origin/main，用户让我发 PR');
   await until(() => asked.length === 1);
-  assert.deepEqual(asked[0], { req: 'r1', tool: 'Bash', input: { command: 'git push origin main' }, why: 'git push 是对外操作' });
-  assert.equal(w.pendingApprovals('c1')[0].why, 'git push 是对外操作');
+  assert.deepEqual([asked[0].req, asked[0].taskId, asked[0].text], ['r1', 't1', '要 push 到 origin/main，用户让我发 PR']);
+  assert.equal(asked[0].tool, undefined);
+  assert.equal(w.pendingApprovals('c1')[0].text, '要 push 到 origin/main，用户让我发 PR');
   w.decide('r1', false, '用户没同意');
   assert.deepEqual(await pending, { allow: false, message: '用户没同意' });
-  assert.equal(task.approved.length, 3);
+  assert.equal(task.approved, undefined);
+  assert.equal(w.approvals.size, 0);
 });
 
-test('确认处理层出错按上报处理；worker.approval.auto = false 时全部交给 router（旧做法）', async () => {
-  const a = gatedWorkers(() => { throw new Error('boom'); });
-  const p = a.w.requestApproval(a.task, 'Bash', { command: 'npm test' });
-  await until(() => a.asked.length === 1);
-  assert.match(a.asked[0].why, /确认处理层出错：boom/);
-  a.w.decide('r1', true);
-  assert.deepEqual(await p, { allow: true, message: undefined });
-
-  const b = gatedWorkers(() => ({ verdict: 'allow', by: 'rule' }), { auto: false });
-  const q = b.w.requestApproval(b.task, 'Bash', { command: 'npm test' });
-  await until(() => b.asked.length === 1);
-  assert.equal(b.seen.length, 0); // 没有经过确认处理层
-  b.w.decide('r1', true);
-  await q;
-});
-
-test('到 router 的确认请求：输入带上报原因；<allow> 只在 owner / 副 owner 说话的轮次里有效，<deny> 随时有效', async () => {
+test('到 router 的确认请求：输入带子代理的说明；<allow> 在 owner / 副 owner 说话的轮次、或这条请求自己的确认轮次里有效，<deny> 随时有效', async () => {
   const tasks = { t1: { id: 't1', title: '任务', anchor: 'a1', chatId: 'c1', owner: 'owner', status: 'running' } };
-  const a = setup({ raws: ['<allow req="r1"/><reply>它想把代码推送到 origin/main，同意吗？</reply>'], tasks });
-  await a.router.approvalRequested(tasks.t1, { req: 'r1', tool: 'Bash', input: { command: 'git push origin main' }, why: 'git push 是对外操作' });
-  assert.match(a.asked[0], /^\[任务请求确认 req=r1 任务=t1「任务」\]\nBash: git push origin main\n（系统上报的原因：git push 是对外操作）/);
-  assert.deepEqual(a.decided, []); // 确认事件这一轮里的 <allow> 被丢弃：任何模型都不能越过用户
+  const a = setup({ raws: ['<reply>它想把代码推送到 origin/main，同意吗？</reply>'], tasks });
+  await a.router.approvalRequested(tasks.t1, { req: 'r1', text: '要 push 到 origin/main，\n用户让我发 PR' });
+  assert.match(a.asked[0], /^\[任务请求确认 req=r1 任务=t1「任务」\]\n子代理的说明：要 push 到 origin\/main，\n用户让我发 PR/);
+  assert.deepEqual(a.decided, []); // 问用户的那一轮没有放行
   assert.deepEqual(a.sent[0], { text: '【t1 任务】\n它想把代码推送到 origin/main，同意吗？', mention: 'owner' });
+  // 确认请求自己的那一轮：只能放行它自己问的请求（router 判断可恢复、规则允许的）
+  const own = setup({ raws: ['<allow req="r1"/>'], tasks: structuredClone(tasks) });
+  await own.router.enqueue('c1', '[任务请求确认 req=r1]', { taskId: 't1', kind: 'approval', approvalReq: 'r1' });
+  assert.deepEqual(own.decided, [{ req: 'r1', allow: true }]);
+  assert.deepEqual(own.state.data.tasks.t1.approved, ['〔大总管放行〕要 push 到 origin/main']);
+  assert.ok(own.sent.some((m) => m.text === '✓ 已同意 要 push 到 origin/main' && m.replyTo === 'a1'));
+  const other = setup({ raws: ['<allow req="r2"/>'], tasks: structuredClone(tasks) });
+  await other.router.enqueue('c1', '[任务请求确认 req=r1]', { taskId: 't1', kind: 'approval', approvalReq: 'r1' });
+  assert.deepEqual(other.decided, []); // 别的请求不算
   for (const ctx of [{ taskId: 't1', kind: 'done' }, { kind: 'lookup', msgId: 'u1', owner: true }, { msgId: 'u1', guest: true }, { msgId: 'u1' }]) {
     const s = setup({ raws: ['<allow req="r1"/>'], tasks });
     await s.router.enqueue('c1', '[输入]', ctx);
@@ -761,26 +739,16 @@ test('到 router 的确认请求：输入带上报原因；<allow> 只在 owner 
   const ok = setup({ raws: ['<allow req="r1"/>'], tasks: structuredClone(tasks) });
   await ok.router.enqueue('c1', '[用户回复了任务 t1 的通知]\n同意', { taskId: 't1', kind: 'notice', msgId: 'u1', userMsgId: 'u1', owner: true });
   assert.deepEqual(ok.decided, [{ req: 'r1', allow: true }]);
-  assert.deepEqual(ok.state.data.tasks.t1.approved, ['〔你同意的〕Bash: git push']);
-  // 关掉确认处理层：旧行为，router 在确认事件里可以直接放行
-  const legacy = setup({ raws: ['<allow req="r1"/>'], tasks: structuredClone(tasks), cfg: makeCfg({ worker: { approval: { auto: false } } }) });
-  await legacy.router.enqueue('c1', '[任务请求确认 req=r1]', { taskId: 't1', kind: 'approval', approvalReq: 'r1' });
-  assert.deepEqual(legacy.decided, [{ req: 'r1', allow: true }]);
-  assert.deepEqual(legacy.state.data.tasks.t1.approved, ['Bash: git push']);
+  assert.deepEqual(ok.state.data.tasks.t1.approved, ['〔你同意的〕要 push 到 origin/main']);
+  assert.ok(ok.sent.some((m) => m.text === '✓ 已同意 要 push 到 origin/main' && m.replyTo === 'a1'));
 });
 
-test('「放行并告知」由系统直接在任务话题里说一句；任务结束时只提小模型放行和用户同意的', async () => {
+test('任务结束的输入里不再带「期间自动放行」的统计', async () => {
   const tasks = { t1: { id: 't1', title: '任务', anchor: 'a1', chatId: 'c1', owner: 'owner', status: 'done', startedAt: 1, endedAt: 2000,
-    approved: ['〔规则放行〕Bash: npm test', '〔规则放行〕Bash: ls', '〔小模型放行〕Bash: npm i', '〔你同意的〕Bash: git push'] } };
-  const { router, sent, asked } = setup({ raws: ['<reply>做完了</reply>'], tasks });
-  await router.approvalNotified(tasks.t1, '安装了依赖 left-pad');
-  assert.deepEqual(sent, [{ text: 'ℹ️ 安装了依赖 left-pad', replyTo: 'a1' }]);
-  assert.equal(asked.length, 0); // 不进队列
+    approved: ['〔你同意的〕要 push 到 origin/main', '〔大总管放行〕清理 /tmp'] } };
+  const { router, asked } = setup({ raws: ['<reply>做完了</reply>'], tasks });
   await router.taskDone(tasks.t1, '结果');
-  assert.match(asked[0], /按规则自动放行了 2 项常规操作，小模型判断后放行了 1 项，用户同意了 1 项[^\n]*\/approvals t1/);
-  const quiet = setup({ raws: ['<reply>做完了</reply>'], tasks: { t1: { ...tasks.t1, approved: ['〔规则放行〕Bash: npm test'] } } });
-  await quiet.router.taskDone(quiet.state.data.tasks.t1, '结果');
-  assert.doesNotMatch(quiet.asked[0], /放行/); // 只有规则放行的：不用跟用户提
+  assert.doesNotMatch(asked[0], /自动放行|小模型|\/approvals/);
 });
 
 // ---------- 2. 进度检查不占 router 的轮次 ----------
@@ -850,8 +818,7 @@ test('查询小兵的目录权限覆盖用户发来的图片和文件（files �
   const { args } = calls().slice(n)[0];
   assert.equal(args[args.indexOf('--add-dir') + 1], path.join(HOME, 'files'));
   assert.ok(args[args.indexOf('--allowedTools') + 1].split(',').includes('Read'));
-  assert.match(args[args.indexOf('--settings') + 1], /PreToolUse[\s\S]*lookup-guard\.mjs/); // 预先放行的读取也过密钥检查
-  assert.deepEqual(w.lookupApproval({ id: 'Q1' }, 'Read', { file_path: `${HOME}/files/a.png` }), { allow: true });
+  assert.ok(!args.includes('--settings')); // 不再有预先检查的 hook
 });
 
 test('和「任务关闭」合在一起：<close> 只在 owner 亲口说话的轮次生效，合并结果 / 查询结果 / 转交过来的需求触发的轮次里丢弃', async () => {

@@ -103,18 +103,17 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
 - 任务概况：每隔 `worker.digestMin` 分钟（默认 5），情况和上次看时不同、群里又安静了一会儿的话，由一个便宜的观察员模型（`worker.digestModel`，默认 haiku）看当前任务情况和群里最近说过的话（含 bot 自己最近发的，避免重复），觉得值得说就自己写一句开头、由系统直接在主聊天流发出概况，不占 router 的轮次（`worker.digestDirect: false` 退回「观察员只提出来，发不发由 router 定」）。有事等用户超过半小时会再看一次。概况里统计进行中、等你回复、待关闭、最近完成。`/status` 随时可看固定格式的概况（任务号可点进话题）。
 - 进度汇报：任务运行 2、5、10 分钟（之后每 10 分钟）时，由小模型（`worker.progressModel`，默认 haiku）在 router 的队列之外看一眼子代理的新动作：有阶段性进展就在任务话题里说一两句（不 @ 人），没有新信息就不说；明显跑偏或卡住时才作为一条事件交给 router，由它去问用户（同一个任务 10 分钟内最多一次）。间隔在配置的 `worker.progressMin`，设成 `[]` 关闭；`worker.progressDirect: false` 退回由 router 判断的旧做法。
 - 等确认：任务停下来等用户确认时，观察员不把它报成「卡住 / 跑偏」，这期间不做进度检查；改成定时提醒——等了 5 分钟在主聊天流 @ 用户提醒一次，之后隔 10、20 分钟，再往后每 20 分钟（`worker.approvalRemindMin`，默认 `[5, 10, 20]`，`[]` 关闭），提醒里写明是哪个任务、在等哪条确认、多久后没答复按拒绝处理（`worker.approvalTimeoutMin`）。回复提醒就等于在任务话题里回复；答复后重新计时，进度检查的空闲时间也从答复时算起。
-- 子代理遇到没有预先放行的操作时，先过系统的确认处理层，只有需要用户拍板的才进 router 的队列：
-  - 硬规则（代码写死，任何模型都放行不了，宁可多报）：git push（含强推、删远端分支）、删自己 worktree 之外的东西、`rm -rf`、发布 / 部署（npm publish、docker push、kubectl、terraform apply 等）、改生产配置、花钱、对外发消息或邮件、读写密钥文件、sudo、改主目录或别的 worktree 的 git 状态等，一律上报给 router，由它问用户。
-  - 密钥文件只认真正装密钥的：`.env` / `.env.*`（示例文件除外）、名字就叫 credentials / secrets / token / api_key 的数据文件（如 credentials.json、secrets.yaml）和这类目录、`*.pem` / `*.key` / `id_rsa` 等私钥、`~/.ssh`、`~/.aws`、`~/.config` 下的凭据文件、botproxy 自己的 `config.json`（含备份）和 `state.json`。不按 token、key 这类单词匹配文件名：源码和测试（如 `test/tokens.test.mjs`）不算。命令里的相对路径按 `cd` 之后的目录解析；递归读取（`grep -r`、`rg`、`cp -r`、`tar`、`find -exec`、Grep 工具）覆盖到这些目录、或通配符会展开到其中的文件时同样上报。
-  - 规则直接放行：读文件、搜索、查看类命令（和后台查询同一套只读名单，含按语法确认只读的 `awk`、不带 `-i` 的 `sed`；只读任务里每一段都是纯读、没有重定向写文件的管道也放行）、构建和测试、在自己的 worktree 或临时目录里写文件、改名、提交到自己的任务分支（提交说明里提到 git push、.env 之类的文字不算）、`node …/botproxy.mjs preview …`、`git push --help` 这类只看帮助的命令（文件名带 publish / release / deploy 的测试也照常放行）、`for` / `while read` 循环和 `$(…)` 里都是放行命令的（如循环查看 `gh pr view`）。awk 带 `system()`、管道、重定向写文件，sed 带 `w` / `e`，都不自动放行。
-  - 拿不准的交给小模型（`worker.approval.model`，默认 haiku，不带工具，`timeoutSec` 默认 30 秒）：放行；放行并告知（装依赖、改项目外的文件、改配置、调用写类的外部接口——系统在任务话题里说一句）；上报。小模型出错或超时一律上报。
-  - 放行的都记在任务上，`/approvals <任务号>` 能看，标明是「规则放行」「小模型放行」还是「你同意的」。
-  - 开关：`worker.approval.auto: false` 整层关掉，全部交给 router（旧做法）；`worker.approval.judge: false` 只关小模型，规则拿不准的都上报。`allowRmRfInWorktree`（默认 false）决定 worktree 里的 `rm -rf` 是否不用上报。
+- 子代理的命令不做预先检查：claude 以 `--permission-mode bypassPermissions` 启动，正常执行。需要确认的事由子代理自己判断、自己提出：
+  - 任务前言里的「确认规则」写明：推送到远端、发布或部署、删除自己 worktree 以外的数据或无法恢复的删除（含带 `--force` 删有改动的 worktree）、读真正的密钥文件（botproxy 的 `config.json`、`.env`、私钥）、花钱、对外发消息、改线上或生产配置，做之前必须先请求确认；其余直接做。
+  - 请求方式：子代理执行 `node …/botproxy.mjs ask "要做什么、为什么"`。命令一直等到有答复，输出「同意」或「拒绝」和原因（拒绝时退出码 2）；超过 `worker.approvalTimeoutMin` 没答复按拒绝。等待中被中断了，原样再执行一次会接着等同一个请求。
+  - 请求以「[任务请求确认 req=… 任务=…]」加子代理写的说明进 router 的队列。router 自己判断：可以恢复的、规则里已经允许的在这一轮直接 `<allow>`（任务话题里记一句「✓ 已同意 …」，不 @ 人）；不可逆或对外的才问 owner，owner 回复同意、或在那条确认消息上点同意类表情后再 `<allow>` / `<deny>`。`<allow>` 只在 owner / 副 owner 说话的一轮、或该请求自己的那一轮里有效。
+  - 被同意的请求记在任务上，`/approvals <任务号>` 能看，标明是「你同意的」还是「大总管放行」。
+  - 后台查询（`<lookup>`）仍然只读，靠工具范围保证：只有 Read / Glob / Grep / WebSearch / WebFetch / Bash，没有写文件的工具；Bash 不预先放行也没有确认通道，claude 只执行它自己认定只读的命令，其余直接被拒绝。查询小兵不能请求确认。
 - 合并（`<merge task="任务号" push="true"/>`）：router 发出标签后这一轮立刻结束，合并由系统脚本做（不经过模型），结果作为事件回来由 router 转述。合并进项目主目录当前所在的分支：能快进就快进，否则普通合并；有冲突就 `git merge --abort` 并报告冲突文件；主目录有未提交改动、或同一个仓库已有合并在进行时拒绝。非快进合并要先跑 `router.merge.verify` 里给这个项目配的验证命令（如 `{"/workspace/botproxy": "npm test"}`），通过才推送；没配验证命令的非快进合并不推送并说明原因，验证失败会退回合并前的状态。推送从不强推。`<merge>` 只在 owner / 副 owner 说话的轮次、或该任务结束的那一轮里有效，其他轮次丢弃并记日志。`router.merge.enabled: false` 关掉（此时 router 需要带工具才能自己合并）。
 - 用户消息优先：同一个群里，用户的消息排在还没开始处理的任务事件前面（`router.userFirst`）；router 处理一轮期间用户连发的几条合成一条输入交给下一轮（`router.coalesce`，每条保留自己的消息编号，回复引用最后一条；提问人和 owner 的消息不会合在一起）。消息仍然先落盘再处理，重启后重放。
 - 回复提前发：router 的输出边生成边解析，每个 `<reply>` 写完就发，其余标签等这一轮结束再执行（`router.streamReplies: false` 退回整轮结束后一起发）。
 - 绑定了项目的群里，开通 `im:message.group_msg` 后不用 @ bot；没开通时飞书只把 @ bot 的消息送过来，不 @ 就没有反应。没绑定项目的群里只响应 @。群内指令：`/status`、`/bind <目录>`、`/unbind`、`/new`、`/cancel <任务号>`、`/close <任务号> [force]`（确认关闭任务）、`/clean <任务号> [force]`、`/approvals <任务号>`（看任务期间放行了哪些操作，按规则放行 / 小模型放行 / 你同意的分开标）。
-- 子任务预先放行的操作在配置的 `worker.claudeArgs` / `worker.codexArgs` 里，工作目录限制在 `worker.workspaceRoot` 之下。`claudeArgs` 里的 `--model` 只在 `worker.models` 对应的一类为空时才起作用。用户要求放宽时改这里并 `restart`，改之前说明影响：这个 bot 能在本机执行命令。
+- 子任务的额外启动参数在配置的 `worker.claudeArgs` / `worker.codexArgs` 里，工作目录限制在 `worker.workspaceRoot` 之下。claude 子任务的工具权限由 bot 统一放开，`claudeArgs` 里的 `--permission-mode` / `--allowedTools` / `--permission-prompt-tool`（包括旧配置文件里留着的）会被忽略；`--model` 只在 `worker.models` 对应的一类为空时才起作用。这个 bot 能在本机执行任何命令，靠得住的边界是子代理自己按「确认规则」上报。
 - 自动升级可在配置里关：`autoUpdate.enabled: false`。它会自动运行仓库远端的最新代码，所以能向那个仓库推送的人就能控制这台机器上的 bot。
 - 不连飞书的本地验证：`chat`（终端里用「@私聊 文字」「@g1 文字」切换会话）。
 
@@ -133,7 +132,7 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
 | `router.persistent.enabled` | `true` | 每个群一个常驻的 router 进程（省掉每轮起进程、读会话的约 1 秒）。空闲 `idleMin`（10）分钟退出；崩溃、卡住（`stallSec` 120 秒没有输出）、超时会重启并接上原会话；连续失败 `maxFailures`（3）次后这个群退回每轮一个进程，`cooldownMin`（30）分钟后再试。`false` = 每轮一个进程 |
 | `router.rotate.maxContextTokens` | `120000` | 会话上下文超过这个数就写一份摘要、换新会话（会话越长每轮越慢）。`0` = 不换 |
 | `router.merge.enabled` / `router.merge.verify` | `true` / `{}` | `<merge>` 由系统合并；`verify` 是「项目目录 → 验证命令」，非快进合并推送前必须通过 |
-| `worker.approval.auto` / `.judge` / `.model` / `.timeoutSec` | `true` / `true` / `haiku` / `30` | 确认处理层，见上面「子代理遇到没有预先放行的操作」 |
+| `worker.approvalTimeoutMin` | `30` | 子代理用 `botproxy ask` 提出的确认请求最多等多久，超时按拒绝 |
 | `worker.progressDirect` / `worker.progressModel` | `true` / `haiku` | 进度由小模型直接判断并发到话题；`false` = 交给 router |
 | `worker.digestDirect` | `true` | 概况由观察员直接发；`false` = 提给 router 决定 |
 

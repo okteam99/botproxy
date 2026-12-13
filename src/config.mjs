@@ -95,16 +95,9 @@ export const DEFAULT_CONFIG = {
     resumeCheck: { ...RESUME_CHECK_DEFAULTS },
     // 附加给 claude 任务的省 token 做法：子代理用独立上下文和便宜模型、看文件和命令输出只取需要的部分。false = 退回旧的分工说明
     tokenTips: true,
-    // 子任务遇到没有预先放行的操作、且需要用户拍板时交给 router 去问；超过这个时间没有答复按拒绝处理
+    // 子任务的命令不做预先检查。需要确认的事（推送、发布、不可恢复的删除、读密钥文件、花钱、对外发消息、改线上配置）由子代理自己
+    // 用 `botproxy ask` 提出，router 决定或去问用户；超过这个时间没有答复按拒绝处理
     approvalTimeoutMin: 30,
-    // 子任务的确认请求先过确认处理层，不占 router 的轮次：硬性规则（不可逆 / 对外的一律上报）→ 规则自动放行 → 拿不准的交小模型
-    approval: {
-      auto: true, // false = 每个确认请求都交给 router（旧做法）
-      judge: true, // 规则拿不准的交给小模型判；false = 拿不准的一律上报
-      model: 'haiku',
-      timeoutSec: 30, // 小模型超时或出错按上报处理
-      allowRmRfInWorktree: false, // true = 目标全在任务自己 worktree / 临时目录里的 rm -rf 不再上报
-    },
     // 任务运行多久后看一眼进度并决定要不要向用户汇报（分钟）；用完后按最后一个间隔重复。空数组 = 不汇报
     progressMin: [2, 5, 10],
     progressDirect: true, // 进度检查由小模型（progressModel）在队列外判断并直接发到任务话题；false = 交给 router 判断（旧做法）
@@ -125,12 +118,9 @@ export const DEFAULT_CONFIG = {
       maxChain: 3, // 查询结果不够时 router 可以接着再查，最多连续追查几次
       model: '', // 空 = claude 默认模型
     },
-    // 飞书那头没人能点「允许」，权限只能在这里预先放行。
-    claudeArgs: [
-      '--permission-mode', 'acceptEdits',
-      '--allowedTools',
-      'Read,Glob,Grep,Edit,Write,Agent,WebSearch,WebFetch,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git add:*),Bash(git commit:*),Bash(ls:*),Bash(cat:*),Bash(rg:*),Bash(grep:*),Bash(find:*),Bash(npm test:*),Bash(npm run:*),Bash(cargo test:*),Bash(cargo check:*)',
-    ],
+    // 给子任务 claude 的额外启动参数。工具权限由 bot 统一放开（--permission-mode bypassPermissions），
+    // 这里写的 --permission-mode / --allowedTools / --permission-prompt-tool 会被忽略（旧配置文件里留着的也一样）。
+    claudeArgs: [],
     codexArgs: ['--sandbox', 'workspace-write'],
   },
 };

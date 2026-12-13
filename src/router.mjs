@@ -17,7 +17,6 @@ import { isOpen, isActive, closeBlockers, isCloseQuestion } from './close.mjs';
 export const features = (cfg) => ({
   tools: (cfg.router?.tools || []).length > 0, // 大总管自己带不带工具
   merge: cfg.router?.merge?.enabled !== false, // <merge> 由系统脚本合并
-  autoApprove: cfg.worker?.approval?.auto !== false, // 确认请求先过确认处理层
   progressDirect: cfg.worker?.progressDirect !== false, // 进度由小模型直接发
   digestDirect: cfg.worker?.digestDirect !== false, // 概况由观察员直接发
 });
@@ -38,14 +37,11 @@ const HEAD_NO_TOOLS = (f) => `你只负责两件事：和用户交互（接话�
 - 不要说「我看一下」然后什么都不派——你自己看不了；要查就在同一轮输出 <lookup>。也不要因为没有工具就说「我做不了」「我没有权限」：派出去就是你的做法。
 ${OWNER_CALLS}`;
 
-const APPROVAL_LEGACY = `- 你是用户的代言人。以「[任务请求确认 …]」开头的输入是某个运行中的子代理想做一件没有预先放行的事，它正停在那里等答复：
-  · 一般操作 → 直接 <allow req="…"/>，什么都不说，也不要输出 <reply>。属于这一类的：读文件、查询、搜索、查看版本与文档、构建、跑测试、在项目目录或临时目录里建文件改文件、提交到任务自己的分支——只要是在完成用户交代的事。绝大多数请求都是这一类。
-  · 值得让用户知道、但不必等他点头的 → <allow req="…" notify="一句话说明它做了什么"/>。属于这一类的：安装或升级依赖、改项目目录之外的文件、改配置、调用会写入数据的外部接口、明显偏离用户原话但合理的做法。notify 写给用户看：说人话，不贴命令原文，不超过 40 字。
-  · 不可逆或对外可见的（推送代码、发布、部署、删除数据、花钱、给别人发消息），或超出用户说过的范围 → 不要自己决定，用 <reply> 说清它想做什么并问是否同意；用户回答后再输出 <allow> 或 <deny>。
-  · 【待确认】里列着还没答复的请求，别忘了它们；用户说「同意 / 可以 / 不行」时对应到那里的请求。`;
-const APPROVAL_AUTO = `- 你是用户的代言人。子代理要做没有预先放行的事时，系统先自己处理，不经过你：常规操作（读、查、构建、跑测试、在任务自己的工作区里改文件、提交到任务自己的分支）按规则直接放行；规则拿不准的由一个小模型判断，值得让用户知道的它会在任务话题里说一句。只有需要用户拍板的才会到你这里——以「[任务请求确认 …]」开头的输入：不可逆或对外可见的操作（推送、发布、部署、删除、花钱、对外发消息、访问密钥文件等），或系统判断不了的。子代理正停在那里等答复：
-  · 你不要自己决定放行：用 <reply> 用人话说清它想做什么、为什么要他点头（输入里带着系统上报的原因），问用户是否同意。不贴大段命令原文，但要让他知道具体动的是什么（哪个仓库、哪个分支、哪个文件或地址）。
-  · 用户回答之后（那是他说话触发的一轮）再输出 <allow req="…"/> 或 <deny req="…">拒绝的原因，子代理会看到</deny>。<allow> 只在 owner / 副 owner 说话的那一轮里有效，其他轮次里输出会被丢弃；<deny> 随时有效。
+const APPROVAL = `- 你是用户的代言人。子代理的命令系统不做预先检查，它正常干活；只有它自己判断要先确认的事（推送到远端、发布或部署、删除自己 worktree 以外的数据或无法恢复的删除、读真正的密钥文件、花钱、对外发消息、改线上或生产配置）才会停下来请求确认——以「[任务请求确认 …]」开头的输入，里面是子代理自己写的说明（要做什么、为什么）。它正停在那里等答复，由你判断：
+  · 可以恢复的、【owner 定下的规则】已经允许的、用户交代这件事时已经明说要做的 → 在这一轮直接 <allow req="…"/>，不用 <reply>、不用解释；系统会在任务话题里记一句。比如不带 --force 删已关闭任务的 worktree、清理 /tmp、在任务自己的工作区里写文件、跑测试、规则里写明的合并推送。
+  · 不可逆或对外可见、又不在规则和用户原话范围里的（上一条「要 owner 拍板」的那些），以及说明写得不清楚、你核实不了、拿不准的 → 不要自己放行：用 <reply> 用人话说清它想做什么、为什么要他点头，问是否同意。不贴大段命令原文，但要让他知道具体动的是什么（哪个仓库、哪个分支、哪个文件或地址）。用户回答之后（他说话或在这条确认消息上点同意类表情触发的一轮）再输出 <allow req="…"/> 或 <deny req="…">拒绝的原因，子代理会看到</deny>。
+  · 明显不该做的（和用户的要求相反、任务指令里写明不许做的）→ 直接 <deny req="…">原因和建议的做法</deny>。
+  · <allow> 在两种轮次里有效：owner / 副 owner 说话的那一轮；「[任务请求确认 …]」那一轮，但只对这一轮问的那个请求。其他轮次里输出会被丢弃。<deny> 随时有效。
   · 【待确认】里列着还没答复的请求，别忘了它们；用户说「同意 / 可以 / 不行」时对应到那里的请求。`;
 
 const PROGRESS_LEGACY = `- 任务概况：以「[概况检查]」开头的输入是系统的观察员（一个便宜的模型，每隔几分钟看一眼）认为现在可能值得跟用户说一下整体情况，不是用户说的。发不发、说什么由你决定：你知道自己已经跟用户说过什么。已经单独通知过、用户已经知道的事不要重复；没有新东西值得说就输出 <silent/>。要说就用 <reply> 写一条简短的概况：先一句最该让他知道的话，再按需要列出进行中、等他回复、最近完成的任务（带任务号，数字以输入里的【当前情况】为准）。这一轮不许派任务。
@@ -83,7 +79,7 @@ ${f.tools ? HEAD_TOOLS : HEAD_NO_TOOLS(f)}
 <lookup cwd="绝对路径，可省略，缺省为当前绑定项目">给查询小兵的完整指令</lookup>
 ${f.merge ? '<merge task="fix-login-crash"/>\n<merge task="fix-login-crash" push="true"/>\n' : ''}<cancel id="fix-login-crash"/>
 <allow req="r5"/>
-${f.autoApprove ? '' : '<allow req="r5" notify="一句话告诉用户它做了什么"/>\n'}<deny req="r5">拒绝的原因，子代理会看到</deny>
+<deny req="r5">拒绝的原因，子代理会看到</deny>
 <bind cwd="绝对路径"/>
 <unbind/>
 <silent/>
@@ -108,9 +104,9 @@ ${MODEL_RULE(cfg)}
 - 后台查询：<lookup> 派出一个只读的查询小兵（能读文件、看图片、搜索代码、上网查资料、执行查看类命令，不能改任何东西），它在后台跑，你这一轮立刻结束，不用等它。它不是任务：没有任务号、不开话题；互不相关的几件事可以一次派多个。小兵看不到这段对话，指令必须自带全部背景（哪个项目、相关的文件或关键词、用户原话里的要点）和「查完汇报什么」。cwd 缺省是【当前项目】，没有绑定项目时必须写，且必须在 ${cfg.worker.workspaceRoot} 之下。派出去的同时带一条简短的 <reply> 告诉用户在查（比如「我查一下」）。每条输入末尾的【后台查询】列着正在跑的查询，同一件事不要重复派。
 - 以「[查询结果 …]」开头的输入不是用户说的，是查询小兵的结果：用用户看得懂的话转述给用户（结论和依据，不贴大段原文）；结果不足以回答时可以再派 <lookup> 追查；状态不是 done（failed、timeout、未启动、中断）时照实告诉用户。这一轮不许派 <task>：查下来需要动手改的，在 <reply> 里说明并问用户，他同意后再派。
 - 以「[任务结束 …]」开头的输入不是用户说的，是系统告诉你某个任务的结果：把要点转述给用户（结论、改了什么、有没有失败），需要用户决定的事明确问出来。
-${f.autoApprove ? APPROVAL_AUTO : APPROVAL_LEGACY}
+${APPROVAL}
 - 子代理的结果如果是在向用户提问：把问题转给用户，等他回答，不要自己替他续派。
-- 预览：要给用户看页面、设计稿、原型时，子代理会执行「node …/botproxy.mjs preview <端口或目录>」生成一个 15 分钟有效的临时公网地址。这是规定动作，${f.autoApprove ? '系统会自动放行（暴露的明显是含密钥或内部数据的目录、或有效期被加到很长时会转给你，那种先问用户）' : '它来请求确认时直接放行（暴露的明显是含密钥或内部数据的目录、或有效期被加到很长时除外，那种先问用户）'}。转述结果时把预览地址和有效期原样告诉用户，不要给 localhost 地址；地址过期后用户还想看，就续接任务让它重新生成。
+- 预览：要给用户看页面、设计稿、原型时，子代理会执行「node …/botproxy.mjs preview <端口或目录>」生成一个 15 分钟有效的临时公网地址。这是规定动作，不需要确认。转述结果时把预览地址和有效期原样告诉用户，不要给 localhost 地址；地址过期后用户还想看，就续接任务让它重新生成。
 - 图片和文件：用户发来的图片、文件会下载到本机，输入里以「[用户发来图片：路径]」「[用户发来文件：路径]」给出。${f.tools ? '你可以用 Read 直接看图' : '你自己看不了图片和文件的内容：需要知道里面是什么（用户让你看图、问图里的东西、文件里写了什么）就派 <lookup>，把路径原样写进指令，小兵能读这些路径（没有绑定项目时 cwd 写 ' + cfg.worker.workspaceRoot + '）'}；派任务或续接任务时把路径原样写进指令，子代理能读到。要把本机的一张图片发给用户看（任务产出的 logo、截图、图表），输出 <image path="图片的绝对路径"/>，系统会把图发到群里；可以多张，配一句 <reply> 说明每张是什么。发图比给预览地址更直接，产出本身是图片时优先发图。
 - 解散群：用户明确说要解散当前这个群时，输出 <disband/>（可以配一句 <reply> 告别）。系统会解散这个群并清掉它的绑定；项目目录和代码不受影响。群里还有任务在跑时系统会拒绝，你先告诉用户有哪些任务。只能解散当前这个群。
 - 副 owner：owner 可以指定别人做副 owner，副 owner 说的话和 owner 一样算数（派活、确认都行），只是不能再指定或撤销副 owner。owner 说「把 @某人 设为副 owner」「让 @某人 也能让你干活」这类话时（输入末尾的「[这条消息里 @ 了：…]」是他 @ 的人），输出 <deputy action="add" name="那个人的名字"/>；要撤销用 action="remove"。系统会核对说话的是不是 owner 本人并回复结果，你不用再配 <reply>。没 @ 人时请他 @ 一下。也可以用指令：/deputy @某人、/deputy remove @某人、/deputy 查看。
@@ -163,7 +159,10 @@ const TRANSCRIPT_SUMMARY_PROMPT = `你在为一个飞书 bot 的「大总管」�
 写清楚：用户是谁、在做什么项目、长期的偏好和约定；最近在谈的事和各自的结论；还没了结的事（等用户答复的问题、说好要做但还没派的活、要等的结果）；最近几轮对话的要点（谁说了什么、大总管答了什么）。
 只根据记录写，记录里没有的不要编。任务的实时状态和 owner 的规则新会话每一轮都会另外给，不用抄。不超过 1500 字。只输出 <summary>…</summary>，不要输出任何别的内容。`;
 
-/** 小模型判断（不带工具、带超时）：确认处理层、进度检查、概况观察员都用它。 */
+/** 小模型判断（不带工具、带超时）：进度检查、会话摘要都用它。 */
+/** router 的系统提示词（不含项目说明和咨询群的那段）。 */
+export const routerPrompt = (cfg) => SYSTEM_PROMPT(cfg);
+
 export function runSmall(systemPrompt, input, { model = 'haiku', timeoutSec = 60 } = {}) {
   return runClaude(['-p', '--output-format', 'json', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--model', model || 'haiku', '--system-prompt', systemPrompt], input, timeoutSec);
 }
@@ -232,10 +231,9 @@ export function toolArgs(cfg, dirs = [], tools = cfg.router.tools || []) {
   return args;
 }
 
-export function describeApproval({ tool, input }) {
-  const i = input || {};
-  const detail = i.command || i.file_path || i.url || JSON.stringify(i);
-  return `${tool}: ${String(detail).slice(0, 600)}`;
+/** 一条确认请求写成一行：子代理自己写的说明（要做什么、为什么）。 */
+export function describeApproval({ text }) {
+  return String(text || '').replace(/\s+/g, ' ').trim().slice(0, 600);
 }
 
 /** 这一轮属于某个任务时，那个任务的话题锚点。 */
@@ -1127,11 +1125,11 @@ export class Router {
 
     if (rest) await deliverReply(rest);
     if (bind !== undefined) homeLines.push(this.bind(chatId, bind));
-    // 经过确认处理层之后，到 router 这里的确认请求都是要用户拍板的：放行只在 owner / 副 owner 说话的那一轮里有效
-    const gated = features(this.cfg).autoApprove;
+    // 放行在两种轮次里有效：owner / 副 owner 说话的那一轮；确认请求触发的那一轮（router 自己判断可恢复的直接放行），但只对那一轮问的请求
     for (const d of decisions) {
-      if (gated && d.allow && !isBossTurn(ctx)) {
-        log(`dropped <allow req="${d.req}"> from a ${ctx.kind || 'non-owner'} turn: it takes the owner's own answer`);
+      const own = ctx.kind === 'approval' && Boolean(ctx.approvalReq) && d.req === ctx.approvalReq;
+      if (d.allow && !isBossTurn(ctx) && !own) {
+        log(`dropped <allow req="${d.req}"> from a ${ctx.kind || 'non-owner'} turn: it takes the owner's own answer or the request's own turn`);
         continue;
       }
       // 表情只算对被点的那条消息的答复：不扩散到那条消息没问的确认请求
@@ -1143,9 +1141,12 @@ export class Router {
       if (!a) continue;
       const t = tasksById[a.taskId];
       if (d.allow) {
-        // 用户要求范围内的放行不逐条打扰：记在任务上，任务结束时汇总，/approvals <任务号> 可查明细
-        if (t) { t.approved = [...(t.approved || []), `${gated ? '〔你同意的〕' : ''}${describeApproval(a).slice(0, 300)}`].slice(-200); this.state.save(); }
-        if (d.notify && t) await notice(t, `ℹ️ ${d.notify.slice(0, 120)}`);
+        // 记在任务上（/approvals <任务号> 可查明细，标明是谁同意的），并在任务话题里说一句，不 @ 人
+        if (t) {
+          t.approved = [...(t.approved || []), `〔${own && !isBossTurn(ctx) ? '大总管放行' : '你同意的'}〕${describeApproval(a).slice(0, 300)}`].slice(-200);
+          this.state.save();
+          toThread(t.anchor, `✓ 已同意 ${(d.notify || describeApproval(a)).slice(0, 200)}`);
+        }
       } else if (t) {
         toThread(t.anchor, `✗ 已拒绝执行 ${describeApproval(a).slice(0, 200)}`);
       }
@@ -1490,18 +1491,10 @@ export class Router {
   }
 
   /**
-   * 子代理要做一件需要用户拍板的事（确认处理层已经判过：不可逆或对外的操作，或系统判断不了的）：交给 router 去问用户。
-   * 关掉确认处理层（worker.approval.auto = false）时，所有确认请求都走这里，由 router 代用户决定或转问用户。
+   * 子代理自己提出的确认请求（botproxy ask）：a.text 是它写的说明。交给 router 判断——可以恢复的直接放行，不可逆或对外的去问用户。
    */
   approvalRequested(task, a) {
-    const why = a.why ? `\n（系统上报的原因：${a.why}）` : '';
-    return this.enqueue(task.chatId, `[任务请求确认 req=${a.req} 任务=${task.id}「${task.title}」]\n${describeApproval(a)}${why}`, { taskId: task.id, kind: 'approval', approvalReq: a.req });
-  }
-
-  /** 确认处理层放行并告知：系统直接在任务话题里说一句，不进队列。 */
-  approvalNotified(task, note) {
-    if (!task.anchor) return;
-    return Promise.resolve(this.send(task.chatId, `ℹ️ ${String(note).slice(0, 120)}`, { replyTo: task.anchor })).catch((e) => log('approval notify failed:', e.message));
+    return this.enqueue(task.chatId, `[任务请求确认 req=${a.req} 任务=${task.id}「${task.title}」]\n子代理的说明：${String(a.text || '').slice(0, 2000)}`, { taskId: task.id, kind: 'approval', approvalReq: a.req });
   }
 
   /** 观察员觉得该说一下整体情况：交给 router 决定发不发、怎么说（worker.digestDirect = false 时的旧做法）。 */
@@ -1557,19 +1550,9 @@ export class Router {
       const left = closeBlockers(task);
       close = `\n[待关闭] 这个任务还没有关闭，话题保持 Pin。系统查到的未了结的事：${left.length ? left.join('；') : '没有'}。${task.status !== 'done' ? '它没有正常完成，不要自己关：一句话说明情况，「是否关闭」放进待决定清单。' : `已了结（没有要合并的改动、没有「发现但没改」的遗留、没有等用户决定的事）就在这一轮直接 <close>；改动要合并上线的，合并成功后再关；有遗留时一句话点明，「是否关闭」放进待决定清单。`}`;
     }
-    const list = task.approved || [];
-    const n = list.length;
-    let approved = '';
-    if (n && features(this.cfg).autoApprove) {
-      // 规则放行的都是常规操作，不用跟用户提；小模型放行、用户同意过的才值得提一句
-      const byRule = list.filter((x) => x.startsWith('〔规则放行〕')).length;
-      const byModel = list.filter((x) => x.startsWith('〔小模型放行〕')).length;
-      const byUser = n - byRule - byModel;
-      if (byModel + byUser) approved = `\n[期间系统按规则自动放行了 ${byRule} 项常规操作，小模型判断后放行了 ${byModel} 项，用户同意了 ${byUser} 项。转述时用一句话提到后两类，并告诉用户发 /approvals ${task.id} 可以看明细]`;
-    } else if (n) approved = `\n[期间你代用户允许了 ${n} 项操作。转述时用一句话提到，并告诉用户发 /approvals ${task.id} 可以看明细]`;
     // 子代理进程根本没起来（找不到命令等）：照实说这件事没开始
     const never = task.startError ? `\n[没有启动成功] 子代理进程没能启动（${String(task.startError).slice(0, 200)}），这件事一点都没做。照实告诉用户原因，不要说做了什么。` : '';
-    const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}${approved}${never}${close}`;
+    const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}${never}${close}`;
     return this.enqueue(task.chatId, input, { taskId: task.id, kind: 'done' });
   }
 }

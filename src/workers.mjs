@@ -5,14 +5,44 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { paths, log, HOME, MODEL_DEFAULTS, RESUME_CHECK_DEFAULTS } from './config.mjs';
-const PREVIEW_BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
+const BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
 import { repoInfo, createWorktree, summarize, removeWorktree } from './worktree.mjs';
-import { prefixFingerprint, fileDigest, promptChangeMin } from './session-prefix.mjs';
-import { LOOKUP_TOOLS } from './readonly.mjs';
-import { lookupCheck, lookupHookSettings } from './lookup-guard.mjs';
+import { prefixFingerprint, promptChangeMin } from './session-prefix.mjs';
 import { isOpen, isActive, closeBlockers, migrateClosed } from './close.mjs';
 
-const APPROVE_MCP = fileURLToPath(new URL('./approve-mcp.mjs', import.meta.url));
+/**
+ * 查询小兵能用的工具。只读靠工具范围保证：没有 Edit / Write / NotebookEdit；Bash 不预先放行、也不接确认通道，
+ * claude 在缺省权限模式下只自动执行它自己认定的只读命令，会改东西的命令没人能批准，直接被拒绝。
+ */
+export const LOOKUP_TOOLS = ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'Bash'];
+
+/** claudeArgs 里和权限有关的参数（带一个值）：权限由 bot 自己定，配置文件里旧的写法不再生效。 */
+const PERMISSION_FLAGS = ['--permission-mode', '--allowedTools', '--allowed-tools', '--permission-prompt-tool'];
+
+/** 从 claude 参数里拿掉权限相关的参数（--flag x 与 --flag=x 两种写法）和 --dangerously-skip-permissions。 */
+export function stripPermissionArgs(list = []) {
+  const args = [];
+  for (let i = 0; i < list.length; i++) {
+    const a = String(list[i]);
+    if (PERMISSION_FLAGS.includes(a)) { i++; continue; }
+    if (PERMISSION_FLAGS.some((f) => a.startsWith(`${f}=`)) || a === '--dangerously-skip-permissions') continue;
+    args.push(list[i]);
+  }
+  return args;
+}
+
+/**
+ * 给子代理的确认规则：哪些事做之前要先请求确认、怎么请求。系统不再预先检查子代理的命令，全靠它自己判断、自己上报。
+ * bin = botproxy.mjs 的路径；timeoutMs = 等答复时 Bash 调用要设的超时。
+ */
+export function askRules(bin, timeoutMs) {
+  return '\n\n[确认规则] 你的命令不会被预先检查，正常执行即可。下面这些事做之前必须先请求确认，等到答复再做：'
+    + '推送到远端（git push 等）；发布或部署；删除自己 worktree 以外的数据，或无法恢复的删除（包括带 --force 删有改动的 worktree）；'
+    + '读真正的密钥文件（比如 /root/.config/botproxy/config.json、.env、私钥）；花钱；对外发消息；改线上或生产配置。'
+    + `请求方式：执行 \`node ${bin} ask "要做什么、为什么"\`（说明里写清具体动的是什么：哪个仓库、分支、文件或地址；调用 Bash 时把 timeout 设为 ${timeoutMs}）。`
+    + '命令会一直等到有答复，输出「同意」或「拒绝」和原因。同意了才做，而且只做说明里写的那件事；被拒绝就换做法，或者停下来在结果里汇报。'
+    + '等待中命令被中断（超时等）就原样再执行一次，会接着等同一个请求。其余的事直接做，不用请求确认；任务指令里已经写明不许做的事（比如不要 push），不要为它请求确认。';
+}
 
 /** 后台查询（lookup）的缺省配置，可在配置文件的 worker.lookup 里改。 */
 export const LOOKUP_DEFAULTS = { timeoutSec: 300, maxConcurrent: 4, maxChain: 3, model: '' };
@@ -89,15 +119,14 @@ function stepOf(b) {
 export class Workers {
   constructor(cfg, state, onDone, onApproval, onProgress, onLookupDone) {
     this.onProgress = onProgress || (() => {});
-    this.gate = null; // 确认处理层（ApprovalGate），由守护进程装上
-    this.onAutoNotify = () => {}; // 确认处理层「放行并告知」时：(task, 一句话)
     this.onLookupDone = onLookupDone || (() => {});
     this.lookups = new Map(); // 正在跑的后台查询：id -> { id, chatId, prompt, cwd, startedAt, steps }
     this.cfg = cfg.worker;
     this.state = state;
     this.onDone = onDone;
     this.onApproval = onApproval;
-    this.approvals = new Map(); // reqId -> { taskId, chatId, tool, input, at, resolve }
+    this.approvals = new Map(); // reqId -> { req, taskId, chatId, text, at, waiters, timer }
+    this.unclaimed = new Map(); // 答复时请求方已经断开的：任务号 + 说明 -> 答复，同一个请求再来时直接给它
     this.answeredAt = new Map(); // 任务号 -> 最近一次确认请求答复（或超时）的时间：进度检查从这里重新算空闲
     this.reqSeq = 0;
     this.procs = new Map(); // id -> child
@@ -114,21 +143,26 @@ export class Workers {
     state.save();
   }
 
-  /** 子任务的确认请求经本机 unix socket 进来（目录权限 700，只有本用户能连）。 */
+  /** 子任务的确认请求（botproxy ask）经本机 unix socket 进来（目录权限 700，只有本用户能连）。 */
   listen() {
     fs.rmSync(paths.socket, { force: true });
     const server = http.createServer((req, res) => {
       let body = '';
+      let waiting = null; // 这条连接在等的答复：连接先断了就不再给它
+      res.on('close', () => { if (waiting && !res.writableEnded) waiting.drop(); });
       req.on('data', (d) => { body += d; });
       req.on('end', async () => {
         let answer = { allow: false, message: '请求无效' };
         try {
-          const { taskId, tool, input } = JSON.parse(body);
+          const { taskId, text } = JSON.parse(body);
           const task = this.state.data.tasks[taskId];
-          const lookup = this.lookups.get(taskId);
-          if (lookup) answer = this.lookupApproval(lookup, tool, input);
-          else if (task && task.status === 'running') answer = await this.requestApproval(task, tool, input);
+          const say = String(text ?? '').trim();
+          if (req.url !== '/ask') answer = { allow: false, message: '请求无效：不认识的地址' };
+          else if (!task || task.status !== 'running') answer = { allow: false, message: '请求无效：只有运行中的任务才能请求确认' };
+          else if (!say) answer = { allow: false, message: '请求无效：没有写要做什么、为什么' };
+          else { waiting = this.requestApproval(task, say); answer = await waiting.promise; }
         } catch (e) { log('approval request error', e.message); }
+        if (res.destroyed) return;
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify(answer));
       });
@@ -138,52 +172,53 @@ export class Workers {
   }
 
   /**
-   * 子任务要做一件没有预先放行的事。先过确认处理层（this.gate，由守护进程装上；worker.approval.auto = false 时不用）：
-   *   硬性规则命中（不可逆 / 对外的操作）→ 上报；规则放行 → 直接允许；拿不准 → 小模型判成放行 / 放行并告知 / 上报。
-   * 只有「上报」的才交给 router（onApproval）去问用户；自动放行的记进任务的 approved，/approvals 能看到是谁放行的。
+   * 子代理自己提出的确认请求：text 是它写的说明（要做什么、为什么）。交给 router（onApproval）决定或去问用户。
+   * 系统不检查子代理的命令，子代理不提就不会有请求。返回 { promise, drop }：promise 等到答复（{ allow, message }）；
+   * drop 在请求方断开时调用——请求照旧留着，同一个任务用同样的说明再请求一次就接着等；这期间有了答复就记下来，再来时直接给它。
    */
-  async requestApproval(task, tool, input) {
-    let why = '';
-    if (this.gate && this.cfg.approval?.auto !== false) {
-      let v;
-      try { v = await this.gate.review(task, tool, input, { home: HOME, previewBin: PREVIEW_BIN }); } catch (e) {
-        v = { verdict: 'escalate', by: 'fallback', reason: `确认处理层出错：${e.message}` };
-      }
-      if (task.status !== 'running') return { allow: false, message: '任务已结束' };
-      if (v.verdict === 'allow' || v.verdict === 'notify') {
-        this.noteApproved(task, { tool, input }, v.by === 'rule' ? '规则放行' : '小模型放行');
-        log(`task ${task.id} approval auto-allowed by ${v.by}${v.verdict === 'notify' ? ' (notify)' : ''}: ${tool}`);
-        if (v.verdict === 'notify' && v.note) this.onAutoNotify(task, v.note);
-        return { allow: true };
-      }
-      why = v.reason || '';
-      log(`task ${task.id} approval escalated by ${v.by}: ${why}`);
+  requestApproval(task, text) {
+    text = String(text).slice(0, 2000);
+    const key = `${task.id}\n${text}`;
+    const done = this.unclaimed.get(key);
+    if (done) { this.unclaimed.delete(key); return { promise: Promise.resolve(done), drop() {} }; }
+    let a = [...this.approvals.values()].find((x) => x.taskId === task.id && x.text === text);
+    if (!a) {
+      const req = `r${++this.reqSeq}`;
+      a = { req, taskId: task.id, chatId: task.chatId, text, at: Date.now(), waiters: new Set() };
+      a.timer = setTimeout(() => this.decide(req, false, '等待确认超时'), this.cfg.approvalTimeoutMin * 60_000);
+      a.timer.unref?.();
+      this.approvals.set(req, a);
+      log(`task ${task.id} asks approval ${req}: ${text.slice(0, 200)}`);
+      this.onApproval(task, a);
     }
-    const req = `r${++this.reqSeq}`;
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => this.decide(req, false, '等待确认超时'), this.cfg.approvalTimeoutMin * 60_000);
-      this.approvals.set(req, { req, taskId: task.id, chatId: task.chatId, tool, input, why, at: Date.now(), resolve: (a) => { clearTimeout(timer); resolve(a); } });
-      log(`task ${task.id} asks approval ${req}: ${tool}`);
-      this.onApproval(task, { req, tool, input, why });
-    });
-  }
-
-  /** 把一次放行记在任务上（最多留最近 200 条），label 标明是谁放行的。 */
-  noteApproved(task, a, label) {
-    const i = a.input || {};
-    const detail = i.command || i.file_path || i.url || JSON.stringify(i);
-    task.approved = [...(task.approved || []), `〔${label}〕${a.tool}: ${String(detail).slice(0, 300)}`].slice(-200);
-    this.state.save();
+    let waiter;
+    const promise = new Promise((resolve) => { waiter = resolve; });
+    a.waiters.add(waiter);
+    return { promise, drop: () => a.waiters.delete(waiter) };
   }
 
   decide(req, allow, message, chatId) {
     const a = this.approvals.get(req);
     if (!a || (chatId && a.chatId !== chatId)) return null;
     this.approvals.delete(req);
+    clearTimeout(a.timer);
     this.answeredAt.set(a.taskId, Date.now());
     log(`approval ${req} ${allow ? 'allowed' : 'denied'}`);
-    a.resolve({ allow, message });
+    const answer = { allow, message };
+    if (a.waiters.size) for (const w of a.waiters) w(answer);
+    else if (this.state.data.tasks[a.taskId]?.status === 'running') this.unclaimed.set(`${a.taskId}\n${a.text}`, answer); // 请求方断开了：留给它重试时取
     return a;
+  }
+
+  /** 任务结束：它还没答复的确认请求作废（请求方已经不在了），留给它重试的答复也清掉。 */
+  dropApprovals(taskId) {
+    for (const a of [...this.approvals.values()]) {
+      if (a.taskId !== taskId) continue;
+      this.approvals.delete(a.req);
+      clearTimeout(a.timer);
+      for (const w of a.waiters) w({ allow: false, message: '任务已结束' });
+    }
+    for (const k of [...this.unclaimed.keys()]) if (k.startsWith(`${taskId}\n`)) this.unclaimed.delete(k);
   }
 
   markAsked(req) {
@@ -280,7 +315,7 @@ export class Workers {
       worktree = { repo: wt.repo, path: wt.path, branch: wt.branch, base: wt.base };
       dir = wt.runDir;
     }
-    // 用户交代的事的开头一段：确认处理层和进度检查的小模型据此判断「是不是在做用户说的事」
+    // 用户交代的事的开头一段：进度检查的小模型据此判断「是不是在做用户说的事」
     const ask = String(prompt).replace(/\s+/g, ' ').slice(0, 600);
     const instruction = String(prompt); // router 给的指令原文，记下来供以后换新会话续接时交接
     // 续接前看旧会话：太大、空闲太久，或会话前缀（模型、启动参数）变了且旧会话不小，就不接，开新会话并在指令前面带上交接内容
@@ -305,8 +340,9 @@ export class Workers {
     prompt += '\n\n[图片说明] 产出本身是图片（logo、截图、图表）时，在结果里写出每张图片的绝对路径和它是什么，大总管会把图直接发给用户；不用为了看图另起预览。';
     {
       // 用户在飞书里，看不到本机地址：要给他看页面、设计稿时发临时公网地址
-      prompt += `\n\n[预览规则] 做出了需要用户亲眼看的东西（网页、设计稿、可交互的原型、生成的 HTML 报告）时，不要给 localhost / 127.0.0.1 这类本机地址，用户打不开。执行 \`node ${PREVIEW_BIN} preview <本机端口，或目录，或单个 HTML 文件> [分钟]\` 生成一个临时公网地址，把它输出的地址和有效期写进你的结果里。有效期默认 15 分钟，到时自动关闭；用户明确要更久时才加长（最多 120）。这个地址谁拿到都能打开，所以只预览要给用户看的那个页面或目录，不要把含密钥、凭据、内部数据的目录或服务暴露出去。`;
+      prompt += `\n\n[预览规则] 做出了需要用户亲眼看的东西（网页、设计稿、可交互的原型、生成的 HTML 报告）时，不要给 localhost / 127.0.0.1 这类本机地址，用户打不开。执行 \`node ${BIN} preview<本机端口，或目录，或单个 HTML 文件> [分钟]\` 生成一个临时公网地址，把它输出的地址和有效期写进你的结果里。有效期默认 15 分钟，到时自动关闭；用户明确要更久时才加长（最多 120）。这个地址谁拿到都能打开，所以只预览要给用户看的那个页面或目录，不要把含密钥、凭据、内部数据的目录或服务暴露出去。`;
     }
+    prompt += askRules(BIN, this.askTimeoutMs);
     prompt += rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || project || dir);
     if (eng === 'claude') prompt += this.cfg.tokenTips === false ? SPLIT_LEGACY : SPLIT_TIPS;
 
@@ -329,8 +365,6 @@ export class Workers {
       // --model 只出现一次：claudeArgs 里原有的拿掉，按上面选出的模型放一个
       args = ['-p', '--output-format', 'stream-json', '--verbose', ...this.prefixArgs(taskModel, taskMode)];
       if (prev && !freshReason) args.push('--resume', prev.sessionId);
-      // 没有预先放行的操作不直接拒绝，而是经这个工具交给 router 决定
-      args.push(...this.approvalArgs(id));
     } else {
       cmd = 'codex';
       const codexArgs = taskMode === 'read' ? ['--sandbox', 'read-only'] : this.cfg.codexArgs;
@@ -343,7 +377,7 @@ export class Workers {
     try {
       child = spawn(cmd, args, {
         cwd: dir, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...process.env, MCP_TOOL_TIMEOUT: String((this.cfg.approvalTimeoutMin + 5) * 60_000) },
+        env: this.taskEnv(id),
       });
     } catch (e) {
       // 进程当场就起不来：记为没有启动、直接关闭（什么都没做），由调用方告诉 router
@@ -419,7 +453,7 @@ export class Workers {
       clearTimeout(timer);
       clearTimeout(progressTimer);
       this.procs.delete(id);
-      for (const a of this.pendingApprovals(task.chatId)) if (a.taskId === id) this.decide(a.req, false, '任务已结束');
+      this.dropApprovals(id);
       task.endedAt = Date.now();
       let result = '';
       if (eng === 'claude') {
@@ -530,21 +564,33 @@ export class Workers {
     return why.join('、');
   }
 
-  /** 子任务启动参数里影响提示缓存前缀的部分：claudeArgs（去掉 --model）、模型、可访问的目录、只读任务禁用的工具。--model 只出现一次。 */
+  /**
+   * 子任务启动参数里影响提示缓存前缀的部分：claudeArgs（去掉 --model 和权限相关的参数）、模型、可访问的目录、权限模式、只读任务禁用的工具。--model 只出现一次。
+   * 工具权限全部放开（bypassPermissions）：系统不预先检查子代理的命令，需要确认的事由子代理自己用 botproxy ask 提出。
+   */
   prefixArgs(taskModel, taskMode) {
-    const args = [...stripModelArg(this.cfg.claudeArgs).args];
+    const args = stripPermissionArgs(stripModelArg(this.cfg.claudeArgs).args);
     if (taskModel) args.push('--model', taskModel);
     args.push('--add-dir', path.join(HOME, 'files')); // 用户发来的图片和文件
+    args.push('--permission-mode', 'bypassPermissions');
     if (taskMode === 'read') args.push('--disallowedTools', 'Edit,Write,NotebookEdit');
     return args;
   }
 
   /**
-   * 子任务会话前缀的指纹：上面那些参数，加上确认工具（approve-mcp，它的工具定义在前缀里）的名字和文件内容。
+   * 子任务会话前缀的指纹：就是上面那些参数。
    * 任务号、会话参数、node 的路径每次都可能不同但不进前缀，不算；系统提示词是 claude 自带的、不由 bot 传入（新版 claude 续接时沿用会话第一轮记下的），也不算。
    */
   prefixFp(taskModel, taskMode) {
-    return prefixFingerprint(this.prefixArgs(taskModel, taskMode), ['--permission-prompt-tool', 'mcp__botproxy__approve'], fileDigest(APPROVE_MCP));
+    return prefixFingerprint(this.prefixArgs(taskModel, taskMode));
+  }
+
+  /** 等确认答复时 Bash 调用要设的超时：比确认请求自己的超时（approvalTimeoutMin）多留 5 分钟。 */
+  get askTimeoutMs() { return (this.cfg.approvalTimeoutMin + 5) * 60_000; }
+
+  /** 子任务进程的环境变量：botproxy ask 靠它们找到本进程（listen）和自己的任务号；Bash 的超时上限放宽到等得到答复。 */
+  taskEnv(id) {
+    return { ...process.env, BOTPROXY_SOCKET: paths.socket, BOTPROXY_TASK_ID: id, BASH_MAX_TIMEOUT_MS: String(this.askTimeoutMs) };
   }
 
   /** 换新会话续接时放在指令前面的交接内容：原任务的标题和最初的指令、上一次的指令和结果、分支和 worktree。每段最多 carryMaxChars 字。 */
@@ -565,24 +611,25 @@ export class Workers {
     return `${s}\n\n[这次的指令]\n`;
   }
 
-  /** 子进程的确认请求经 approve-mcp 回到本进程（listen）；id 是任务号或查询号。 */
-  approvalArgs(id) {
-    const mcp = { mcpServers: { botproxy: { command: process.execPath, args: [APPROVE_MCP], env: { BOTPROXY_SOCKET: paths.socket, BOTPROXY_TASK_ID: id } } } };
-    return ['--mcp-config', JSON.stringify(mcp), '--permission-prompt-tool', 'mcp__botproxy__approve'];
+  /** 查询小兵的启动参数：工具只有 LOOKUP_TOOLS，缺省权限模式，只预先放行不会改东西的那几个；不读用户和项目的设置文件，免得里面放行了写操作。 */
+  lookupArgs() {
+    return ['-p', '--output-format', 'stream-json', '--verbose',
+      '--tools', LOOKUP_TOOLS.join(','), '--allowedTools', LOOKUP_TOOLS.filter((t) => t !== 'Bash').join(','),
+      '--permission-mode', 'default', '--strict-mcp-config', '--setting-sources', '', '--add-dir', path.join(HOME, 'files')];
+  }
+
+  /** 查询小兵的环境变量：不带任务号和确认通道（它不能请求确认）。 */
+  lookupEnv() {
+    const env = { ...process.env };
+    delete env.BOTPROXY_SOCKET;
+    delete env.BOTPROXY_TASK_ID;
+    return env;
   }
 
   get lookupCfg() { return { ...LOOKUP_DEFAULTS, ...(this.cfg.lookup || {}) }; }
 
   lookupsRunning(chatId) {
     return [...this.lookups.values()].filter((l) => !chatId || l.chatId === chatId);
-  }
-
-  /** 查询小兵中途的确认请求：只读的直接放行，其余拒绝并说明原因；都不经过 router。 */
-  lookupApproval(lookup, tool, input) {
-    const message = lookupCheck(tool, input, { cwd: lookup.cwd, home: HOME }); // 只读，并且和任务一样拦读密钥文件
-    if (!message) return { allow: true };
-    log(`lookup ${lookup.id} denied ${tool}: ${message.slice(0, 200)}`);
-    return { allow: false, message };
   }
 
   /**
@@ -597,18 +644,12 @@ export class Workers {
     const lookup = { id, chatId, prompt, cwd: dir, startedAt: Date.now(), steps: [], stepCount: 0 };
     const input = prompt
       + '\n\n[查询说明] 这是一次只读查询：可以读文件、搜索、上网查资料、执行查看类命令；不能修改任何文件，也不要跑测试、构建或安装依赖。'
+      + '会改东西的命令系统会直接拒绝，不要换写法绕过去；也不要读密钥文件（.env、私钥、bot 的 config.json 这类），需要它们才能回答时在结论里照实说。'
       + '项目根目录如果有 CLAUDE.md / AGENTS.md，需要了解项目约定时自己去读。查完直接给出结论和依据（文件路径、行号、链接），没查到的地方照实说。'
       + rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || dir);
-    // 权限：读、搜索、上网直接放行；Bash 每条命令都经确认通道由 lookupApproval 判定。不读用户和项目的设置文件，免得里面放行了写操作
-    const args = ['-p', '--output-format', 'stream-json', '--verbose',
-      '--tools', LOOKUP_TOOLS.join(','), '--allowedTools', LOOKUP_TOOLS.filter((t) => t !== 'Bash').join(','),
-      '--strict-mcp-config', '--setting-sources', '', '--settings', lookupHookSettings(HOME), '--add-dir', path.join(HOME, 'files'),
-      ...this.approvalArgs(id)];
+    const args = this.lookupArgs();
     if (lc.model) args.push('--model', lc.model);
-    const child = spawn('claude', args, {
-      cwd: dir, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, MCP_TOOL_TIMEOUT: String((this.cfg.approvalTimeoutMin + 5) * 60_000) },
-    });
+    const child = spawn('claude', args, { cwd: dir, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: this.lookupEnv() });
     this.lookups.set(id, lookup);
     this.procs.set(id, child);
     let final = null;

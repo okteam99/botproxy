@@ -8,7 +8,6 @@ import { buildDigest, shouldPost } from './digest.mjs';
 import { recordSent, reactionTarget, reactionText, YES, NO } from './sent.mjs';
 import { runClaude, features } from './router.mjs';
 import { describeApproval } from './router.mjs';
-import { ApprovalGate } from './approval.mjs';
 import { DIGEST_PROMPT } from './observer.mjs';
 import { APPROVAL_REMIND_DEFAULT, dueReminders, markReminded, reminderText } from './remind.mjs';
 import { clipNote } from './parse.mjs';
@@ -71,13 +70,6 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     (lookup, r) => { lastActivity = Date.now(); return router.lookupDone(lookup, r); });
   workers.listen();
   router = new Router(cfg, state, workers, send);
-  // 确认处理层：子任务的确认请求先在这里按规则和小模型处理，只有要用户拍板的才进 router 的队列
-  workers.gate = new ApprovalGate({
-    cfg: { judge: true, model: 'haiku', timeoutSec: 30, allowRmRfInWorktree: false, ...(cfg.worker.approval || {}) },
-    runModel: (systemPrompt, input, opts) => router.runSmall(systemPrompt, input, opts),
-    log,
-  });
-  workers.onAutoNotify = (task, note) => router.approvalNotified(task, note);
   const lobby = new Lobby(cfg, state, workers, Object.assign(Object.create(transport), {
     send: async (chatId, text, opts) => { const r = await transport.send(chatId, text, opts); keep(chatId, r, text, opts); return r; },
   }));
@@ -290,10 +282,10 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     if (cmd === '/approvals') {
       const t = state.data.tasks[arg];
       const list = t && t.chatId === chatId ? (t.approved || []) : null;
-      // 每条前面的标记说明是谁放行的：〔规则放行〕常规操作按规则自动放行；〔小模型放行〕规则拿不准、小模型判断后放行；〔你同意的〕问过你之后放行
+      // 子代理自己提出、被同意的确认请求。每条前面的标记说明是谁同意的：〔你同意的〕问过你之后放行；〔大总管放行〕可以恢复的事，大总管自己放行
       const count = (tag) => (list || []).filter((x) => x.startsWith(`〔${tag}〕`)).length;
-      const head = list && list.some((x) => x.startsWith('〔')) ? `${arg} 期间放行的操作（规则自动放行 ${count('规则放行')} 项，小模型判断后放行 ${count('小模型放行')} 项，你同意的 ${count('你同意的')} 项${list.length >= 200 ? '；只保留最近 200 条' : ''}）：\n` : `${arg} 期间代你允许的操作：\n`;
-      await say(!list ? `找不到任务 ${arg || '（未指定）'}。` : list.length ? head + list.map((x, i) => `${i + 1}. ${x}`).join('\n') : `${arg} 没有需要确认的操作。`);
+      const head = `${arg} 期间同意的确认请求（你同意的 ${count('你同意的')} 项，大总管自己放行的 ${count('大总管放行')} 项${(list || []).length >= 200 ? '；只保留最近 200 条' : ''}）：\n`;
+      await say(!list ? `找不到任务 ${arg || '（未指定）'}。` : list.length ? head + list.map((x, i) => `${i + 1}. ${x}`).join('\n') : `${arg} 没有被同意的确认请求。`);
       return true;
     }
     if (cmd === '/new') {
