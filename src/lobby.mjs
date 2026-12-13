@@ -28,6 +28,9 @@ const LOBBY_PROMPT = (cfg) => `你是用户的飞书 bot 的前台。这是用�
 - 输出 <open> 时不用自己编造「群已建好」之类的话，系统会补上实际结果。
 - 你有工具：读写文件、搜索、上网查资料、ls / mkdir、git 的查看命令以及 add / commit / merge，可访问 ${cfg.worker.workspaceRoot}。一两分钟内能做完的小事（看一眼某个目录或文件、查个资料、改一两处文字）自己做了直接答，不要说「我没有工具」。属于某个项目的需求、改 bug 等要花时间的活，按上面的规则带到项目群里做。`;
 
+/** 项目群的名字：项目名 + 干活群。 */
+export const groupName = (project) => `${path.basename(project)} 干活群`;
+
 /** 认得出的 git 地址返回 { url, name }，否则 null。 */
 export function parseGitUrl(target) {
   const t = String(target).trim();
@@ -185,7 +188,7 @@ export class Lobby {
       await this.share(lobbyChat, existing.chatId);
       return `这个项目已经有群了：「${existing.name}」，点上面的群名片过去继续。${await handOff(existing.chatId)}`;
     }
-    const name = `${path.basename(project)} · bot`;
+    const name = groupName(project);
     let groupId;
     try {
       groupId = await this.transport.createGroup({ name, userOpenId: senderId });

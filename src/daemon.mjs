@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { loadConfig, State, log } from './config.mjs';
 import { Workers } from './workers.mjs';
 import { Router } from './router.mjs';
-import { Lobby } from './lobby.mjs';
+import { Lobby, groupName } from './lobby.mjs';
 import { buildDigest, shouldPost } from './digest.mjs';
 import { runClaude } from './router.mjs';
 import { describeApproval } from './router.mjs';
@@ -269,6 +269,15 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   }
 
   await transport.start(onMessage);
+  // 旧名字（「项目名 · bot」）的项目群统一改成「项目名 干活群」
+  (async () => {
+    for (const [chatId, g] of Object.entries(state.data.groups || {})) {
+      const want = groupName(g.project);
+      if (g.name === want || !transport.renameGroup) continue;
+      try { await transport.renameGroup(chatId, want); g.name = want; state.save(); log(`group ${chatId} renamed to ${want}`); }
+      catch (e) { log(`rename group ${chatId} failed:`, e?.response?.data?.msg || e.message); }
+    }
+  })();
   await router.recover();
   log(`botproxy running (${transport.name})`);
 }

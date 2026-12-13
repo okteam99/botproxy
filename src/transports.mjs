@@ -38,6 +38,7 @@ export function consoleTransport() {
       if (opts.mention) lastMention = id;
       return { id, threadId: opts.replyTo && !opts.quote ? `omt_${opts.replyTo}` : undefined };
     },
+    async renameGroup(chatId, name) { console.log(`\n（群 ${chatId} 改名为「${name}」）\n`); },
     async pin(messageId, on) { console.log(`\n（${on ? '📌 Pin' : '取消 Pin'} ${messageId}）\n`); },
     async userName() { return 'Liam'; },
     async sendPost(chatId, title, rows, opts = {}) {
@@ -179,6 +180,9 @@ export async function feishuTransport(cfg) {
       return this.send(chatId, `${title}\n${rows.map((row) => row.map((x) => x.text).join('')).join('\n')}`, opts);
     },
     /** Pin / 取消 Pin一条消息。需要应用有 Pin 消息的权限。 */
+    async renameGroup(chatId, name) {
+      await client.im.v1.chat.update({ path: { chat_id: chatId }, data: { name } });
+    },
     async pin(messageId, on) {
       if (on) await client.im.v1.pin.create({ data: { message_id: messageId } });
       else await client.im.v1.pin.delete({ path: { message_id: messageId } });
