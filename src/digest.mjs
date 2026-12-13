@@ -11,9 +11,11 @@ const MARK = { done: '✓', failed: '✗ 失败', cancelled: '⊘ 已取消', ti
  * tasks: 这个会话的任务记录；approvals: 还没答复的确认请求（{ taskId, asked, text }）；
  * since: 上次汇报的时间，「最近完成」从它算起。
  * remindAfterMs: 待关闭超过这么久算「一直没关」（0 = 不算）。
- * 返回 { text, hash, running, waiting, pending, finished, remind }；remind 是待关闭太久、还没提醒过的任务号。
+ * suggest: 观察员给「等你回复」各项写的建议，按 item.key 查（没有的写一句兜底）。
+ * 返回 { text, hash, items, running, waiting, pending, finished, remind }；remind 是待关闭太久、还没提醒过的任务号；
+ * items 是按 1. 2. 3. 编号的等 owner 回复的事（确认请求、等他决定的事、待关闭太久该提醒的），owner 可以直接回「1 同意 2 按建议」。
  */
-export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now(), linkOf = () => '', remindAfterMs = 0, queueAhead = null }) {
+export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now(), linkOf = () => '', remindAfterMs = 0, queueAhead = null, suggest = {} }) {
   const running = tasks.filter((t) => t.status === 'running');
   // 排队中：超过并发上限，等名额自动启动（queueAhead(t) = 前面还有几个，全 bot 合计；不给就不写）
   const queued = tasks.filter((t) => t.status === 'queued').sort((a, b) => (a.queuedAt || 0) - (b.queuedAt || 0));
@@ -22,7 +24,7 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
   for (const a of approvals) {
     if (!a.asked) continue; // router 还在自己判断的不算等用户
     const t = tasks.find((x) => x.id === a.taskId);
-    waiting.push({ id: a.taskId, title: t?.title || '', what: `要执行 ${a.text}` });
+    waiting.push({ id: a.taskId, req: a.req, title: t?.title || '', what: `要执行 ${a.text}` });
   }
   for (const t of tasks) {
     if (t.waiting && !active(t)) waiting.push({ id: t.id, title: t.title, what: t.waiting });
@@ -37,6 +39,15 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
   const latest = new Map();
   for (const t of tasks) latest.set(t.anchor || t.id, t);
   const finished = [...latest.values()].filter((t) => !active(t) && t.endedAt && t.endedAt > since);
+  // 编号的待回复事项：等他回复的，加上这次要提醒的待关闭太久的任务
+  // （文字里不放精确时长：它是建议缓存的 key 的一部分，要在观察员返回后重新生成时保持不变）
+  const stale = remind.filter((id) => !waitingIds.has(id)).map((id) => ({
+    id, title: tasks.find((x) => x.id === id).title, what: `结束超过 ${Math.round(remindAfterMs / 3600_000)} 小时还没关闭`,
+  }));
+  const items = [...waiting, ...stale].map((w, i) => {
+    const key = `${w.id}|${w.req || ''}|${w.what}`;
+    return { ...w, n: i + 1, key, suggest: suggest[key] || '' };
+  });
 
   // 每行是若干段文字，带 href 的段在飞书里是可点的链接（点任务号进它的话题）
   const idSeg = (id) => { const href = linkOf(id); return href ? { text: id, href } : { text: id }; };
@@ -52,12 +63,15 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
       rows.push([{ text: '· ' }, idSeg(t.id), { text: `  ${t.title}（已排队 ${mins(now - (t.queuedAt || now))}${ahead === null ? '' : `，前面还有 ${ahead} 个`}）` }]);
     }
   }
-  if (waiting.length) {
-    rows.push([{ text: '' }], [{ text: '等你回复（点任务号进话题）' }]);
-    for (const w of waiting) rows.push([{ text: '· ' }, idSeg(w.id), { text: `  ${w.title}：${String(w.what).slice(0, 80)}` }]);
+  if (items.length) {
+    rows.push([{ text: '' }], [{ text: '等你回复（按编号答复即可，比如「1 同意 2 按建议」；点任务号进话题）' }]);
+    for (const w of items) {
+      rows.push([{ text: `${w.n}. ` }, idSeg(w.id), { text: `  ${w.title}：${w.req ? `[${w.req}] ` : ''}${String(w.what).slice(0, 80)}` }]);
+      rows.push([{ text: `    建议：${w.suggest || '进话题看详情再定'}` }]);
+    }
   }
   if (pending.length) {
-    rows.push([{ text: '' }], [{ text: '待关闭（在话题里回复「关闭」，或发 /close 任务号）' }]);
+    rows.push([{ text: '' }], [{ text: '待关闭（不要了可以发 /close 任务号）' }]);
     for (const t of pending) rows.push([{ text: '· ' }, idSeg(t.id), { text: `  ${t.title}（${MARK[t.status] || t.status}，已结束 ${mins(now - (t.endedAt || now))}${overdue(t) ? '，一直没关' : ''}）` }]);
   }
   if (finished.length) {
@@ -71,7 +85,21 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
   const parts = [running.map((t) => t.id), waiting.map((w) => `${w.id}:${w.what}`), finished.map((t) => t.id), pending.map((t) => t.id), remind];
   if (queued.length) parts.push(queued.map((t) => t.id)); // 没有排队的时候和以前的 hash 一样
   const hash = JSON.stringify(parts);
-  return { title, rows, text: lines.join('\n'), hash, running: running.length, queued: queued.length, waiting: waiting.length, finished: finished.length, pending: pending.length, remind };
+  return { title, rows, text: lines.join('\n'), hash, items, running: running.length, queued: queued.length, waiting: waiting.length, finished: finished.length, pending: pending.length, remind };
+}
+
+/**
+ * 最近一次发出的概况里编号的待回复事项，附在 router 每轮输入末尾：owner 只回「1 同意 2 按建议」时它能对上是哪一项。
+ * last: state.data.digests[chatId]（postDigest 存的 items、posted；listAt = bot 在主聊天流里最近一次发别的编号清单的时间）。
+ * 超过 maxAgeMs 的旧概况不再附。
+ */
+export const hasNumberedList = (text) => /(^|\n)\s*1[.、．]\s*\S/.test(String(text || ''));
+export function digestBlock(last, { now = Date.now(), maxAgeMs = 24 * 3600_000 } = {}) {
+  const items = last?.items;
+  if (!items?.length || !last.posted || now - last.posted > maxAgeMs) return '';
+  const newer = (last.listAt || 0) > last.posted;
+  return `\n\n【最近一次任务概况的编号】（${mins(now - last.posted)}前由系统发在主聊天流里${newer ? '；之后主聊天流里又发过别的编号清单' : ''}；已经答复或了结的项以【任务状态】【待确认】为准）\n`
+    + items.map((w) => `${w.n}. ${w.id}${w.req ? ` 请求 ${w.req}` : ''}：${w.what}；建议：${w.suggest || '（没给）'}`).join('\n');
 }
 
 /**

@@ -4,11 +4,11 @@ import { loadConfig, State, log } from './config.mjs';
 import { Workers } from './workers.mjs';
 import { Router } from './router.mjs';
 import { Lobby, groupName } from './lobby.mjs';
-import { buildDigest, shouldPost } from './digest.mjs';
+import { buildDigest, shouldPost, hasNumberedList } from './digest.mjs';
 import { recordSent, reactionTarget, reactionText, YES, NO } from './sent.mjs';
 import { runClaude, features } from './router.mjs';
 import { describeApproval } from './router.mjs';
-import { DIGEST_PROMPT } from './observer.mjs';
+import { DIGEST_PROMPT, digestAsk, parseDigest } from './observer.mjs';
 import { APPROVAL_REMIND_DEFAULT, dueReminders, markReminded, reminderText } from './remind.mjs';
 import { clipNote } from './parse.mjs';
 
@@ -26,6 +26,9 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   };
   // 主聊天流里最近说过的话（给判断要不要发概况用）
   const remember = (chatId, who, text, id) => {
+    // bot 在主聊天流里发了别的编号清单（比如 router 的待决定清单）：记下时间，router 据此知道它比最近一次概况新。
+    // 按全文判断（下面存的会截短，清单常在末尾）
+    if (who === 'bot' && !String(text).startsWith('（任务概况）') && hasNumberedList(text)) ((state.data.digests ||= {})[chatId] ||= {}).listAt = Date.now();
     const list = ((state.data.sent ||= {})[chatId] ||= []);
     list.push({ at: Date.now(), who, text: clipNote(text, 800), ...(id ? { id } : {}) });
     if (list.length > 12) list.splice(0, list.length - 12);
@@ -93,6 +96,8 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
 
   // 任务概况：进行中 / 等用户确认 / 最近完成
   state.data.digests ||= {};
+  // 确认请求号每次启动从 r1 重新数：上次启动时概况里带请求号的编号项已经对不上，丢掉（编号不重排）
+  for (const g of Object.values(state.data.digests)) if (g?.items) g.items = g.items.filter((w) => !w.req);
   router.sendImage = transport.sendImage ? async (chatId, file, opts) => { const r = await transport.sendImage(chatId, file, opts); keep(chatId, r, `〔图片〕${file}`, opts); return r; } : null;
   // 解散当前群：只解散 bot 自己建的群（它是群主），并清掉这个群的绑定与记录
   const disband = async (chatId) => {
@@ -132,16 +137,25 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     await deputyCmd(chatId, ownerId, action === 'remove' ? '/deputy remove' : '/deputy', hit);
   };
   router.onDigest = (chatId) => { Object.assign((state.data.digests[chatId] ||= {}), { at: Date.now(), posted: Date.now() }); state.save(); };
-  const digestOf = (chatId) => {
+  const digestOf = (chatId, suggest = state.data.digests[chatId]?.suggest || {}) => {
     const last = state.data.digests[chatId];
     return buildDigest({
       tasks: Object.values(state.data.tasks).filter((t) => t.chatId === chatId),
-      approvals: workers.pendingApprovals(chatId).map((a) => ({ taskId: a.taskId, asked: a.asked, text: describeApproval(a).slice(0, 80) })),
+      approvals: workers.pendingApprovals(chatId).map((a) => ({ taskId: a.taskId, req: a.req, asked: a.asked, text: describeApproval(a).slice(0, 80) })),
       since: last?.at || Date.now() - 30 * 60_000,
       linkOf,
       remindAfterMs: (cfg.worker.closeRemindHours ?? 24) * 3600_000,
       queueAhead: (t) => workers.queueAhead(t),
+      suggest,
     });
+  };
+  // 观察员给「等你回复」各项写的建议：并进缓存（只留还在列表里的），再按它重新生成概况
+  const withSuggest = (chatId, more = {}) => {
+    const last = (state.data.digests[chatId] ||= {});
+    const all = { ...(last.suggest || {}), ...more };
+    const d = digestOf(chatId, all);
+    last.suggest = Object.fromEntries(d.items.filter((w) => all[w.key]).map((w) => [w.key, all[w.key]]));
+    return d;
   };
   // lead：观察员写的、放在概况最前面的一两句话（直接发概况时才有）
   const postDigest = async (chatId, d, opts, lead = '') => {
@@ -150,7 +164,9 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     noteThread(opts, r);
     keep(chatId, r, `${d.title}\n${rows.map((row) => row.map((x) => x.text).join('')).join('\n')}`, opts);
     lastSaid[chatId] = Date.now();
-    Object.assign((state.data.digests[chatId] ||= {}), { hash: d.hash, at: Date.now(), posted: Date.now(), running: d.running });
+    // 编号的待回复事项记下来，router 每轮都能看到：owner 只回编号时对得上
+    const items = (d.items || []).map(({ n, id, req, what, suggest }) => ({ n, id, ...(req ? { req } : {}), what, suggest }));
+    Object.assign((state.data.digests[chatId] ||= {}), { hash: d.hash, at: Date.now(), posted: Date.now(), running: d.running, items });
     remember(chatId, 'bot', `（任务概况）${lead ? lead + ' ' : ''}${d.text.split('\n').slice(1).join(' ')}`);
     state.save();
   };
@@ -164,18 +180,18 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
 你只是提出来，最后发不发由总管决定。只输出一行：觉得该说就输出 <post>一句话，说明为什么现在该说、最该让用户知道什么</post>；不该就输出 <skip/>。`;
   // 缺省由观察员直接生成并发送概况（worker.digestDirect）；关掉后退回「观察员只提出来，由 router 决定发不发」
   const digestDirect = features(cfg).digestDirect;
-  const judge = async (chatId, d) => {
-    if (process.env.BOTPROXY_OBSERVER_ALWAYS) return digestDirect ? '' : '（测试开关：强制提给 router）';
+  // 返回 { lead, suggest }：lead 为 null 表示不发；must = 这次一定要发（/status、待关闭太久的提醒），只要建议
+  const judge = async (chatId, d, must = false) => {
+    if (process.env.BOTPROXY_OBSERVER_ALWAYS) return { lead: digestDirect ? '' : '（测试开关：强制提给 router）', suggest: {} };
     const now = Date.now();
     const ago = (t) => `${Math.max(0, Math.round((now - t) / 60_000))} 分钟前`;
     const tasks = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && t.status === 'running');
     const doing = tasks.map((t) => `${t.id} 最近在做：${(t.steps || []).slice(-3).map((x) => String(x).slice(0, 80)).join('；') || '（没有记录）'}`).join('\n');
     const recent = (state.data.sent?.[chatId] || []).map((m) => `[${ago(m.at)}] ${m.who}：${m.text}`).join('\n') || '（没有）';
     const last = state.data.digests[chatId];
-    const input = `【当前情况】\n${d.text}\n${doing}\n\n【上一次发概况】${last?.posted ? ago(last.posted) : '还没发过'}\n\n【主聊天流最近的消息】\n${recent}`;
+    const input = `${must ? '【这次必须发】\n\n' : ''}【当前情况】\n${d.text}\n${doing}\n\n【上一次发概况】${last?.posted ? ago(last.posted) : '还没发过'}\n\n【主聊天流最近的消息】\n${recent}${digestDirect ? digestAsk(d.items) : ''}`;
     const out = await runClaude(['-p', '--output-format', 'json', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--model', cfg.worker.digestModel || 'haiku', '--system-prompt', digestDirect ? DIGEST_PROMPT : JUDGE_PROMPT], input, 60);
-    const m = out.match(/<post>([\s\S]*?)<\/post>/);
-    return m ? m[1].trim().slice(0, 200) : null;
+    return parseDigest(out, d.items);
   };
   if (cfg.worker.digestMin) {
     setInterval(async () => {
@@ -195,21 +211,27 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
           last.hash = d.hash;
           state.save();
           let lead;
+          let suggest = {};
           if (d.remind.length) {
-            // 待关闭太久的任务：不用观察员判断，直接提给 router 提醒一次；记下已提醒，之后不再为它们提
+            // 待关闭太久的任务：不用观察员判断发不发，一定提醒一次（它们在编号事项里，建议仍由观察员写）；记下已提醒，之后不再为它们提
             // 直接发概况时这句话就是给用户看的；旧做法里它是给 router 的提示
             const stale = `有任务结束超过 ${cfg.worker.closeRemindHours ?? 24} 小时还没关闭：${d.remind.join('、')}。`;
-            lead = digestDirect ? `${stale}要关闭吗（在任务的话题里回复「关闭」，或发 /close 任务号），还是还有事要接着做？` : `${stale}提醒用户一次：是关闭，还是还有事要接着做。`;
-            for (const id of d.remind) state.data.tasks[id].closeRemindedAt = Date.now();
-            state.save();
-          } else try { lead = await judge(chatId, d); } catch (e) {
+            lead = digestDirect ? `${stale}见下面的编号，按编号答复即可。` : `${stale}提醒用户一次：是关闭，还是还有事要接着做。`;
+            if (digestDirect) try { ({ suggest } = await judge(chatId, d, true)); } catch (e) { log('digest suggestions failed:', e.message); }
+          } else try { ({ lead, suggest } = await judge(chatId, d)); } catch (e) {
             log('digest judge failed, falling back to the fixed rule:', e.message);
             lead = shouldPost(d, { hash: '', at: last.posted, running: last.running }, { everyMin: 15 }) ? '' : null;
           }
           log(`digest judge ${chatId}: ${lead === null ? 'skip' : `post ${lead}`}`);
-          // 直接发：观察员写最前面那句话，后面的列表由系统按任务状态生成，不占 router 的轮次。
+          // 直接发：观察员写最前面那句话和各项建议，列表由系统按任务状态生成，不占 router 的轮次。
           // 旧做法：观察员只负责提出来；发不发、怎么说由 router 定，消息也由 router 发
-          if (lead !== null && digestDirect) await postDigest(chatId, d, {}, lead);
+          // 先按建议重新生成（这时还没记「已提醒」，待关闭太久的那几项还在编号里），再记已提醒
+          const full = lead !== null && digestDirect ? withSuggest(chatId, suggest) : d;
+          if (d.remind.length) {
+            for (const id of d.remind) state.data.tasks[id].closeRemindedAt = Date.now();
+            state.save();
+          }
+          if (lead !== null && digestDirect) await postDigest(chatId, full, {}, lead);
           else if (lead !== null) await router.digestCheck(chatId, d.text, lead);
           state.data.digests[chatId].running = d.running;
         } catch (e) { log('digest error', e.message); }
@@ -242,7 +264,12 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     const forced = /^(force|-f|--force|强制)$/i.test(arg2 || '');
     if (cmd === '/status') {
       await say(`项目：${state.data.bindings[chatId] || '（未绑定）'}`);
-      await postDigest(chatId, digestOf(chatId), opts);
+      // 等你回复的事项还没有建议时，让观察员补上（只要建议，不用它判断发不发）
+      let d = digestOf(chatId);
+      if (digestDirect && d.items.some((w) => !w.suggest)) {
+        try { d = withSuggest(chatId, (await judge(chatId, d, true)).suggest); } catch (e) { log('digest suggestions failed:', e.message); }
+      }
+      await postDigest(chatId, d, opts);
       return true;
     }
     if (cmd === '/bind') {
