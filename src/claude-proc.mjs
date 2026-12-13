@@ -3,7 +3,6 @@
 // 不等进程退出。常驻进程另外用 `--input-format stream-json`，输入一条条从 stdin 喂进去。
 import { spawn, execFile } from 'node:child_process';
 import { paths } from './config.mjs';
-import { rateLimitHit, describeRateLimit } from './usage.mjs';
 
 /** 把子进程的标准输出按行切成 JSON 事件。 */
 function eventReader(onEvent) {
@@ -62,8 +61,6 @@ class Turn {
       if (!this.sawDelta) for (const b of ev.message?.content || []) if (b.type === 'text') this.emit(b.text);
       return;
     }
-    // 撞限（status 为 rejected）时这一轮多半以错误结束：记下来，失败信息里说清是哪种额度、何时重置
-    if (ev.type === 'rate_limit_event') { this.rateLimit = ev.rate_limit_info || null; return; }
     if (ev.type !== 'result') return;
     const now = Date.now();
     if (ev.is_error || typeof ev.result !== 'string') {
@@ -78,12 +75,7 @@ class Turn {
   }
 
   done(v) { if (!this.settled) { this.settled = true; this.resolve(v); } }
-  fail(e) {
-    if (this.settled) return;
-    this.settled = true;
-    if (rateLimitHit(this.rateLimit) && e instanceof Error) e.message += `（${describeRateLimit(this.rateLimit)}）`;
-    this.reject(e);
-  }
+  fail(e) { if (!this.settled) { this.settled = true; this.reject(e); } }
 }
 
 const killHard = (child) => { try { child.kill('SIGKILL'); } catch { /* 已退出 */ } };

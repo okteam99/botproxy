@@ -3,7 +3,6 @@ import { spawn } from 'node:child_process';
 import { loadConfig, State, log } from './config.mjs';
 import { Workers } from './workers.mjs';
 import { Router } from './router.mjs';
-import { UsageMeter } from './usage.mjs';
 import { Lobby, groupName } from './lobby.mjs';
 import { buildDigest, shouldPost } from './digest.mjs';
 import { runClaude, features } from './router.mjs';
@@ -54,8 +53,6 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     (lookup, r) => { lastActivity = Date.now(); return router.lookupDone(lookup, r); });
   workers.listen();
   router = new Router(cfg, state, workers, send);
-  // 周额度：router 组装输入时按需取（不设定时器），跨过阈值提醒 owner
-  router.usage = new UsageMeter({ cfg: cfg.usage, state, log });
   // 确认处理层：子任务的确认请求先在这里按规则和小模型处理，只有要用户拍板的才进 router 的队列
   workers.gate = new ApprovalGate({
     cfg: { judge: true, model: 'haiku', timeoutSec: 30, allowRmRfInWorktree: false, ...(cfg.worker.approval || {}) },
