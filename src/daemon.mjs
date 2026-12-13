@@ -4,7 +4,7 @@ import { loadConfig, State, log } from './config.mjs';
 import { Workers } from './workers.mjs';
 import { Router } from './router.mjs';
 import { Lobby, groupName } from './lobby.mjs';
-import { buildDigest, shouldPost } from './digest.mjs';
+import { buildDigest, shouldPost, hasNumberedList } from './digest.mjs';
 import { recordSent, reactionTarget, reactionText, YES, NO } from './sent.mjs';
 import { runClaude, features } from './router.mjs';
 import { describeApproval } from './router.mjs';
@@ -27,6 +27,9 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   };
   // 主聊天流里最近说过的话（给判断要不要发概况用）
   const remember = (chatId, who, text, id) => {
+    // bot 在主聊天流里发了别的编号清单（比如 router 的待决定清单）：记下时间，router 据此知道它比最近一次概况新。
+    // 按全文判断（下面存的会截短，清单常在末尾）
+    if (who === 'bot' && !String(text).startsWith('（任务概况）') && hasNumberedList(text)) ((state.data.digests ||= {})[chatId] ||= {}).listAt = Date.now();
     const list = ((state.data.sent ||= {})[chatId] ||= []);
     list.push({ at: Date.now(), who, text: clipNote(text, 800), ...(id ? { id } : {}) });
     if (list.length > 12) list.splice(0, list.length - 12);
@@ -101,6 +104,8 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
 
   // 任务概况：进行中 / 等用户确认 / 最近完成
   state.data.digests ||= {};
+  // 确认请求号每次启动从 r1 重新数：上次启动时概况里带请求号的编号项已经对不上，丢掉（编号不重排）
+  for (const g of Object.values(state.data.digests)) if (g?.items) g.items = g.items.filter((w) => !w.req);
   router.sendImage = transport.sendImage ? async (chatId, file, opts) => { const r = await transport.sendImage(chatId, file, opts); keep(chatId, r, `〔图片〕${file}`, opts); return r; } : null;
   // 解散当前群：只解散 bot 自己建的群（它是群主），并清掉这个群的绑定与记录
   const disband = async (chatId) => {

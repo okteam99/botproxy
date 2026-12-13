@@ -395,15 +395,19 @@ test('owner 说话的一轮：已了结的任务直接关；有遗留时照旧�
   assert.ok(sent.some((m) => /^t-i「标题t-i」 还有没了结的事，先不关闭/.test(m.text)));
 });
 
-test('空的 <waiting>：owner 说话的一轮里清掉等他决定的事，之后能关；任务事件轮里的不算数', async () => {
+test('空的 <waiting>：owner 亲口说话的一轮里清掉等他决定的事，之后能关；事件轮、转交、点在别处的表情都不算数', async () => {
   const { router, idle, user, T } = rig([
     TASK('t-w'), '<reply>做完了。\n待你决定：\n1. 要不要另开任务修 Y（建议不修）</reply><waiting task="t-w">要不要另开任务修 Y</waiting>',
-    '<reply>还在等</reply><waiting task="t-w"></waiting><close task="t-w"/>', // 进度检查这类事件轮：都不算数
+    '<reply>还在等</reply><waiting task="t-w"></waiting><close task="t-w"/>', // 进度检查这类事件轮
+    '<reply>好</reply><waiting task="t-w"></waiting>', // 转交过来的需求
+    '<reply>好</reply><waiting task="t-w"></waiting>', // 表情点在任务概况（不是这个任务的消息）上
     '<reply>好，不修了</reply><waiting task="t-w"></waiting><close task="t-w"/>', // owner 在主聊天流回「1 不修」
   ]);
   await user('做 W'); await idle();
   assert.equal(T('t-w').waiting, '要不要另开任务修 Y');
   await router.enqueue('c1', '[进度检查 t-w]', { taskId: 't-w', kind: 'progress' });
+  await user('转来的：1 不修', { relay: true });
+  await user('（点了表情 OK）', { reaction: { emoji: 'OK', msgId: 'm-digest' } });
   assert.equal(T('t-w').waiting, '要不要另开任务修 Y');
   assert.equal(isOpen(T('t-w')), true);
   await user('1 不修');
@@ -417,7 +421,7 @@ test('router 每轮输入带上最近一次任务概况的编号和建议；之�
   const { asked, user, state } = rig(['<reply>好</reply>', '<reply>好</reply>', '<reply>好</reply>'], { extra: { digests: { c1: { posted: now - 120_000, items } } } });
   await user('1 同意 2 按建议');
   assert.match(asked.at(-1), /\n\n【最近一次任务概况的编号】（2 分钟前由系统发在主聊天流里；已经答复或了结的项以【任务状态】【待确认】为准）\n1\. t-a 请求 r3：要执行 git push；建议：同意，按规则上线\n2\. t-b：要不要合并；建议：（没给）\n/);
-  state.data.sent = { c1: [{ at: now - 60_000, who: 'bot', text: '做完了。\n待你决定：\n1. 合并 t-c 吗（建议合并）' }] };
+  state.data.digests.c1.listAt = now - 60_000; // 守护进程记下：概况之后 bot 又发过编号清单
   await user('1 同意');
   assert.match(asked.at(-1), /2 分钟前由系统发在主聊天流里；之后主聊天流里又发过别的编号清单；/);
   state.data.digests.c1.posted = now - 25 * 3600_000;

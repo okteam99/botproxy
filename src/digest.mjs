@@ -40,10 +40,10 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
   for (const t of tasks) latest.set(t.anchor || t.id, t);
   const finished = [...latest.values()].filter((t) => !active(t) && t.endedAt && t.endedAt > since);
   // 编号的待回复事项：等他回复的，加上这次要提醒的待关闭太久的任务
-  const stale = remind.filter((id) => !waitingIds.has(id)).map((id) => {
-    const t = tasks.find((x) => x.id === id);
-    return { id, title: t.title, what: `结束 ${mins(now - (t.endedAt || now))}了还没关闭，要关闭还是接着做` };
-  });
+  // （文字里不放精确时长：它是建议缓存的 key 的一部分，要在观察员返回后重新生成时保持不变）
+  const stale = remind.filter((id) => !waitingIds.has(id)).map((id) => ({
+    id, title: tasks.find((x) => x.id === id).title, what: `结束超过 ${Math.round(remindAfterMs / 3600_000)} 小时还没关闭`,
+  }));
   const items = [...waiting, ...stale].map((w, i) => {
     const key = `${w.id}|${w.req || ''}|${w.what}`;
     return { ...w, n: i + 1, key, suggest: suggest[key] || '' };
@@ -90,13 +90,14 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
 
 /**
  * 最近一次发出的概况里编号的待回复事项，附在 router 每轮输入末尾：owner 只回「1 同意 2 按建议」时它能对上是哪一项。
- * last: state.data.digests[chatId]（postDigest 存的 items、posted）；sent: 主聊天流最近的消息（看概况之后 bot 有没有发过别的编号清单）。
+ * last: state.data.digests[chatId]（postDigest 存的 items、posted；listAt = bot 在主聊天流里最近一次发别的编号清单的时间）。
  * 超过 maxAgeMs 的旧概况不再附。
  */
-export function digestBlock(last, { now = Date.now(), sent = [], maxAgeMs = 24 * 3600_000 } = {}) {
+export const hasNumberedList = (text) => /(^|\n)\s*1[.、．]\s*\S/.test(String(text || ''));
+export function digestBlock(last, { now = Date.now(), maxAgeMs = 24 * 3600_000 } = {}) {
   const items = last?.items;
   if (!items?.length || !last.posted || now - last.posted > maxAgeMs) return '';
-  const newer = sent.some((m) => m.who === 'bot' && m.at > last.posted && !String(m.text).startsWith('（任务概况）') && /(^|\n)\s*1[.、．]\s*\S/.test(m.text));
+  const newer = (last.listAt || 0) > last.posted;
   return `\n\n【最近一次任务概况的编号】（${mins(now - last.posted)}前由系统发在主聊天流里${newer ? '；之后主聊天流里又发过别的编号清单' : ''}；已经答复或了结的项以【任务状态】【待确认】为准）\n`
     + items.map((w) => `${w.n}. ${w.id}${w.req ? ` 请求 ${w.req}` : ''}：${w.what}；建议：${w.suggest || '（没给）'}`).join('\n');
 }

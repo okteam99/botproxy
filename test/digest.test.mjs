@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildDigest, shouldPost, digestBlock } from '../src/digest.mjs';
+import { buildDigest, shouldPost, digestBlock, hasNumberedList } from '../src/digest.mjs';
 import { DIGEST_PROMPT, digestAsk, parseDigest } from '../src/observer.mjs';
 
 const now = 1_000_000_000;
@@ -32,7 +32,8 @@ test('等你回复的事项按 1. 2. 3. 编号，每项一句建议（观察员�
   assert.deepEqual(d.items.map((w) => [w.n, w.id, w.req]), [[1, 'a', 'r7'], [2, 'c', undefined], [3, 's', undefined]]);
   assert.equal(d.waiting, 2); // 计数不含提醒项
   assert.match(d.text, /等你回复（按编号答复即可，比如「1 同意 2 按建议」；点任务号进话题）\n1\. a {2}标题a：\[r7\] 要执行 Bash: git push\n {4}建议：进话题看详情再定\n2\. c {2}标题c：是否合并分支\n/);
-  assert.match(d.text, /\n3\. s {2}标题s：结束 25 小时 0 分钟了还没关闭，要关闭还是接着做\n/);
+  assert.match(d.text, /\n3\. s {2}标题s：结束超过 24 小时还没关闭\n/);
+  assert.equal(buildDigest({ ...base, now: now + 5 * 60_000 }).items[2].key, d.items[2].key); // 过几分钟重新生成，key 不变（建议还对得上）
   const d2 = buildDigest({ ...base, suggest: { [d.items[0].key]: '同意，按规则上线', [d.items[1].key]: '合并' } });
   assert.match(d2.text, /1\. a {2}标题a：\[r7\] 要执行 Bash: git push\n {4}建议：同意，按规则上线\n2\. c {2}标题c：是否合并分支\n {4}建议：合并\n/);
   assert.equal(d2.hash, d.hash); // 建议不影响要不要再发
@@ -46,11 +47,13 @@ test('digestBlock：附给 router 的最近一次概况编号；没有编号、�
   assert.equal(digestBlock(undefined, { now }), '');
   assert.equal(digestBlock({ posted: now - 60_000, items: [] }, { now }), '');
   assert.equal(digestBlock({ posted: now - 25 * 3600_000, items }, { now }), '');
-  const b = digestBlock({ posted: now - 5 * 60_000, items }, { now, sent: [{ at: now - 60_000, who: 'bot', text: '（任务概况）1. a' }, { at: now - 9 * 60_000, who: 'bot', text: '1. 旧的' }] });
+  const b = digestBlock({ posted: now - 5 * 60_000, items, listAt: now - 9 * 60_000 }, { now });
   assert.match(b, /^\n\n【最近一次任务概况的编号】（5 分钟前由系统发在主聊天流里；已经答复/);
   assert.match(b, /\n1\. a 请求 r7：要执行 git push；建议：同意$/);
-  const after = digestBlock({ posted: now - 5 * 60_000, items }, { now, sent: [{ at: now - 60_000, who: 'bot', text: '好。\n1. 合并 b（建议合并）' }] });
+  const after = digestBlock({ posted: now - 5 * 60_000, items, listAt: now - 60_000 }, { now });
   assert.match(after, /之后主聊天流里又发过别的编号清单/);
+  assert.equal(hasNumberedList('好。\n很长的说明……\n待你决定：\n1. 合并 b（建议合并）'), true);
+  assert.equal(hasNumberedList('等 1 分钟'), false);
 });
 
 test('观察员：输入列出编号事项，输出解析出开头那句话和各项建议', () => {

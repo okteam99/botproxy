@@ -129,7 +129,7 @@ ${f.merge ? MERGE_RULE(cfg.router?.merge?.cleanWorktree !== false) + '\n' : ''}-
   · 只读任务（mode="read"）在你转述结果后自动关闭（还有事等用户决定时，等他回复后关闭），被用户取消的任务直接关闭，这两种不用问。
   · 已关闭或待关闭的任务都可以用 <task resume="…"> 续接，续接后回到进行中。用户也可以自己发 /close 任务号 关闭。
 ${f.digestDirect ? '' : '  · 「[概况检查]」里提到有任务结束很久还没关闭时，提醒用户一次：是关闭，还是还有事要接着做。\n'}- 用户说取消 / 停掉某个任务时输出 <cancel id="…"/>。
-- 表情：owner / 副 owner 在需要他拍板的那条消息本身（确认请求的通知、关闭被拦下的清单、只问了一件事的待决定消息）上点同意类表情（OK、Yes、点赞等），算他本人明确同意，照同意办；点在其他消息或旧通知上的不算。那条消息里问了不止一件事（比如带多项的待决定清单、任务概况）时，表情对不上是哪一项，不算同意，请他按编号答复。输入里会带上他点的是哪条消息。
+- 表情：owner / 副 owner 在需要他拍板的那条消息本身（确认请求的通知、关闭被拦下的清单）上点同意类表情（OK、Yes、点赞等），算他本人明确同意，照同意办；点在其他消息或旧通知上的不算。那条消息里问了不止一件事（比如带多项的待决定清单、任务概况）时，表情对不上是哪一项，不算同意，请他按编号答复。输入里会带上他点的是哪条消息。
 - 回复要短，用用户使用的语言：只说结论和需要 owner 决定的事，过程和遗留细节他问了再展开；没做成或要他点头时，原因用一句话带上。能按规则自己办的事直接办，不反复解释限制。
 - 待决定清单：有等 owner 决定的事时（你问过还没答复的、【待确认】里的请求、【任务状态】里等他决定的），每次给 owner 的 <reply> 末尾都附一份「待你决定」清单，按 1. 2. 3. 编号，每项一句话写明决定什么（涉及哪个任务或请求写上任务号、请求号）和你的建议，直到他答复为止，不能只在第一次提到时说一次。回提问人时、没有待决的事时不附。
   · owner 可以直接回「1 同意 2 按建议」：「按建议」就照那一项的建议办。他只回编号时，引用了哪条消息就对那条里的编号；没引用时对主聊天流里最近发出的那份编号清单——你自己的，或系统发的任务概况（它的编号和建议见输入里的【最近一次任务概况的编号】）。对不上或两份都可能时问一句，不要猜。`;
@@ -671,7 +671,7 @@ export class Router {
     return `\n\n【当前项目】${bound || '（未绑定）'}${dirs}\n\n【任务状态】\n${list.length ? list.map(fmt).join('\n') : '（没有任务）'}`
       + (looks.length ? `\n\n【后台查询】（正在查，结果出来会以「[查询结果 …]」交给你；同一件事不要重复派）\n${looks.join('\n')}` : '')
       + (pend.length ? `\n\n【待确认】\n${pend.join('\n')}` : '')
-      + digestBlock(this.state.data.digests?.[chatId], { sent: this.state.data.sent?.[chatId] || [] })
+      + digestBlock(this.state.data.digests?.[chatId])
       + '\n\n（提醒：先输出 <reply> 再输出别的标签；每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>；待关闭的任务没有要 owner 拍板的遗留就直接 <close>，不问是否关闭；有等 owner 决定的事时回复末尾附 1. 2. 3. 编号、每项带建议的待决定清单。）';
   }
 
@@ -1118,8 +1118,9 @@ export class Router {
       const t = tasksById[w.task];
       if (!t || t.chatId !== chatId) continue;
       if (w.what) t.waiting = w.what;
-      // 空的 <waiting>：owner 在主聊天流里（比如按编号）答复了这件事。只有 owner / 副 owner 说话的一轮才算数
-      else if (isBossTurn(ctx)) delete t.waiting;
+      // 空的 <waiting>：owner 在主聊天流里（比如按编号）答复了这件事。只有 owner / 副 owner 亲口说话的一轮才算数：
+      // 转交来的需求不算；表情只算对被点的那条消息（点在这个任务的消息上）的答复
+      else if (ctx.owner && !ctx.guest && !ctx.relay && isUserTurn(ctx) && (!ctx.reaction || ctx.reaction.taskId === w.task)) delete t.waiting;
       else log(`ignored an empty <waiting task="${w.task}"> from a ${ctx.kind || 'non-owner'} turn`);
     }
     // 任务结束时 router 的回复以提问收尾，而它没有标 <waiting>：也算在等用户回复
