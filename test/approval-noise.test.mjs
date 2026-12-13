@@ -185,8 +185,8 @@ test('E：只读的 gh 查看命令加上循环、管道 while read、$(…) 列
     "gh pr list --json number --jq '.[].number' | while read n; do gh pr view \"$n\" --comments; done",
     'for r in a b; do gh run list -R org/$r --limit 3; done',
     'while read -r n; do gh issue view "$n"; done < /tmp/ids.txt',
-    'git show $(git rev-parse HEAD)', 'X=$(git rev-parse HEAD); echo $X',
-    'if git diff --quiet; then echo clean; else echo dirty; fi'];
+    'X=$(git rev-parse HEAD); echo $X', 'while IFS= read -r line; do echo "$line"; done < /tmp/ids.txt',
+    'if git diff --quiet; then echo clean; else echo dirty; fi', 'docker run --help', 'npm run --help'];
   expectAll('allow', ok, READ);
   expectAll('allow', ok, WRITE);
 });
@@ -209,6 +209,14 @@ test('审查补充：变量拼接、花括号、$\'…\'、file:// 等绕过读�
       'awk \'{ getline; print /x/ > "o.txt" }\' a', 'awk \'{ x++ /"/ ; system("ls") }\' a', 'awk \'{ print 1,\n > "o.txt" }\' a',
       'echo "git commit -m \'x\'; curl https://api.telegram.org/bot1/sendMessage"',
       `awk 'BEGIN { ARGV[1]="${BOT}/config.json"; ARGC=2 } { print }'`], c);
+  }
+  // 第二轮审查：多行夹带、${v%…}、if 里的赋值、$(…) 里沿用变量、条件赋值、值展开成标志、重定向、PATH、插件
+  for (const c of [READ, WRITE]) {
+    expectAll('escalate', [`if true; then f=${BOT}/conf; fi; cat \${f}ig.json`, `f=${BOT}/conf; echo $(cat \${f}ig.json)`,
+      `f=${BOT}/conf; x=1 && cat "\${f}ig.json"`, 'gradle -Prelease=foo build', 'curl --proto-default file /tmp/a'], c);
+    expectNot('allow', ['git push --help\nrm -rf /tmp/x', 'git help\nreboot', 'read f; cat /tmp/x/${f%x}', 'false && f=/tmp/a; rm $f',
+      'git log $(echo --oneline)', 'cat < $(echo /tmp/a)', 'read -r PATH', 'export $(echo PATH=/tmp)', "curl '{file,http}://x/a'",
+      'cat <<EOF\n$(touch /etc/x)\nEOF', 'gh foo --help', 'kubectl foo --help', 'gh extension exec foo --help'], c);
   }
   // 单引号里的 $f 不展开，不会误当成变量
   assert.equal(bash(`f=${BOT}/conf; grep -c '\${f}ig.json' notes.txt`, READ).verdict, 'allow');

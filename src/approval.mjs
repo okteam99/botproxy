@@ -161,20 +161,22 @@ export function parseShell(command) {
   let cur = '';
   let has = false;
   let glob = false;
-  let lit = false;
+  let lit = false; // 有字面的 $
+  let live = false; // 有会被展开的 $：同一个词里两种都有时按会展开处理
   let pending = null; // 等着目标的重定向
   const heredocs = [];
   const endWord = () => {
     if (!has) return;
+    const onlyLit = lit && !live;
     if (pending) {
       seg.redirects.push({ op: pending, target: cur }); pending = null;
-      if (lit) seg.lits.add(`r${seg.redirects.length - 1}`);
+      if (onlyLit) seg.lits.add(`r${seg.redirects.length - 1}`);
     } else {
       seg.words.push(cur);
       if (glob) seg.globs.add(seg.words.length - 1);
-      if (lit) seg.lits.add(seg.words.length - 1);
+      if (onlyLit) seg.lits.add(seg.words.length - 1);
     }
-    cur = ''; has = false; glob = false; lit = false;
+    cur = ''; has = false; glob = false; lit = false; live = false;
   };
   const endSeg = () => { endWord(); if (seg.words.length || seg.redirects.length) segs.push(seg); seg = newSeg(); };
   const dropFd = () => { if (has && /^\d+$/.test(cur)) { cur = ''; has = false; } else endWord(); };
@@ -190,7 +192,7 @@ export function parseShell(command) {
       let j = i + 1;
       for (; j < src.length && src[j] !== '"'; j++) {
         if (src[j] === '`' || (src[j] === '$' && src[j + 1] === '(')) return { error: '含命令替换' };
-        if (src[j] === '\\' && j + 1 < src.length) { j++; if (src[j] === '$') lit = true; }
+        if (src[j] === '\\' && j + 1 < src.length) { j++; if (src[j] === '$') lit = true; } else if (src[j] === '$') live = true;
         cur += src[j];
       }
       if (j >= src.length) return { error: '引号没有闭合' };
@@ -278,7 +280,7 @@ export function parseShell(command) {
       if (c === '{') glob = true; // a{b,c} 花括号展开：和通配符一样可能展开成别的文件名
     } else if (/\s/.test(c)) {
       endWord();
-    } else { cur += c; has = true; if (c === '*' || c === '?' || c === '[') glob = true; }
+    } else { cur += c; has = true; if (c === '*' || c === '?' || c === '[') glob = true; if (c === '$') live = true; }
   }
   if (heredocs.length) return { error: 'here-doc 没有结束' };
   endSeg();
@@ -742,7 +744,9 @@ function classifyCmd(words, st, depth, opt = {}) {
     }
     case 'curl': {
       // file:// 读的是本机文件，网址里的 %2E、# 等写法看不出读哪个文件，一律上报
-      if (args.some((x) => /^(\S*[=,])?file:/i.test(x))) return E('用 curl 读本机文件（file://）');
+      // 也挡住 curl 自己的 {a,b} / [a-z] 网址展开和 --proto-default 拼出来的 file:
+      if (args.some((x) => /file:/i.test(x) || /^--proto/.test(x))) return E('用 curl 读本机文件（file://）');
+      if (!args.some((x) => /^(-g|--globoff)$/.test(x)) && args.some((x) => !x.startsWith('-') && /[{[]/.test(x) && /:/.test(x))) return U('curl 网址里带 {…} / […] 展开，看不出请求的是哪里', true);
       let write = false;
       const outs = [];
       let cwdOut = false;
@@ -923,7 +927,7 @@ function classifyCmd(words, st, depth, opt = {}) {
   }
   if (BUILD_TOOLS.has(name)) return build(st);
   if (RUNNERS.has(name)) {
-    if (args.some((x) => sensName(x.slice(x.indexOf('=') + 1)))) return E(`${name} 的参数带发布 / 部署字样`);
+    if (args.some((x) => SENS.test(x) && !TEST_FILE.test(x.slice(x.indexOf('=') + 1)))) return E(`${name} 的参数带发布 / 部署字样`);
     return args.length && args.every(isVerHelp) ? A() : build(st);
   }
   if (Object.hasOwn(READONLY_COMMANDS, name)) {
@@ -944,7 +948,7 @@ function bulkSecret(name, args, st) {
   if (!search && !copy) return '';
   const targets = args.filter((x) => !x.startsWith('-'));
   if (search) targets.push('.'); // 不给目录时搜当前目录
-  for (const t of targets) {
+  for (const t of targets.flatMap((x) => (st.vars?.size ? [x, ...expandVars(x, st, { unknown: true })] : [x]))) {
     const p = resolveLit(t, st.cwd, st.c, { glob: true });
     // 范围写成 $HOME、~user，或 cd 到变量目录之后的相对路径：看不出读到哪里，按可能读到家目录里的凭据处理
     if (!p && (/^(\$\{?HOME\b|~)/.test(t) || (!st.cwd && !path.isAbsolute(t)))) return `递归读取的范围（${t}）看不出是哪里，可能读到家目录里的密钥 / 凭据文件`;
@@ -970,35 +974,60 @@ function gitMessageWords(words) {
 
 // ---------- 变量 ----------
 // 同一条命令里先赋值再引用（f=…/conf; cat ${f}ig.json、for f in …; do cat $f）：查密钥时按赋的值展开
-const VAR_REF = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
+// ${v} 之外还认 ${v%…}、${v:-…} 这类带运算的写法（m[2] 是运算部分）
+const VAR_REF = /\$(?:\{([A-Za-z_]\w*)([^}]*)\}|([A-Za-z_]\w*))/g;
+// 取值看不出的写法：${#v}、${!v}、$1、$@ 这类
+const OPAQUE_REF = /\$(\{[^A-Za-z_}]|[0-9@*])/;
 const ASSIGN = /^([A-Za-z_]\w*)(\+?)=([\s\S]*)$/;
-/** 词里的 $变量 展开成可能的取值（最多 32 个）。unknown = true 时没赋过值的变量按空串算（只用于查密钥：宁可多报）。 */
+const VAR_MAX = 32;
+/**
+ * 词里的 $变量 展开成可能的取值（超过 32 个时数组带 cut = true）。
+ * 变量的取值表里 null 表示「可能没赋上值，用的是环境里的值」。
+ * unknown = true 时这种值和没赋过值的变量按空串算，带运算的写法按变量原值和空串都算（只用于查密钥：宁可多报）。
+ */
 function expandVars(word, st, { unknown = false } = {}) {
   if (!word.includes('$')) return [word];
   let out = [''];
+  let cut = false;
   let last = 0;
   for (const m of word.matchAll(VAR_REF)) {
-    const name = m[1] || m[2];
-    const vals = st.vars?.get(name) ?? (name === 'HOME' ? [st.c.userHome] : unknown ? [''] : [m[0]]);
+    const name = m[1] || m[3];
+    let vals = st.vars?.get(name) ?? [name === 'HOME' ? st.c.userHome : null];
+    if (m[2]) vals = unknown ? [...vals, ''] : [null];
+    vals = vals.map((v) => v ?? (unknown ? '' : m[0]));
     const lit = word.slice(last, m.index);
-    out = out.flatMap((o) => vals.map((v) => o + lit + v)).slice(0, 32);
+    out = out.flatMap((o) => vals.map((v) => o + lit + v));
+    if (out.length > VAR_MAX) { out = out.slice(0, VAR_MAX); cut = true; }
     last = m.index + m[0].length;
   }
-  return out.map((o) => o + word.slice(last));
+  const res = out.map((o) => o + word.slice(last));
+  res.cut = cut;
+  return res;
 }
-/** 记下这一段里的赋值：纯赋值、export / declare / local / readonly 的参数、for 变量 in 列表。 */
-function recordVars(words, st) {
+/**
+ * 记下这一段里的赋值：纯赋值、export / declare / local / readonly 的参数、for 变量 in 列表。
+ * 赋值可能没执行（false && f=…、if 里），所以新值和旧值（没赋过时是环境里的值）都留着。
+ */
+function recordVars(words0, st) {
   st.vars ??= new Map();
+  let i = 0;
+  while (SHELL_KW.has(words0[i])) i++;
+  const words = words0.slice(i);
+  const add = (name, vals) => {
+    const all = [...new Set([...(st.vars.get(name) ?? [name === 'HOME' ? st.c.userHome : null]), ...vals])];
+    if (all.length > VAR_MAX || vals.cut) (st.taint ??= new Set()).add(name);
+    st.vars.set(name, all.slice(0, VAR_MAX));
+  };
   const set = (w) => {
     const m = ASSIGN.exec(w);
     if (!m) return;
     const vals = expandVars(m[3], st);
-    st.vars.set(m[1], m[2] ? (st.vars.get(m[1]) ?? ['']).flatMap((o) => vals.map((v) => o + v)).slice(0, 32) : vals);
+    add(m[1], m[2] ? (st.vars.get(m[1]) ?? [null]).flatMap((o) => vals.map((v) => (o ?? '') + v)) : vals);
   };
   if (words.length && words.every((w) => ASSIGN.test(w))) words.forEach(set);
   else if (['export', 'declare', 'local', 'readonly', 'typeset'].includes(words[0])) words.slice(1).forEach(set);
   else if (words[0] === 'for' && /^[A-Za-z_]\w*$/.test(words[1] || '') && words[2] === 'in') {
-    st.vars.set(words[1], words.slice(3).flatMap((w) => expandVars(w, st)).slice(0, 32));
+    add(words[1], words.slice(3).flatMap((w) => expandVars(w, st)));
   }
 }
 
@@ -1009,6 +1038,7 @@ function segSecret(seg, st) {
   for (const [x, k, id] of items) {
     if (!x || msg.has(k)) continue;
     const cands = seg.lits?.has(id) ? [x] : expandVars(x, st, { unknown: true });
+    if (cands.cut) return `「${x}」里变量的取值太多，看不出读写的是哪个文件`;
     for (const y of cands) {
       const v = y.startsWith('-') ? y.slice(y.indexOf('=') + 1) : y; // --file=路径 看等号后面
       if (!v) continue;
@@ -1034,56 +1064,86 @@ function knownWords(seg, st) {
 // ---------- 循环与命令替换 ----------
 // 段首的 shell 关键字（for / while / if 循环和判断拆成段之后留下的）：去掉后按后面的命令判断
 const SHELL_KW = new Set(['do', 'done', 'then', 'else', 'elif', 'if', 'while', 'until', 'fi', '!']);
-const SUBST = '$BOTPROXY_SUBST'; // $(…) 抽出去之后留在原处的占位
+const SUBST = '$BOTPROXY_SUBST_'; // $(…) 抽出去之后留在原处的占位，后面跟编号
+const SUBST_REF = /\$BOTPROXY_SUBST_(\d+)/g;
 const DANGER_SET = new Set(DANGER_NAMES.source.match(/\(kubectl\|[^)]*\)/)[0].slice(1, -1).split('|'));
-/** 词里用到了命令替换的结果，或来自它 / read 读入的变量（看不出取值）。 */
+const DECL = ['export', 'declare', 'local', 'readonly', 'typeset'];
+/** 词里用到了命令替换的结果、来自它或 read 读入的变量、${v%…} 这类带运算的写法、$1 $@ 这类（都看不出取值）。 */
 function taintedWord(w, st) {
-  return w.includes(SUBST) || [...w.matchAll(VAR_REF)].some((m) => st.taint?.has(m[1] || m[2]));
+  return w.includes(SUBST) || OPAQUE_REF.test(w) || [...w.matchAll(VAR_REF)].some((m) => m[2] || st.taint?.has(m[1] || m[3]));
 }
-/** 参数里有看不出取值的词时，仍可放心交给规则判断的命令：只输出文字，或只按编号 / 提交查看。 */
+/**
+ * 参数里有看不出取值的词时，仍可放心交给规则判断的命令：只输出文字、只做判断，或只按编号查看 GitHub。
+ * 看不出的值可能展开成任何标志（如 git log --output=文件），所以 git 等不在内。
+ */
 function taintOk(words, bad) {
   const [n, a, b] = words;
-  if (['echo', 'printf', 'test', '[', '[[', 'true', 'false', ':', 'read', 'break', 'continue', 'shift', 'exit', 'return', 'sleep', 'export', 'declare', 'local', 'readonly', 'typeset', 'cd', 'pushd'].includes(n)) return true;
-  if (bad.some((w) => w.startsWith('-'))) return false; // 值进了某个标志（如 --output=$(…)）
+  if (['echo', 'printf', 'test', '[', '[[', 'true', 'false', ':', 'break', 'continue', 'shift', 'exit', 'return', 'sleep', 'cd', 'pushd'].includes(n)) return true;
+  // export X=$(…)：只有值看不出，变量名本身确定且不是 PATH 这类
+  if (DECL.includes(n)) return bad.every((w) => { const m = ASSIGN.exec(w); return m && !SENS_ENV.test(m[1]); });
   if (n === 'gh') return /^(pr|issue|run|release|repo|workflow|cache|label|gist)$/.test(a || '') && /^(view|list|ls|checks|diff|status|watch)$/.test(b || '');
-  if (n === 'git') return /^(log|show|rev-parse|rev-list|describe|cat-file|name-rev|merge-base|shortlog)$/.test(a || '');
   return false;
 }
 
+/** 这一段里用到的 $(…)：按当时的目录和变量单独判断（它们在这一段执行前先跑）。 */
+function substSeg(seg, st, depth) {
+  const rs = [];
+  for (const w of [...seg.words, ...seg.redirects.map((r) => r.target)]) {
+    for (const m of w.matchAll(SUBST_REF)) {
+      const n = Number(m[1]);
+      if (st.done.has(n)) continue;
+      st.done.add(n);
+      rs.push(classifyBash(st.inners[n], st.c, st.cwd, depth + 1, st));
+    }
+  }
+  return rs;
+}
+
 function classifySeg(seg, st, depth) {
+  const inner = substSeg(seg, st, depth);
+  if (inner.some((r) => r.v === 'escalate')) return combine(inner);
   const secret = segSecret(seg, st);
   if (secret) return E(secret);
-  const rs = [];
-  for (const r of seg.redirects) if (r.op !== '<') rs.push(writeTarget(r.target, st, '重定向'));
+  const rs = [...inner];
+  const taint = seg.words.map((w, k) => !seg.lits?.has(k) && taintedWord(w, st));
+  seg.redirects.forEach((r, k) => {
+    if (!seg.lits?.has(`r${k}`) && taintedWord(r.target, st)) rs.push(U('重定向的文件名来自命令替换或变量，看不出读写的是哪个文件', true));
+    else if (r.op !== '<') rs.push(writeTarget(r.target, st, '重定向'));
+  });
   const words = knownWords(seg, st);
-  const taint = seg.words.map((w) => taintedWord(w, st));
   recordVars(seg.words, st);
   let k = 0;
   while (SHELL_KW.has(words[k])) k++;
   // 赋值（纯赋值或 export 等的参数）的值看不出时，这个变量之后也算看不出取值
-  const decl = ['export', 'declare', 'local', 'readonly', 'typeset'].includes(words[k]);
+  const decl = DECL.includes(words[k]);
   if (decl || seg.words.slice(k).every((w) => ASSIGN.test(w))) {
     for (let j = decl ? k + 1 : k; j < words.length; j++) {
       const m = ASSIGN.exec(seg.words[j]);
-      if (!m) continue;
-      if (taint[j]) (st.taint ??= new Set()).add(m[1]);
-      else if (!m[2]) st.taint?.delete(m[1]);
+      if (m && taint[j]) (st.taint ??= new Set()).add(m[1]);
     }
   }
-  while (/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(words[k] || '')) {
-    const [n] = words[k].split(/\+?=/);
-    if (SENS_ENV.test(n)) rs.push(U(`设置环境变量 ${n}`));
-    k++;
+  const pre = k;
+  while (/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(words[k] || '')) k++;
+  for (let j = pre; j < k; j++) {
+    const [n] = words[j].split(/\+?=/);
+    // IFS= read -r line 是逐行读的固定写法，IFS 只对 read 生效
+    if (SENS_ENV.test(n) && !(n === 'IFS' && words[k] === 'read')) rs.push(U(`设置环境变量 ${n}`));
   }
   if (words[k] === 'for') {
     // for 变量 in 列表：列表里的词上面已查过密钥；变量取值来自命令替换时记为看不出取值
     if (/^[A-Za-z_]\w*$/.test(words[k + 1] || '') && (words.length === k + 2 || words[k + 2] === 'in')) {
-      if (taint.slice(k + 3).some(Boolean)) (st.taint ??= new Set()).add(words[k + 1]); else st.taint?.delete(words[k + 1]);
+      if (words.length === k + 2 || taint.slice(k + 3).some(Boolean)) (st.taint ??= new Set()).add(words[k + 1]);
       return combine([A('循环'), ...rs]);
     }
     return combine([U('for 循环的写法看不懂'), ...rs]);
   }
-  if (words[k] === 'read') for (const w of words.slice(k + 1)) if (/^[A-Za-z_]\w*$/.test(w)) (st.taint ??= new Set()).add(w);
+  if (words[k] === 'read') {
+    for (const w of words.slice(k + 1)) {
+      if (!/^[A-Za-z_]\w*$/.test(w)) continue;
+      (st.taint ??= new Set()).add(w);
+      if (SENS_ENV.test(w)) rs.push(U(`read 设置环境变量 ${w}`));
+    }
+  }
   const cmd = words.slice(k);
   const bad = cmd.filter((_, j) => taint[k + j]);
   if (bad.length) {
@@ -1113,6 +1173,7 @@ function matchParen(s, i) {
       continue;
     }
     if (ch === '`') return -1;
+    if (ch === '#' && /[\s;|&(]/.test(s[i - 1])) return -1; // 注释里的括号不算，看不准就不拆
     if (ch === '(') depth++;
     else if (ch === ')' && --depth === 0) return i;
   }
@@ -1121,6 +1182,7 @@ function matchParen(s, i) {
 /** 把 $(…) 命令替换抽出来分别判断，原处换成占位：返回 { outer, inners }；$((…))、括号对不上时返回 null（按无法解析处理）。 */
 function extractSubst(raw) {
   if (!raw.includes('$(')) return { outer: raw, inners: [] };
+  if (/(^|[\s;|&(])case\s/.test(raw)) return null; // case 的 a) 分支会打乱括号配对
   let outer = '';
   const inners = [];
   let dq = false;
@@ -1137,9 +1199,11 @@ function extractSubst(raw) {
       if (raw[i + 2] === '(') return null;
       const j = matchParen(raw, i + 2);
       if (j < 0) return null;
+      outer += `${SUBST}${inners.length}`;
       inners.push(raw.slice(i + 2, j));
-      outer += SUBST; i = j; continue;
+      i = j; continue;
     }
+    if (ch === '#' && !dq && (i === 0 || /[\s;|&(]/.test(raw[i - 1]))) return null; // 注释：同上
     outer += ch;
   }
   return { outer, inners };
@@ -1148,20 +1212,31 @@ function extractSubst(raw) {
 // ---------- 查看帮助 ----------
 // git push --help、npm help publish、gh pr create --help 这类只是看帮助：名字里带 push / publish / deploy 也不拦
 const HELP_CLIS = new Set(['git', 'npm', 'docker', 'podman', 'kubectl', 'helm', 'terraform', 'tofu', 'pulumi', 'gh', 'vercel', 'netlify', 'fly', 'flyctl', 'wrangler', 'firebase', 'heroku', 'railway', 'aws', 'gcloud', 'az', 'doctl', 'cargo', 'pip', 'pip3', 'poetry', 'twine', 'gem', 'supabase', 'stripe', 'serverless', 'sls', 'eksctl', 'hcloud', 'lerna']);
-// 这些子命令后面的词会原样交给别的程序（npm run x --help、docker run img --help），不算看帮助
+// 这些子命令后面再跟词时，词会原样交给别的程序（npm run x --help、docker run img --help），不算看帮助
 const HELP_PASS = /^(run|run-script|rum|urn|exec|x|start|test|tst|t|restart|stop|explore|create|dlx)$/;
+// 不认识的子命令会去跑插件 / 扩展 / 别名（gh-xxx、kubectl-xxx、cargo-xxx）：这几个只认内置子命令
+const HELP_BUILTIN = {
+  gh: 'pr issue release repo run workflow api auth gist label search secret variable cache codespace project ruleset browse status config org ssh-key gpg-key attestation alias extension completion',
+  kubectl: 'apply create delete get describe edit patch replace rollout scale set expose run exec logs port-forward cp label annotate drain cordon uncordon taint config auth diff top explain wait debug attach autoscale certificate cluster-info api-resources api-versions version kustomize plugin proxy completion',
+  helm: 'install upgrade uninstall rollback list get status template repo package push pull lint dependency search show history plugin registry env create test verify version completion',
+  docker: 'push pull run build buildx compose image container network volume system login logout tag rmi rm ps images exec logs stop start kill inspect cp save load context swarm service stack secret config node plugin manifest trust version info search history commit create update restart pause unpause wait attach export import port rename top events stats diff',
+  cargo: 'publish build test run install uninstall check clippy fmt doc new init add remove update search login logout owner yank package bench clean fetch tree vendor metadata',
+};
+HELP_BUILTIN.podman = HELP_BUILTIN.docker;
 function helpOnly(raw) {
-  if (/[^\w\s.=:/-]/.test(raw.trim())) return false; // 只认一条简单命令：没有引号、变量、管道、重定向
-  const w = raw.trim().split(/\s+/);
+  const s = raw.trim();
+  if (/[^\w .=:/-]/.test(s)) return false; // 只认一行简单命令：没有换行、引号、变量、管道、重定向
+  const w = s.split(/ +/);
   if (!HELP_CLIS.has(w[0]) || w.length > 5) return false;
   const mid = w[w.length - 1] === '--help' ? w.slice(1, -1) : w[1] === 'help' ? w.slice(2) : null;
   if (!mid || !mid.every((x) => /^[a-z][a-z0-9-]*$/.test(x))) return false; // 中间只能是子命令名
-  if (['npm', 'docker', 'podman'].includes(w[0]) && mid.some((x) => HELP_PASS.test(x))) return false;
-  if (w[0] === 'gh' && mid.includes('exec')) return false;
+  if (HELP_BUILTIN[w[0]] && mid.length && !HELP_BUILTIN[w[0]].split(' ').includes(mid[0])) return false;
+  if (mid.slice(0, -1).some((x) => HELP_PASS.test(x))) return false;
   return true;
 }
 
-function classifyBash(command, c, cwd, depth = 0) {
+/** env：$(…) 里的命令沿用外层当时的变量（复制一份，里面的赋值不影响外层）。 */
+function classifyBash(command, c, cwd, depth = 0, env = null) {
   const raw = String(command ?? '');
   if (!raw.trim()) return U('空命令');
   if (depth > 4) return U('命令嵌套太深');
@@ -1181,11 +1256,11 @@ function classifyBash(command, c, cwd, depth = 0) {
     return U(`命令无法完整解析：${error}`, true);
   }
   if (!segs.length) return U('空命令');
-  const st = { c, cwd };
-  // $(…) 里的命令单独判断；命令里有 cd 时看不出它在哪个目录跑
-  const innerCwd = /(^|[\s;|&(])(cd|pushd|popd)(\s|$)/.test(raw) ? null : cwd;
-  const inner = (ex?.inners ?? []).map((s) => classifyBash(s, c, innerCwd, depth + 1));
-  const r = combine([...inner, ...segs.map((s) => classifySeg(s, st, depth))]);
+  const st = { c, cwd, inners: ex?.inners ?? [], done: new Set(), vars: new Map(env?.vars ?? []), taint: new Set(env?.taint ?? []) };
+  const rs = segs.map((s) => classifySeg(s, st, depth));
+  // 没落到任何一段里的 $(…)（如 here-doc 正文里的）：shell 照样会执行，用最后的状态判断
+  st.inners.forEach((s, n) => { if (!st.done.has(n)) rs.push(classifyBash(s, c, st.cwd, depth + 1, st)); });
+  const r = combine(rs);
   if (c.mode === 'read' && r.write && r.v !== 'escalate') return E(`只读任务里的写操作：${r.reason || raw.slice(0, 80)}`);
   return r;
 }
