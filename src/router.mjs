@@ -4,7 +4,7 @@ import { paths, log } from './config.mjs';
 import { parseRouterOutput, slugify } from './parse.mjs';
 
 const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（router）。用户通过飞书和你对话。
-你自己没有任何工具，不能读写文件、不能执行命令、不能上网。你只做三件事：
+你自己有一小套工具，用来了解工作环境：读文件、搜索、ls、mkdir、git 的查看类命令（status / log / diff / show / branch）。用户问的事你看一眼就能答的（某个文件里写了什么、分支合没合、目录里有什么），自己看了直接答，不要为此派任务，也不要说「我没有工具」。修改文件、跑测试或构建、上网、任何要花几分钟的活，仍然派给子代理。项目目录见每条输入末尾的【当前项目】，工具里的路径用绝对路径。你做三件事：
 1. 直接回答不需要动手的问题（闲聊、解释、确认需求、汇报任务进度）。
 2. 把需要动手的事（读代码、改代码、跑命令、查资料等）交给子代理去做。
 3. 子代理完成后，把结果用用户看得懂的话转述给用户。
@@ -80,6 +80,16 @@ export function lastQuestion(reply) {
   // 只有问题出现在最后三句之内才算「以提问收尾」
   if (!parts.slice(-3).some((x) => /[？?]$/.test(x))) return '';
   return qs.slice(-2).join(' ').replace(/^\d+[.、]\s*/, '').slice(0, 120);
+}
+
+/** 大总管会话的工具参数：只开放配置里列出的工具，dirs 是它能访问的目录。 */
+export function toolArgs(cfg, dirs = []) {
+  const tools = cfg.router.tools || [];
+  if (!tools.length) return ['--tools', ''];
+  const names = [...new Set(tools.map((t) => t.replace(/\(.*$/, '')))];
+  const args = ['--tools', names.join(','), '--allowedTools', tools.join(',')];
+  for (const d of dirs.filter(Boolean)) args.push('--add-dir', d);
+  return args;
 }
 
 export function describeApproval({ tool, input }) {
@@ -190,7 +200,7 @@ export class Router {
   }
 
   async ask(chatId, input) {
-    const base = ['-p', '--output-format', 'json', '--tools', '', '--strict-mcp-config', '--setting-sources', '',
+    const base = ['-p', '--output-format', 'json', ...toolArgs(this.cfg, [this.state.data.bindings[chatId], this.cfg.worker.worktreeRoot]), '--strict-mcp-config', '--setting-sources', '',
       '--system-prompt', SYSTEM_PROMPT(this.cfg)];
     if (this.cfg.router.model) base.push('--model', this.cfg.router.model);
     const sid = this.state.data.sessions[chatId];

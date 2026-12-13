@@ -48,6 +48,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   workers.listen();
   router = new Router(cfg, state, workers, send);
   const lobby = new Lobby(cfg, state, workers, transport);
+  lobby.onNeed = (groupId, senderId, need) => { router.enqueue(groupId, `[用户消息]\n${need}`, { senderId }).catch((e) => log('hand-off error', e.message)); };
   // Pin / 取消 Pin；权限不够时在群里说一次，之后不再尝试
   let pinOff = false;
   router.pinner = async (chatId, messageId, on) => {

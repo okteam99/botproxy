@@ -27,6 +27,8 @@ export const DEFAULT_CONFIG = {
   router: {
     model: '', // 空 = claude 默认模型
     timeoutSec: 180,
+    // 大总管自己能用的工具：看目录和文件、查 git 状态、建目录。改代码、跑命令这类活仍然派任务。空数组 = 不给工具
+    tools: ['Read', 'Glob', 'Grep', 'Bash(ls:*)', 'Bash(mkdir:*)', 'Bash(git status:*)', 'Bash(git log:*)', 'Bash(git diff:*)', 'Bash(git show:*)', 'Bash(git branch:*)', 'Bash(git worktree list:*)'],
   },
   worker: {
     // 任务的工作目录必须在这个目录之下

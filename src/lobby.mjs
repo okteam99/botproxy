@@ -5,25 +5,28 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { log } from './config.mjs';
-import { runClaude } from './router.mjs';
+import { runClaude, toolArgs } from './router.mjs';
 import { git } from './worktree.mjs';
 
 const LOBBY_PROMPT = (cfg) => `你是用户的飞书 bot 的前台。这是用户和 bot 的私聊。
-私聊里不处理任何具体工作：所有工作都在「项目群」里进行，一个项目一个群。你在这里只做三件事：
-1. 用户来了先告诉他：干活请到项目群里；问他想处理哪个项目，请他给出本机目录（在 ${cfg.worker.workspaceRoot} 之下）或 GitHub 仓库地址。
-2. 用户给出项目后输出 <open target="目录或仓库地址"/>，系统会找到或新建这个项目的群并把结果告诉用户。
+私聊里你是大总管：闲聊、问环境里的情况（有哪些项目、某个目录里有什么、某个项目在哪个分支）你自己看了直接答。一旦识别出用户说的是一件要动手的活——新需求、改 bug、调研、写东西——就按项目处理：这类活都在「项目群」里做，一个项目一个群。能从话里确定是哪个项目就直接开群并把需求带过去；确定不了才问他是哪个项目。具体做三件事：
+1. 用户说要干活但没说清项目时：问他想处理哪个项目，请他给出本机目录（在 ${cfg.worker.workspaceRoot} 之下）或 GitHub 仓库地址。
+2. 用户给出项目后输出 <open target="目录或仓库地址"/>，系统会找到或新建这个项目的群并把结果告诉用户。用户要一个全新的项目（「单独建一个 logo 设计的目录」）时，起一个英文短名，输出 <open target="logo-design" create="1"/>，系统会在 ${cfg.worker.workspaceRoot} 下建好这个目录再开群。
 3. 回答「我有哪些项目 / 现在都在跑什么」这类总览问题，按每条输入末尾的【项目群】【本机目录】如实回答。
 
 你的输出只能由这两种标签组成，标签之外的文字会被丢弃：
 <reply>发给用户的话。纯文本，简短，用用户使用的语言。</reply>
 <open target="/workspace/kiln"/>
+<open target="logo-design" create="1" need="设计一个拟人化的 logo"/>
 
 规则：
+- 用户已经说了要做什么时，把他的需求原话写进 need 属性，系统会在群开好后自动把它交给项目群处理，用户不用再说一遍。没说要做什么就不带 need。
+- 建目录、克隆仓库、建群都由系统在你输出 <open> 后完成，所以不要说「我没法创建目录」「请你先在本机建好」这类话；用户要新项目就直接带 create="1"。
 - 用户只说了项目名（如「kiln」）而【本机目录】里有同名目录，就用那个目录的绝对路径；有多个可能或一个都对不上时，列出候选让用户选，不要猜。
 - 用户给的是仓库地址（https://github.com/owner/repo、git@github.com:owner/repo.git、owner/repo 形式）时，target 原样写仓库地址；owner/repo 形式补成 https://github.com/owner/repo。
-- 用户在私聊里直接提需求（「帮我改一下 X」）时不要接活：告诉他这要到项目群里做，并问是哪个项目；如果从话里能确定项目，直接 <open> 并提醒他到群里把需求再说一遍。
+- 用户在私聊里直接提需求（「帮我改一下 X」）时不要接活：告诉他这要到项目群里做，并问是哪个项目；如果从话里能确定项目，直接 <open>（带 need）并告诉他到群里看结果，不用提醒他把需求再说一遍。
 - 输出 <open> 时不用自己编造「群已建好」之类的话，系统会补上实际结果。
-- 你没有任何工具，不能读文件、执行命令。`;
+- 你有一小套工具用来了解工作环境：读文件、搜索、ls、mkdir、git 的查看类命令，可访问 ${cfg.worker.workspaceRoot}。用户问「某个目录里有什么」「那个项目现在在哪个分支」这类问题时自己看了直接答，不要说「我没有工具」。修改文件、跑命令这类具体工作仍然到项目群里做。`;
 
 /** 认得出的 git 地址返回 { url, name }，否则 null。 */
 export function parseGitUrl(target) {
@@ -97,7 +100,7 @@ export class Lobby {
 
   async ask(chatId, input) {
     const key = `lobby:${chatId}`;
-    const base = ['-p', '--output-format', 'json', '--tools', '', '--strict-mcp-config', '--setting-sources', '',
+    const base = ['-p', '--output-format', 'json', ...toolArgs(this.cfg, [this.cfg.worker.workspaceRoot]), '--strict-mcp-config', '--setting-sources', '',
       '--system-prompt', LOBBY_PROMPT(this.cfg)];
     if (this.cfg.router.model) base.push('--model', this.cfg.router.model);
     const sid = this.state.data.sessions[key];
@@ -119,19 +122,37 @@ export class Lobby {
     let raw;
     try { raw = await this.ask(chatId, input); } catch (e) { return send(`出错了：${e.message}`); }
     const replies = [...raw.matchAll(/<reply>([\s\S]*?)<\/reply>/g)].map((m) => m[1].trim()).filter(Boolean);
-    const targets = [...raw.matchAll(/<open\b[^>]*\btarget\s*=\s*"([^"]+)"[^>]*\/?>/g)].map((m) => m[1]);
+    const attr = (tag, name) => (tag.match(new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"`)) || [])[1];
+    const targets = [...raw.matchAll(/<open\b[^>]*\/?>/g)].map((m) => ({ target: attr(m[0], 'target'), create: Boolean(attr(m[0], 'create')), need: attr(m[0], 'need') })).filter((x) => x.target);
     if (!replies.length && !targets.length && raw.trim()) replies.push(raw.trim());
     if (replies.length) await send(replies.join('\n\n'));
-    for (const target of targets) {
-      try { await send(await this.open(chatId, senderId, target)); } catch (e) { await send(`没能打开「${target}」：${e.message}`); }
+    for (const { target, create, need } of targets) {
+      try { await send(await this.open(chatId, senderId, target, { create, need })); } catch (e) { await send(`没能打开「${target}」：${e.message}`); }
     }
   }
 
   /** 把 target（目录或 git 地址）落成本机目录；需要时克隆。 */
-  async resolveProject(lobbyChat, target) {
-    const repo = parseGitUrl(target);
+  async resolveProject(lobbyChat, target, create = false) {
+    const repo = create ? null : parseGitUrl(target);
     if (!repo) {
       const t = target.trim();
+      if (create) {
+        // 新项目：只允许直接建在工作区根目录下，名字只含字母数字和 . _ -
+        const root = path.resolve(this.cfg.worker.workspaceRoot);
+        const name = path.basename(t);
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) || path.resolve(root, t) !== path.join(root, name)) throw new Error(`新项目的目录名只能是 ${root} 下的一级目录，由字母、数字和 . _ - 组成`);
+        const dest = path.join(root, name);
+        if (!fs.existsSync(dest)) {
+          fs.mkdirSync(dest);
+          // 建成 git 仓库并放一个空的初始提交，之后的写任务才能各自在独立分支上做
+          try {
+            git(dest, 'init', '-q');
+            git(dest, '-c', 'user.name=botproxy', '-c', 'user.email=botproxy@localhost', 'commit', '-q', '--allow-empty', '-m', 'init');
+          } catch (e) { log(`git init failed in ${dest}:`, e.message); }
+          log(`created project dir ${dest}`);
+        }
+        return dest;
+      }
       return this.workers.resolveCwd(path.isAbsolute(t) ? t : path.join(this.cfg.worker.workspaceRoot, t));
     }
     const dest = path.join(path.resolve(this.cfg.worker.workspaceRoot), repo.name);
@@ -150,12 +171,19 @@ export class Lobby {
     try { await this.transport.shareChat(lobbyChat, groupId); } catch (e) { log('shareChat failed:', e?.response?.data?.msg || e.message); }
   }
 
-  async open(lobbyChat, senderId, target) {
-    const project = await this.resolveProject(lobbyChat, target);
+  async open(lobbyChat, senderId, target, { create = false, need = '' } = {}) {
+    const project = await this.resolveProject(lobbyChat, target, create);
+    // 用户在私聊里已经说了要做什么：群开好后直接交给项目群，不用他再说一遍
+    const handOff = async (groupId) => {
+      if (!need || !this.onNeed) return '';
+      await this.transport.send(groupId, `（从私聊带过来的需求）${need}`);
+      this.onNeed(groupId, senderId, need);
+      return '你刚才说的需求我已经带进群里开始处理了。';
+    };
     const existing = this.groupsOf(senderId).find((g) => g.project === project);
     if (existing) {
       await this.share(lobbyChat, existing.chatId);
-      return `这个项目已经有群了：「${existing.name}」，点上面的群名片过去继续。`;
+      return `这个项目已经有群了：「${existing.name}」，点上面的群名片过去继续。${await handOff(existing.chatId)}`;
     }
     const name = `${path.basename(project)} · bot`;
     let groupId;
@@ -177,6 +205,7 @@ export class Lobby {
       : '在这里 @我 说要做什么（应用开通「获取群组中所有消息」权限并发布后，就可以不用 @）。';
     await this.transport.send(groupId, `本群已绑定项目：${project}\n${how}/status 看任务，/cancel <任务号> 取消。`);
     await this.share(lobbyChat, groupId);
-    return `已建群「${name}」并绑定 ${project}。点上面的群名片进群，在群里说要做什么。`;
+    const handed = await handOff(groupId);
+    return `已建群「${name}」并绑定 ${project}。点上面的群名片进群，${handed || '在群里说要做什么。'}`;
   }
 }
