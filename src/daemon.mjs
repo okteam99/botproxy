@@ -3,13 +3,13 @@ import { spawn } from 'node:child_process';
 import { loadConfig, State, log } from './config.mjs';
 import { Workers } from './workers.mjs';
 import { Router } from './router.mjs';
-import { UsageMeter } from './usage.mjs';
 import { Lobby, groupName } from './lobby.mjs';
 import { buildDigest, shouldPost } from './digest.mjs';
 import { runClaude, features } from './router.mjs';
 import { describeApproval } from './router.mjs';
 import { ApprovalGate } from './approval.mjs';
 import { DIGEST_PROMPT } from './observer.mjs';
+import { clipNote } from './parse.mjs';
 
 /** 把传输层（飞书 / 本地终端）、router、子任务接在一起。 */
 export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}) {
@@ -20,13 +20,13 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     if (!opts?.replyTo || !r?.threadId) return;
     const th = ((state.data.threads ||= {})[opts.replyTo] ||= { n: 0 });
     th.threadId = r.threadId;
-    th.n += 1;
+    th.n += r.parts || 1; // 长消息拆成几条发的，按条数算
     th.pos = r.threadPos ?? th.n;
   };
   // 主聊天流里最近说过的话（给判断要不要发概况用）
   const remember = (chatId, who, text, id) => {
     const list = ((state.data.sent ||= {})[chatId] ||= []);
-    list.push({ at: Date.now(), who, text: String(text).slice(0, 300), ...(id ? { id } : {}) });
+    list.push({ at: Date.now(), who, text: clipNote(text, 800), ...(id ? { id } : {}) });
     if (list.length > 12) list.splice(0, list.length - 12);
   };
   // 用户撤回（text 为空）或改了一条消息：最近说过的话里跟着去掉 / 换成新内容（会话摘要、概况判断会读这些）
@@ -34,7 +34,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     for (const list of Object.values(state.data.sent || {})) {
       const i = list.findIndex((m) => m.id === id);
       if (i < 0) continue;
-      if (text) list[i].text = String(text).slice(0, 300); else list.splice(i, 1);
+      if (text) list[i].text = clipNote(text, 800); else list.splice(i, 1);
       state.save();
       return;
     }
@@ -64,8 +64,6 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     (lookup, r) => { lastActivity = Date.now(); return router.lookupDone(lookup, r); });
   workers.listen();
   router = new Router(cfg, state, workers, send);
-  // 周额度：router 组装输入时按需取（不设定时器），跨过阈值提醒 owner
-  router.usage = new UsageMeter({ cfg: cfg.usage, state, log });
   // 确认处理层：子任务的确认请求先在这里按规则和小模型处理，只有要用户拍板的才进 router 的队列
   workers.gate = new ApprovalGate({
     cfg: { judge: true, model: 'haiku', timeoutSec: 30, allowRmRfInWorktree: false, ...(cfg.worker.approval || {}) },
@@ -150,7 +148,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     noteThread(opts, await transport.sendPost(chatId, d.title, rows, opts));
     lastSaid[chatId] = Date.now();
     Object.assign((state.data.digests[chatId] ||= {}), { hash: d.hash, at: Date.now(), posted: Date.now(), running: d.running });
-    remember(chatId, 'bot', `（任务概况）${lead ? lead + ' ' : ''}${d.text.split('\n').slice(1).join(' ')}`.slice(0, 300));
+    remember(chatId, 'bot', `（任务概况）${lead ? lead + ' ' : ''}${d.text.split('\n').slice(1).join(' ')}`);
     state.save();
   };
   // 要不要主动发概况由一个便宜的模型判断：每隔几分钟看一眼当前情况和群里最近说过的话，

@@ -113,7 +113,6 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
 - 回复提前发：router 的输出边生成边解析，每个 `<reply>` 写完就发，其余标签等这一轮结束再执行（`router.streamReplies: false` 退回整轮结束后一起发）。
 - 绑定了项目的群里，开通 `im:message.group_msg` 后不用 @ bot；没开通时飞书只把 @ bot 的消息送过来，不 @ 就没有反应。没绑定项目的群里只响应 @。群内指令：`/status`、`/bind <目录>`、`/unbind`、`/new`、`/cancel <任务号>`、`/close <任务号> [force]`（确认关闭任务）、`/clean <任务号> [force]`、`/approvals <任务号>`（看任务期间放行了哪些操作，按规则放行 / 小模型放行 / 你同意的分开标）。
 - 子任务预先放行的操作在配置的 `worker.claudeArgs` / `worker.codexArgs` 里，工作目录限制在 `worker.workspaceRoot` 之下。`claudeArgs` 里的 `--model` 只在 `worker.models` 对应的一类为空时才起作用。用户要求放宽时改这里并 `restart`，改之前说明影响：这个 bot 能在本机执行命令。
-- 周额度：router 每轮的输入末尾带一行【周额度】（如「全部模型已用 27%，Fable 已用 49%，12-20 02:00 重置；额外用量未开启（3 分钟前的数据）」），用户问额度时按它回答并说明数据多旧，没有这一行就说读不到；咨询群里不带。数据来自 `claude -p "/usage"`（claude 的本地命令，不调模型、不花额度，约 1 秒），取不到时退回 claude 自己缓存在 `~/.claude.json` 里的那份并标明多旧。不设定时器：只在有对话时看一眼，数据超过 `usage.refreshMin` 分钟就在后台刷新一次供下一轮用，不拖慢当前这一轮。某项额度跨过 75% / 90% 时在当时说话的群里 @ owner 提醒一次（每个重置周期每个阈值一次，记录在 state.json 里，重启不重复）。任务、后台查询、router 自己撞到额度上限时，失败信息里会写明是哪种额度、几点重置。
 - 自动升级可在配置里关：`autoUpdate.enabled: false`。它会自动运行仓库远端的最新代码，所以能向那个仓库推送的人就能控制这台机器上的 bot。
 - 不连飞书的本地验证：`chat`（终端里用「@私聊 文字」「@g1 文字」切换会话）。
 
@@ -163,14 +162,3 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
 | `worker.maxQueued` | `50` | 排队最多几个（所有项目合计）；排满后新任务不启动，告诉 router |
 
 - 旧版本 `init` 生成的配置文件里写着当时的缺省值（`maxConcurrent: 6`、`maxPerProject: 3`），配置文件里的值优先，新缺省值对它不生效。用户想用新的上限时，把这两项改成新值或从配置文件里删掉，再 `restart`（改之前告诉用户：同时跑的任务多了，机器负载和花费都会跟着涨）。
-
-## 周额度的配置（`~/.config/botproxy/config.json`，改完 `restart`）
-
-| 配置项 | 缺省 | 作用 |
-| --- | --- | --- |
-| `usage.refreshMin` | `5` | 内存里的额度数据超过这么多分钟，下一次有对话时在后台刷新。`0` = 关掉整个功能（不取数、不带那一行、不提醒） |
-| `usage.alertAt` | `[75, 90]` | 跨过这些百分比时提醒 owner；`[]` = 不提醒 |
-| `usage.timeoutSec` | `30` | 单次 `/usage` 最长等多久，超时就退回读 claude 的缓存 |
-| `usage.timeZone` | `""` | 显示时间用的时区（如 `"Asia/Shanghai"`），空 = 本机时区。本机是 UTC 而用户在国内时建议填上 |
-
-- `/usage` 返回的 `usage_report` 是 claude 的实验性字段，claude 升级后可能变；解析不到时那一行会带「来自 claude 的本地缓存」或干脆没有，不影响 bot 其他功能。用户说额度那一行不见了或一直很旧时，先手动跑一次 `claude -p "/usage" --output-format stream-json --verbose` 看输出里还有没有 `usage_report.rate_limits.limits`。

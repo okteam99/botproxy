@@ -7,7 +7,6 @@ import fs from 'node:fs';
 import { parseRouterOutput, slugify, replyStreamer, topLevel } from './parse.mjs';
 import { rulesBlock, applyMemory, MEMORY_PROMPT } from './memory.mjs';
 import { runClaudeStream, ClaudeSession, supportsSnapshotFlag } from './claude-proc.mjs';
-import { usageEnabled } from './usage.mjs';
 import { mergeBranch } from './merge.mjs';
 import { PROGRESS_PROMPT, progressInput, parseProgress } from './observer.mjs';
 import { isOpen, isActive, closeBlockers, isCloseQuestion } from './close.mjs';
@@ -97,7 +96,6 @@ ${MODEL_RULE(cfg)}
 - 要在某个已结束的任务基础上继续（追问、接着改），用 <task resume="fix-login-crash" title="…">后续指令</task>，它会接上那个子代理的会话，不需要 cwd。
 - 派任务的同时一定带一条 <reply> 告诉用户派了什么。互不相关的事可以一次派多个任务。
 - 任务在后台运行，你不用等。每条输入末尾的【任务状态】是当前事实，运行中的任务会列出最近执行的几步；用户问进度就按它回答，不要编造。
-${usageEnabled(cfg) ? '- 额度：每条输入末尾的【周额度】是 owner 的 Claude 订阅这一周各项额度已用的比例和重置时间，括号里写着数据是多久前取的。用户问额度、还能用多少时按这一行回答，并说明数据有多旧；这一行缺失时照实说现在读不到额度，不要编造或估算。' : '- 额度：读取 Claude 订阅额度的功能没有开启（配置 usage.refreshMin 为 0），用户问起就照实说读不到。'}
 - 排队：同时运行的任务有上限（同一项目 ${cfg.worker.maxPerProject} 个，所有项目合计 ${cfg.worker.maxConcurrent} 个）。超过时新派的任务进入排队：【任务状态】里标「queued·排队中」和前面还有几个，系统会在群里发「⏳ … 排队中」，有名额时按先后顺序自动启动并在它的话题里说一声。排队中的任务已经派出去了，不要重复派；用户问起就照实说在排队、前面还有几个，不要说已经在做；用户不要了就输出 <cancel id="…"/>。
 - 以「[任务没有启动 …]」开头的输入不是用户说的，是系统告诉你刚派的（或排队中的）任务没有启动成功：这件事一点都没做。用 <reply> 照实告诉用户哪个任务没启动、原因是什么，以及接下来可以怎么办（比如等前面的任务结束再派、调整后重派），问他要不要重派；不要说任务在进行。这一轮不许派 <task>。
 - 后台查询：<lookup> 派出一个只读的查询小兵（能读文件、看图片、搜索代码、上网查资料、执行查看类命令，不能改任何东西），它在后台跑，你这一轮立刻结束，不用等它。它不是任务：没有任务号、不开话题；互不相关的几件事可以一次派多个。小兵看不到这段对话，指令必须自带全部背景（哪个项目、相关的文件或关键词、用户原话里的要点）和「查完汇报什么」。cwd 缺省是【当前项目】，没有绑定项目时必须写，且必须在 ${cfg.worker.workspaceRoot} 之下。派出去的同时带一条简短的 <reply> 告诉用户在查（比如「我查一下」）。每条输入末尾的【后台查询】列着正在跑的查询，同一件事不要重复派。
@@ -287,7 +285,6 @@ export class Router {
     this.merging = new Map(); // 合并号 -> 正在进行的合并
     this.mergeBranch = mergeBranch; // 测试里可以换成假的
     this.runSmall = runSmall;
-    this.usage = null; // 周额度（UsageMeter，由 daemon 接上；没接就不带【周额度】那一行）
     this.holds = new Map(); // `${chatId}\n${senderId}` -> 先等一等的用户消息 { key, chatId, entries, first, timer }
     this.releasing = new Set(); // 等完了、正在核对撤回 / 编辑的那几批
     this.peek = null; // async (msgId) => 消息现在的状态 { deleted, updated, text }（由 daemon 接上；没接就不核对）
@@ -655,40 +652,12 @@ export class Router {
       dirs += `\n\n【分工】你没有任何工具，只负责和用户交互、编排。以前的对话里你如果自己读过文件、执行过命令、合并过分支，那是旧的做法，现在不成立：要查的一律 <lookup>，要改的一律 <task>${f.merge ? '，合并一律 <merge>' : ''}。`;
     }
     return `\n\n【当前项目】${bound || '（未绑定）'}${dirs}\n\n【任务状态】\n${list.length ? list.map(fmt).join('\n') : '（没有任务）'}`
-      + this.usageBlock(chatId)
       + (looks.length ? `\n\n【后台查询】（正在查，结果出来会以「[查询结果 …]」交给你；同一件事不要重复派）\n${looks.join('\n')}` : '')
       + (pend.length ? `\n\n【待确认】\n${pend.join('\n')}` : '')
       + '\n\n（提醒：先输出 <reply> 再输出别的标签；每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>；待关闭的任务不要自己关，用户同意后才输出 <close>。）';
   }
 
   isConsult(chatId) { return Boolean((this.state.data.consults || {})[chatId]); }
-
-  /**
-   * 【周额度】一行。只看内存里的数据，旧了由 UsageMeter 在后台刷新（这一轮不等）。
-   * 咨询群里不带：额度是 owner 的私事，群里还有提问人。顺手把攒着的额度提醒发出去。
-   */
-  usageBlock(chatId) {
-    const u = this.usage;
-    if (!u?.enabled || this.isConsult(chatId)) return '';
-    try {
-      u.onAlerts ||= (cid) => this.flushUsageAlerts(cid);
-      this.flushUsageAlerts(chatId);
-      const line = u.line(chatId);
-      return line ? `\n\n${line}` : '';
-    } catch (e) { log('usage line failed:', e.message); return ''; }
-  }
-
-  /** 把待发的额度提醒发到这个群并 @ owner（咨询群不发，留到下次）；发送失败放回去。 */
-  flushUsageAlerts(chatId) {
-    const u = this.usage;
-    if (!u || this.isConsult(chatId)) return;
-    const list = u.takeAlerts();
-    if (!list.length) return;
-    const owner = this.cfg.feishu?.allowedOpenIds?.[0];
-    Promise.resolve()
-      .then(() => this.send(chatId, list.join('\n'), owner ? { mention: owner } : {}))
-      .catch((e) => { log('usage alert failed:', e.message); u.putBack(list); });
-  }
 
   /**
    * 这个群的 router 进程参数（不含会话）和它的指纹。指纹变了（提示词更新、绑定的项目或它的 CLAUDE.md 变了、
@@ -1231,13 +1200,16 @@ export class Router {
         // 续接的任务留在原来的话题里
         task.anchor = prevAnchor;
         await this.send(chatId, `${queued ? `⏳ ${task.id} 排队中` : `▶ ${task.id} 已开始`}（接着 ${t.resume}${task.model ? `，${task.model}` : ''}）：${task.title}${fresh}${wait}`, { replyTo: prevAnchor });
+        // 这次续接的新指令也完整发在话题里（太长时由发送那一层按单条上限拆成几条）
+        if (String(t.prompt || '').trim()) await this.send(chatId, `这次交给子代理的指令：\n${t.prompt}`, { replyTo: prevAnchor });
       } else {
         // 新任务：在主聊天流发一条消息，它就是这个任务的话题，之后的进度、确认、结果都回在它下面
         const id = await this.send(chatId, `${queued ? '⏳' : '▶'} ${task.id} ${task.title}（${where}）${fresh}${wait}\n进度和结果在这条消息的话题里。`);
         if (id) {
           task.anchor = id;
-          // 先在话题里放一条，话题就建好了（概况里的链接才点得进去），也让用户看到交给子代理的是什么
-          await this.send(chatId, `交给子代理的指令：\n${t.prompt.slice(0, 800)}${t.prompt.length > 800 ? '…' : ''}`, { replyTo: id });
+          // 先在话题里放一条，话题就建好了（概况里的链接才点得进去），也让用户看到交给子代理的是什么。
+          // 完整发出，不截断；超过单条消息上限时由发送那一层（transport.send → chunkText）拆成几条依次发
+          await this.send(chatId, `交给子代理的指令：\n${t.prompt}`, { replyTo: id });
         }
       }
       if (task.anchor) (this.state.data.anchors ||= {})[task.anchor] = task.id;
