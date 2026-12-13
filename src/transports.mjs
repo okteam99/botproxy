@@ -46,6 +46,7 @@ export function consoleTransport() {
       if (opts.mention) lastMention = id;
       return { id, threadId: opts.replyTo && !opts.quote ? `omt_${opts.replyTo}` : undefined };
     },
+    async history() { return [{ who: '小王', text: '线上 add 接口算出来不对，1+2 返回 -1', at: Date.now() - 600_000, id: 'h1' }, { who: '小王', text: '是 botproxy-smoke 那个项目', at: Date.now() - 540_000, id: 'h2' }]; },
     async sendImage(chatId, file, opts = {}) { console.log(`\n🤖 [${chatId}${opts.replyTo ? ` ↳话题 ${opts.replyTo}` : ''}] 〔图片：${file}〕\n`); return { id: `m${++msgSeq}` }; },
     async renameGroup(chatId, name) { console.log(`\n（群 ${chatId} 改名为「${name}」）\n`); },
     async pin(messageId, on) { console.log(`\n（${on ? '📌 Pin' : '取消 Pin'} ${messageId}）\n`); },
@@ -63,6 +64,19 @@ export function consoleTransport() {
       return id;
     },
   };
+}
+
+/** 卡片等认不出结构的消息：把里面所有的文字段拼出来。 */
+function looseText(node, out = []) {
+  if (typeof node === 'string') { if (node.trim()) out.push(node.trim()); }
+  else if (Array.isArray(node)) node.forEach((x) => looseText(x, out));
+  else if (node && typeof node === 'object') {
+    for (const [k, v] of Object.entries(node)) {
+      if (typeof v === 'string') { if (['text', 'content', 'title', 'href', 'url'].includes(k) && v.trim()) out.push(v.trim()); }
+      else looseText(v, out);
+    }
+  }
+  return out;
 }
 
 /** 取出文字和附件。返回 { text, files: [{ type: 'image' | 'file', key, name }] }；认不出的消息类型返回 null。 */
@@ -156,7 +170,31 @@ export async function feishuTransport(cfg) {
               }
             }
             text = text.trim();
+            // 这条消息是「回复 / 引用」另一条消息：把被引用的内容取回来，「看这个」才知道看的是什么
+            let quoted;
+            if (message.parent_id) {
+              try {
+                const res = await client.im.v1.message.get({ path: { message_id: message.parent_id } });
+                const item = res?.data?.items?.[0];
+                if (item && item.sender?.sender_type !== 'app') {
+                  const got2 = extractContent({ message_type: item.msg_type, content: item.body?.content });
+                  let q = got2 ? got2.text : '';
+                  if (!q) { try { q = looseText(JSON.parse(item.body?.content || '{}')).join('\n'); } catch { /* 不是 JSON */ } }
+                  for (const [i, f] of (got2?.files || []).entries()) {
+                    try {
+                      fs.mkdirSync(FILES_DIR, { recursive: true });
+                      let dest = path.join(FILES_DIR, `${message.parent_id}-${i}`);
+                      const r = await client.im.v1.messageResource.get({ path: { message_id: message.parent_id, file_key: f.key }, params: { type: f.type } });
+                      await r.writeFile(dest);
+                      q += `\n[图片 / 文件：${withExt(dest)}]`;
+                    } catch (e) { log('download quoted attachment failed:', e?.response?.data?.msg || e.message); }
+                  }
+                  quoted = q.trim().slice(0, 6000) || undefined;
+                }
+              } catch (e) { log('fetch quoted message failed:', e?.response?.data?.msg || e.message); }
+            }
             onMessage({
+            quoted,
             chatId: message.chat_id,
             chatType: isGroup ? 'group' : 'p2p',
             mentioned,
@@ -225,6 +263,24 @@ export async function feishuTransport(cfg) {
       return this.send(chatId, `${title}\n${rows.map((row) => row.map((x) => x.text).join('')).join('\n')}`, opts);
     },
     /** Pin / 取消 Pin一条消息。需要应用有 Pin 消息的权限。 */
+    /** 群里最近的 n 条消息（旧 → 新）：[{ who, text, at, id }]。群消息历史需要「获取群组中所有消息」权限。 */
+    async history(chatId, n = 30) {
+      const res = await client.im.v1.message.list({ params: { container_id_type: 'chat', container_id: chatId, sort_type: 'ByCreateTimeDesc', page_size: Math.min(50, n) } });
+      const out = [];
+      for (const item of res?.data?.items || []) {
+        if (item.deleted) continue;
+        let text = '';
+        const got = extractContent({ message_type: item.msg_type, content: item.body?.content });
+        if (got) text = got.text + (got.files.length ? ` 〔${got.files.length} 个图片或文件〕` : '');
+        else { try { text = looseText(JSON.parse(item.body?.content || '{}')).join(' '); } catch { /* 不是 JSON */ } }
+        text = text.replace(/@_user_\d+/g, '').trim();
+        if (!text) continue;
+        const isBot = item.sender?.sender_type === 'app';
+        const who = isBot ? 'bot' : (await this.userName(chatId, item.sender?.id).catch(() => '')) || '群成员';
+        out.push({ who, text: text.slice(0, 400), at: Number(item.create_time), id: item.message_id });
+      }
+      return out.reverse();
+    },
     /** 发一张本机的图片。需要应用有上传图片的权限（im:resource）。 */
     async sendImage(chatId, file, opts = {}) {
       let key;

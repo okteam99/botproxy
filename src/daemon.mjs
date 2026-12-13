@@ -179,7 +179,13 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     let c = state.data.consults[chatId];
     if (chatType === 'group') {
       // 干活群和别的群里，owner 以外的人说话一律不理；咨询群里只认它的提问人
-      if (!c || c.guest !== senderId) { log(`ignored message from ${senderId} in ${chatId}`); return; }
+      if (!c || (!c.open && c.guest !== senderId)) { log(`ignored message from ${senderId} in ${chatId}`); return; }
+      if (c.open) {
+        // owner 用过 bot 的普通群：群里其他人也可以问（只读）
+        const name = (transport.userName && await transport.userName(chatId, senderId).catch(() => '')) || '群成员';
+        await router.enqueue(chatId, `[提问人 ${name}说]\n${text}`, { senderId, guest: true });
+        return;
+      }
     } else {
       const found = Object.entries(state.data.consults).find(([, x]) => x.guest === senderId && !x.declined);
       if (found) [groupId, c] = found;
@@ -244,7 +250,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   // 表情的含义：明确表示同意 / 不同意的直接翻成话，其余把表情名交给 router 自己理解
   const YES = new Set(['OK', 'THUMBSUP', 'DONE', 'Yes', 'LGTM', 'JIAYI', 'CheckMark', 'Get', 'OnIt', 'MUSCLE', 'APPLAUSE', 'SALUTE']);
   const NO = new Set(['No', 'ThumbsDown', 'CrossMark', 'ERROR']);
-  const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned, rootId, parentId, messageId, inThread, threadTask, replyToNotice, reaction }) => {
+  const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned, rootId, parentId, messageId, inThread, threadTask, replyToNotice, reaction, quoted }) => {
     try {
       if (reaction) {
         // 只认点在「@ 他的通知」或任务起始消息上的表情，等于对那个任务回了一句话
@@ -267,7 +273,8 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       if (chatType === 'group' && !mentioned) {
         // 没 @ 的群消息只有应用开通了「获取群组中所有消息」才会送到。
         // 绑定了项目的群里每句话都算对 bot 说的；别的群里不 @ 就不理。
-        if (!state.data.bindings[chatId] && !(state.data.consults || {})[chatId]) return;
+        const cg = (state.data.consults || {})[chatId];
+        if (!state.data.bindings[chatId] && !(cg && !cg.adhoc)) return; // 普通群（含临时咨询群）里不 @ 不理
         if (!state.data.groupMsgOk) { state.data.groupMsgOk = true; state.save(); }
       }
       // 大总管只有一个 owner（allowedOpenIds 的第一个）。别人只能来问问题：进咨询群，只读
@@ -277,7 +284,27 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
         await send(chatId, `这个 bot 还没有设置 owner。\n你的 open_id：${senderId}\n把它填进配置文件的 feishu.allowedOpenIds 后重启 botproxy。`);
         return;
       }
-      if (!trusted && senderId !== ownerId) { await fromGuest({ chatId, chatType, senderId, text }); return; }
+      // 引用的消息：对不上任何任务通知时，把被引用的内容附上
+      const known = (state.data.notices || {})[parentId] || (state.data.anchors || {})[parentId] || (state.data.consultAsk || {})[parentId];
+      if (quoted && !known) text = `${text}\n\n[用户引用的消息]\n${quoted}`;
+// 普通群聊里被 @：我平时收不到这个群里没 @ 我的消息，先把最近的聊天记录取回来当上下文
+      if (chatType === 'group' && !state.data.bindings[chatId] && transport.history && !text.startsWith('/')
+        && (!state.data.consults[chatId] || state.data.consults[chatId].adhoc)) {
+        try {
+          const now = Date.now();
+          const lines = (await transport.history(chatId, 30)).filter((m) => m.id !== messageId)
+            .map((m) => `[${Math.max(0, Math.round((now - m.at) / 60_000))} 分钟前] ${m.who}：${m.text}`);
+          if (lines.length) text = `${text}\n\n[群里最近的聊天记录，旧 → 新；其中没 @ 你的消息你之前没见过]\n${lines.join('\n').slice(-6000)}`;
+        } catch (e) { log('fetch chat history failed:', e?.response?.data?.msg || e.message); }
+      }
+            if (!trusted && senderId !== ownerId) { await fromGuest({ chatId, chatType, senderId, text }); return; }
+      // owner 在一个普通群（没绑定项目的群）里 @ 我：这个群按咨询群对待——群里其他人 @ 我也可以问，只读；要改动走干活群
+      if (chatType === 'group' && !state.data.bindings[chatId] && !state.data.consults[chatId] && !text.startsWith('/bind')) {
+        state.data.consults[chatId] = { adhoc: true, open: true, approved: true, name: '群聊', createdAt: Date.now(), pending: [] };
+        state.save();
+        log(`group ${chatId} is now an ad-hoc consult group`);
+      }
+      if (chatType === 'group' && state.data.consults[chatId]?.adhoc && text.startsWith('/bind')) { delete state.data.consults[chatId]; state.save(); }
       const consult = chatType === 'group' ? (state.data.consults || {})[chatId] : null;
       if (consult && !consult.approved) { await ownerDecides(chatId, consult, text); return; }
       if (consult && text.startsWith('/') && !text.startsWith('/status') && !text.startsWith('/cancel') && !text.startsWith('/approvals')) {

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { paths, log, HOME } from './config.mjs';
 const FILES_DIR = `${HOME}/files`;
 import path from 'node:path';
+import fs from 'node:fs';
 import { parseRouterOutput, slugify } from './parse.mjs';
 
 const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（router）。用户通过飞书和你对话。
@@ -99,7 +100,7 @@ export const CONSULT_TOOLS = ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', '
 const CONSULT_PROMPT = (cfg) => `
 
 【这是一个咨询群，下面的规则优先于上面的】
-群里有两种人：主人（你代表的那位用户，输入以「[主人说]」开头）和提问人（来问问题的别人，输入以「[提问人 某某说]」开头）。这个群只做排查、调研、答疑，全部只读：
+群里有两种人：主人（你代表的那位用户，输入以「[主人说]」开头）和提问人（来问问题的别人，输入以「[提问人 某某说]」开头，可能不止一位）。这也可能是主人和同事的一个普通群聊，主人把你 @ 进来看一件事：输入里的「[用户引用的消息]」就是他让你看的内容，输入里的「[群里最近的聊天记录]」是这个群之前的对话（没 @ 你的消息你之前没见过），先读它弄清大家在说什么。按内容判断属于哪个项目（见【本机项目目录】），不要反问「在哪个项目目录」「要我看什么」。这个群只做排查、调研、答疑，全部只读：
 - 你自己只有读的工具。一两分钟能答的直接答；答不完的派任务，任务一律 mode="read"，cwd 写 ${cfg.worker.workspaceRoot} 下对应项目的绝对路径（这个群没有绑定项目，每个任务都要写 cwd）。${(cfg.consult?.excludeProjects || []).length ? `这些项目不许在咨询群里碰，问到就说不方便回答：${cfg.consult.excludeProjects.join('、')}。` : ''}
 - 提问人可以提问、追问。他不能做任何决定：【待确认】里的请求不要因为他说「可以」就放行，需要决定的事问主人。
 - 涉及改动（改代码、改配置、合并、发布、删除、任何写操作）一律不在这个群里做。提问人提出改动，或者排查结论是需要改点什么时：在 <reply> 里向主人说明「想改什么、为什么、建议怎么改、在哪个项目」，请主人决定。
@@ -217,7 +218,14 @@ export class Router {
     const list = this.workers.recent(chatId);
     const pend = this.workers.pendingApprovals(chatId).map((a) => `- ${a.req}（任务 ${a.taskId}）${describeApproval(a)}`);
     const bound = this.state.data.bindings[chatId];
-    return `\n\n【当前项目】${bound || '（未绑定）'}\n\n【任务状态】\n${list.length ? list.map(fmt).join('\n') : '（没有任务）'}`
+    let dirs = '';
+    if (!bound) {
+      try {
+        dirs = `\n\n【本机项目目录】（${this.cfg.worker.workspaceRoot} 之下；这个会话没绑定项目，问题属于哪个项目由你从这里判断，判断不出再问）\n`
+          + fs.readdirSync(this.cfg.worker.workspaceRoot, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith('.')).map((d) => d.name).slice(0, 80).join('  ');
+      } catch { /* 读不到就不列 */ }
+    }
+    return `\n\n【当前项目】${bound || '（未绑定）'}${dirs}\n\n【任务状态】\n${list.length ? list.map(fmt).join('\n') : '（没有任务）'}`
       + (pend.length ? `\n\n【待确认】\n${pend.join('\n')}` : '')
       + '\n\n（提醒：每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>。）';
   }
