@@ -1461,7 +1461,8 @@ export class Router {
     log(`merge ${rec.id} started: ${rec.branch} -> ${rec.repo}${rec.push ? ' (push)' : ''}`);
     const done = Promise.resolve()
       .then(() => this.mergeBranch({
-        repo: rec.repo, branch: rec.branch, push: rec.push, worktree: rec.worktree || '',
+        repo: rec.repo, branch: rec.branch, push: rec.push, worktree: rec.worktree || '', cleanWorktree: mc.cleanWorktree !== false,
+        mayClean: (p) => !Object.values(this.state.data.tasks).some((o) => (o.status === 'running' || o.status === 'queued') && o.worktree?.path === p),
         verify: (mc.verify || {})[rec.repo] || '', verifyTimeoutSec: mc.verifyTimeoutSec || 900, pushTimeoutSec: mc.pushTimeoutSec || 120, log,
       }))
       .catch((e) => ({ status: 'failed', pushed: false, text: `合并出错：${e.message}` }))
@@ -1470,6 +1471,8 @@ export class Router {
         delete (this.state.data.merges || {})[rec.id];
         const t = this.state.data.tasks[rec.task];
         if (t && (r.status === 'merged' || r.status === 'already')) t.merged = { at: Date.now(), into: r.target || '', pushed: Boolean(r.pushed) };
+        // 推送成功后 worktree 已清理（分支保留）：共用这个目录的续接任务一起标上
+        if (r.cleanup?.done && rec.worktree) for (const o of Object.values(this.state.data.tasks)) if (o.worktree?.path === rec.worktree) o.worktreeRemoved = true;
         this.state.save();
         log(`merge ${rec.id} ${r.status}${r.pushed ? ' pushed' : ''} (${Math.round((Date.now() - rec.started) / 1000)}s)`);
         return this.mergeEvent(rec, r.status, r.text, r.pushed);
@@ -1530,6 +1533,8 @@ export class Router {
       task.progressSaid = [...(task.progressSaid || []), v.text.slice(0, 200)].slice(-3);
       this.state.save();
     } else if (v.verdict === 'alert') {
+      // 判断期间任务停下来等用户确认了：停着是在等答复，不报「卡住 / 跑偏」（等确认的提醒由守护进程另外定时发）
+      if (this.workers.waitingApproval?.(task.id)) return;
       // 同一个任务十分钟内只提醒一次，免得卡住的任务每次检查都把 router 叫起来
       if (Date.now() - (task.alertedAt || 0) < 10 * 60_000) return;
       task.alertedAt = Date.now();
