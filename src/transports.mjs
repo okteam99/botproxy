@@ -87,6 +87,7 @@ export async function feishuTransport(cfg) {
       const dispatcher = new lark.EventDispatcher({}).register({
         // 用户给消息点表情（需要在后台订阅这个事件）。事件里没有会话 id，由守护进程按消息 id 对回任务
         'im.message.reaction.created_v1': async (data) => {
+          log(`reaction event: ${data?.reaction_type?.emoji_type} on ${data?.message_id} by ${data?.operator_type}`);
           const emoji = data?.reaction_type?.emoji_type;
           const senderId = data?.user_id?.open_id;
           if (!emoji || !senderId || data.operator_type !== 'user' || !data.message_id) return;
