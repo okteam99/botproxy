@@ -48,7 +48,8 @@ export function consoleTransport() {
     },
     async history() { return [{ who: '小王', text: '线上 add 接口算出来不对，1+2 返回 -1', at: Date.now() - 600_000, id: 'h1' }, { who: '小王', text: '是 botproxy-smoke 那个项目', at: Date.now() - 540_000, id: 'h2' }]; },
     async sendImage(chatId, file, opts = {}) { console.log(`\n🤖 [${chatId}${opts.replyTo ? ` ↳话题 ${opts.replyTo}` : ''}] 〔图片：${file}〕\n`); return { id: `m${++msgSeq}` }; },
-    async react(messageId, emoji) { console.log(`\n（给 ${messageId} 点了表情 ${emoji}）\n`); },
+    async react(messageId, emoji) { console.log(`\n（给 ${messageId} 点了表情 ${emoji}）\n`); return 'r1'; },
+    async unreact(messageId) { console.log(`\n（撤掉了 ${messageId} 上的表情）\n`); },
     async disbandGroup(chatId) { console.log(`\n（群 ${chatId} 已解散）\n`); },
     async renameGroup(chatId, name) { console.log(`\n（群 ${chatId} 改名为「${name}」）\n`); },
     async pin(messageId, on) { console.log(`\n（${on ? '📌 Pin' : '取消 Pin'} ${messageId}）\n`); },
@@ -324,7 +325,11 @@ export async function feishuTransport(cfg) {
     },
     /** 给一条消息点表情。 */
     async react(messageId, emoji) {
-      await client.im.v1.messageReaction.create({ path: { message_id: messageId }, data: { reaction_type: { emoji_type: emoji } } });
+      const r = await client.im.v1.messageReaction.create({ path: { message_id: messageId }, data: { reaction_type: { emoji_type: emoji } } });
+      return r?.data?.reaction_id;
+    },
+    async unreact(messageId, reactionId) {
+      await client.im.v1.messageReaction.delete({ path: { message_id: messageId, reaction_id: reactionId } });
     },
     /** 解散一个群（bot 是群主才行）。 */
     async disbandGroup(chatId) {

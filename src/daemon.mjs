@@ -93,6 +93,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     log(`group ${chatId} disbanded`);
   };
   router.react = (messageId, emoji) => transport.react?.(messageId, emoji);
+  router.unreact = (messageId, id) => transport.unreact?.(messageId, id);
   router.onDisband = disband;
   // 大总管按 owner 的话指定 / 撤销副 owner：人只能从这条消息 @ 到的人里选
   router.onDeputy = async (chatId, ctx, action, name) => {
