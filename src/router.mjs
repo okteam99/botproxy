@@ -323,7 +323,7 @@ export class Router {
     if (!opts.now && this.holdCfg.ms > 0 && holdable(ctx)) return this.hold(item);
     // 不等的用户输入（/ 指令、表情回应）碰上同一个人还在等的消息：跟在后面一起放行，保持先后
     const key = holdKey(item);
-    const h = !opts.now && isUserTurn(ctx) && (this.holds.get(key) || [...this.releasing].find((r) => r.key === key));
+    const h = !opts.now && isUserTurn(ctx) && (this.holds.get(key) || [...this.releasing].filter((r) => r.key === key).pop());
     if (h) {
       const entry = this.track(item);
       h.entries.push(entry);
@@ -393,16 +393,25 @@ export class Router {
     clearTimeout(h.timer);
     if (this.holds.get(h.key) !== h) return; // 已经全撤回，或正在退出
     this.holds.delete(h.key);
+    // 同一个人的上一批还在核对：等它排进队列后再排，保持先后（核对快慢不定）
+    const prev = [...this.releasing].filter((r) => r.key === h.key).pop();
+    let settle;
+    h.settled = new Promise((r) => { settle = r; });
     this.releasing.add(h);
-    try { await this.recheck(h); } catch (e) { log('recheck messages failed:', e.message); }
-    this.releasing.delete(h);
-    const now = Date.now();
-    for (const e of h.entries.splice(0)) {
-      if (this.stopping) { this.drop(e, true); continue; } // 留在磁盘上，重启后重放
-      e.item.heldUntil = now;
-      this.place(e);
+    try {
+      try { await this.recheck(h); } catch (e) { log('recheck messages failed:', e.message); }
+      if (prev) await prev.settled;
+    } finally {
+      this.releasing.delete(h);
+      const now = Date.now();
+      for (const e of h.entries.splice(0)) {
+        if (this.stopping) { this.drop(e, true); continue; } // 留在磁盘上，重启后重放
+        e.item.heldUntil = now;
+        this.place(e);
+      }
+      this.pump(h.chatId);
+      settle();
     }
-    this.pump(h.chatId);
   }
 
   /**
@@ -421,15 +430,19 @@ export class Router {
     }));
   }
 
-  /** 还没开始处理的那条用户消息（等待中、核对中或排队中），连同它所在的列表。 */
+  /**
+   * 还没开始处理的那条用户消息（等待中、核对中或排队中），连同它所在的列表。
+   * 只认用户说话的输入：查询、合并结果等事件的 ctx 沿用发起那一轮的 msgId，不能被当成那条消息撤掉。
+   */
   findWaiting(msgId) {
     if (!msgId) return null;
+    const is = (e) => e.item.ctx.msgId === msgId && isUserTurn(e.item.ctx);
     for (const hold of [...this.holds.values(), ...this.releasing]) {
-      const entry = hold.entries.find((e) => e.item.ctx.msgId === msgId);
+      const entry = hold.entries.find(is);
       if (entry) return { entry, list: hold.entries, hold };
     }
     for (const lane of this.lanes.values()) {
-      const entry = lane.items.find((e) => e.item.ctx.msgId === msgId);
+      const entry = lane.items.find(is);
       if (entry) return { entry, list: lane.items };
     }
     return null;
@@ -447,6 +460,7 @@ export class Router {
     if (hit.hold && !hit.hold.entries.length && this.holds.get(hit.hold.key) === hit.hold) {
       clearTimeout(hit.hold.timer);
       this.holds.delete(hit.hold.key);
+      this.pump(hit.hold.chatId); // 为它停着的任务事件可以开始了
     }
     log(`message ${msgId} ${why} before processing: dropped`);
     return true;
@@ -503,6 +517,9 @@ export class Router {
   pump(chatId) {
     const lane = this.lanes.get(chatId);
     if (!lane || lane.running || this.stopping || !lane.items.length) return;
+    // 这个群还有用户消息在等（或正在核对）时，任务事件先不开始：等那几条放进来排到前面（router.userFirst），放行时会再叫一次
+    if (!isUserTurn(lane.items[0].item.ctx) && this.cfg.router?.userFirst !== false
+      && [...this.holds.values(), ...this.releasing].some((h) => h.chatId === chatId)) return;
     const batch = [lane.items.shift()];
     if (this.cfg.router?.coalesce !== false) {
       while (lane.items.length && sameLane(batch[0].item, lane.items[0].item)) batch.push(lane.items.shift());

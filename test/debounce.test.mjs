@@ -291,6 +291,52 @@ test('等消息的同时把常驻 router 进程起好：只在空闲、已有会
   assert.equal(d.asked.length, 2);
 });
 
+test('等消息期间到的任务事件排在后面，不抢先开始；等着的全撤回了，任务事件马上开始', async () => {
+  const { router, asked, say } = setup({ router: { debounceMs: 100 } });
+  const u = say('u1', '我先说');
+  await sleep(20);
+  const done = router.enqueue('c1', '[任务结束 id=t1]', { kind: 'done' });
+  await Promise.all([u, done]);
+  assert.deepEqual(asked.map((a) => a.split('\n')[0]), ['[用户消息]', '[任务结束 id=t1]']);
+
+  const u2 = say('u2', '算了');
+  const done2 = router.enqueue('c1', '[任务结束 id=t2]', { kind: 'done' });
+  await sleep(20);
+  assert.equal(asked.length, 2, '还在为 u2 停着');
+  router.recall('u2');
+  assert.ok(await settlesWithin(Promise.all([u2, done2]), 500));
+  assert.equal(asked.length, 3);
+  assert.match(asked[2], /^\[任务结束 id=t2\]/);
+});
+
+test('撤回只认用户消息：查询结果等事件带着发起那一轮的 msgId，不会被当成那条撤掉', async () => {
+  let open;
+  const gate = new Promise((r) => { open = r; });
+  const { router, asked } = setup({ router: { debounceMs: 0 }, raws: [async () => { await gate; return '<silent/>'; }] });
+  const first = router.enqueue('c1', '[任务结束 id=t0]', { kind: 'done' });
+  const lookup = router.enqueue('c1', '[查询结果 id=Q1]', { kind: 'lookup', msgId: 'u1', from: '' });
+  assert.equal(router.recall('u1'), false);
+  open();
+  await Promise.all([first, lookup]);
+  assert.match(asked[1], /^\[查询结果 id=Q1\]/);
+});
+
+test('同一个人前一批还在核对时又发了一批：后一批核对再快也排在前一批后面', async () => {
+  const { router, asked, say } = setup({ router: { debounceMs: 20 } });
+  let slow;
+  router.peek = (id) => (id === 'a1' ? new Promise((r) => { slow = r; }) : Promise.resolve({ updated: false }));
+  const a = say('a1', '前一批');
+  while (!slow) await sleep(5); // a1 正在核对
+  const b = say('b1', '后一批');
+  const c = say('b2', '/foo'); // 带着 b1 立刻放行，b1 很快核对完
+  await sleep(50);
+  assert.equal(asked.length, 0, '前一批还没排进去，后一批也不排');
+  slow({ updated: false });
+  await Promise.all([a, b, c]);
+  const all = asked.join('\n');
+  assert.ok(all.indexOf('前一批') < all.indexOf('后一批') && all.indexOf('后一批') < all.indexOf('/foo'), all);
+});
+
 // ---- 飞书通道：用假的 SDK ----
 test('飞书 messageState：撤回 / 删除、没改、改过（按收消息的规则整理文字）、查不到；其他错误照抛', async () => {
   const items = {
