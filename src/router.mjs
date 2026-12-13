@@ -290,11 +290,11 @@ export class Router {
     let raw;
     // 用户说了话而大总管要看一会儿（读文件、查资料）：先回一句，别让人以为没反应
     const userTurn = !ctx.kind || ctx.kind === 'notice' || ctx.kind === 'thread';
-    // 等得久了（默认 20 秒）才给用户那条消息点一个表情表示「在看了」；回复发出后把表情撤掉
+    // 等得久了（默认 15 秒）才给用户那条消息点一个表情表示「在看了」；回复发出后把表情撤掉
     let acked = null;
     const ack = userTurn && ctx.msgId && this.react ? setTimeout(() => {
       acked = Promise.resolve(this.react(ctx.msgId, 'OnIt')).catch((e) => { log('ack reaction failed:', e?.response?.data?.msg || e.message); });
-    }, (this.cfg.router.ackAfterSec ?? 20) * 1000) : null;
+    }, (this.cfg.router.ackAfterSec ?? 15) * 1000) : null;
     const clearAck = () => {
       clearTimeout(ack);
       if (acked) acked.then((id) => id && this.unreact?.(ctx.msgId, id)).catch(() => {});
