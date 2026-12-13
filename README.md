@@ -1,6 +1,6 @@
 # botproxy
 
-在飞书里给 bot 发消息，由你本机的 Claude 接话并干活。
+在飞书或 Lark 里给 bot 发消息，由你本机的 Claude 接话并干活。
 
 对 Claude Code 或 Codex 说一句：
 

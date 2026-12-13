@@ -1,6 +1,6 @@
 ---
 name: botproxy
-description: 启动 / 停止 / 查看飞书 bot 代理（botproxy），并引导用户完成飞书一侧的配置。用户说「启动飞书 bot」「开 bot」「botproxy」「bot 状态」「停掉 bot」时使用。启动后用户在飞书里和 bot 对话，实际由本机的 router 会话接话，并把任务派给后台的 claude -p / codex exec。
+description: 启动 / 停止 / 查看飞书或 Lark 的 bot 代理（botproxy），并引导用户完成飞书 / Lark 一侧的配置。用户说「启动飞书 bot」「启动 Lark bot」「开 bot」「botproxy」「bot 状态」「停掉 bot」时使用。启动后用户在飞书里和 bot 对话，实际由本机的 router 会话接话，并把任务派给后台的 claude -p / codex exec。
 ---
 
 # botproxy
@@ -21,11 +21,12 @@ botproxy 是一个本机常驻进程：飞书长连接收消息 → router（无
 
 先运行 `start`。成功就用一句话告诉用户可以去飞书对话了。提示缺凭据或没有允许的用户时，进入下面的引导。
 
-## 引导用户配置飞书
+## 引导用户配置飞书 / Lark
 
 用户不需要看文档，由你带着做。**一次只给一步**，等用户说做完了再给下一步；用户卡住时问他页面上看到了什么。
 
-1. **建应用**：打开 https://open.feishu.cn/app ，点「创建企业自建应用」，名称随意（比如「我的 Claude」）。
+0. **先问用户用的是飞书还是 Lark**（国内版是飞书，国际版是 Lark，两者的应用和账号不通用）。用 Lark 时在 `init` 之后把配置里的 `feishu.domain` 改成 `"lark"`；下面的步骤两边相同，只是网址不同、界面是英文。
+1. **建应用**：打开开发者后台——飞书 https://open.feishu.cn/app ，Lark https://open.larksuite.com/app ——点「创建企业自建应用」（Create Custom App），名称随意（比如「我的 Claude」）。
 2. **开机器人**：进入应用 →「添加应用能力」→ 添加「机器人」。
 3. **开权限**：「权限管理」里搜索并开通三项：`im:message`、`im:message:send_as_bot`、`im:chat`。
 4. **拿凭据**：「凭证与基础信息」页有 App ID 和 App Secret。运行 `init`，请用户自己把这两项填进 `~/.config/botproxy/config.json` 的 `feishu.appId` / `feishu.appSecret`，填好告诉你。不要让用户把 Secret 贴进对话；如果已经贴了，由你写进配置文件，不要回显。

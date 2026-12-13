@@ -53,7 +53,9 @@ export async function feishuTransport(cfg) {
   const lark = await import('@larksuiteoapi/node-sdk');
   const { appId, appSecret } = cfg.feishu;
   if (!appId || !appSecret) throw new Error('缺少飞书 appId / appSecret：先 `botproxy init` 再编辑配置文件');
-  const client = new lark.Client({ appId, appSecret });
+  if (!['feishu', 'lark'].includes(cfg.feishu.domain)) throw new Error(`feishu.domain 只能是 feishu 或 lark：${cfg.feishu.domain}`);
+  const domain = cfg.feishu.domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu;
+  const client = new lark.Client({ appId, appSecret, domain });
   const seen = new Set();
   const startedAt = Date.now();
 
@@ -87,9 +89,9 @@ export async function feishuTransport(cfg) {
           }));
         },
       });
-      const ws = new lark.WSClient({ appId, appSecret, loggerLevel: lark.LoggerLevel.info });
+      const ws = new lark.WSClient({ appId, appSecret, domain, loggerLevel: lark.LoggerLevel.info });
       await ws.start({ eventDispatcher: dispatcher });
-      log('feishu long connection started');
+      log(`${cfg.feishu.domain} long connection started`);
     },
     /** 建一个项目群：bot 是群主，把用户拉进来。需要应用有 im:chat 权限。 */
     async createGroup({ name, userOpenId }) {

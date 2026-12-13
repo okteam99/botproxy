@@ -15,6 +15,7 @@ export const paths = {
 
 export const DEFAULT_CONFIG = {
   feishu: {
+    domain: 'feishu', // feishu（open.feishu.cn）| lark（open.larksuite.com）
     appId: '',
     appSecret: '',
     // 只有这些 open_id 的消息会被处理。留空时 bot 只回显发送者的 open_id，不执行任何东西。
