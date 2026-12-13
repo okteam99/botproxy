@@ -50,6 +50,10 @@ export const DEFAULT_CONFIG = {
     streamReplies: true, // 一个 <reply> 写完就立刻发给用户，不等整轮结束；false = 整轮结束后再发（并退回旧的进程调用方式）
     userFirst: true, // 用户消息排到还没开始处理的任务事件前面；false = 严格按到达顺序
     coalesce: true, // 正在处理一轮时用户连发的几条，下一轮合成一条输入一起处理；false = 一条一轮
+    // 用户发来消息先等这么久（毫秒）再交给 router：期间同一个人在同一个群里接着发的合成一轮、每来一条重新计时，
+    // 撤回的不处理，改过的按新内容处理。0 = 不等，立即处理。表情回应、/ 指令、任务与系统事件都不等
+    debounceMs: 2000,
+    debounceMaxMs: 8000, // 从第一条算起最多等这么久，一直有新消息也到点就处理
     // 常驻进程：每个群的 router 进程不退出，输入一条条喂进去，省掉每轮起进程和重读会话。
     persistent: {
       enabled: true, // false = 每轮起一个进程（旧做法）
