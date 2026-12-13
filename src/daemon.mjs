@@ -42,8 +42,14 @@ export async function runDaemon(transport, cfg = loadConfig()) {
     return false;
   };
 
-  const onMessage = async ({ chatId, senderId, text, trusted, chatType }) => {
+  const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned }) => {
     try {
+      if (chatType === 'group' && !mentioned) {
+        // 没 @ 的群消息只有应用开通了「获取群组中所有消息」才会送到。
+        // 绑定了项目的群里每句话都算对 bot 说的；别的群里不 @ 就不理。
+        if (!state.data.bindings[chatId]) return;
+        if (!state.data.groupMsgOk) { state.data.groupMsgOk = true; state.save(); }
+      }
       const allowed = cfg.feishu.allowedOpenIds;
       if (!trusted && !allowed.includes(senderId)) {
         log(`rejected message from ${senderId}`);

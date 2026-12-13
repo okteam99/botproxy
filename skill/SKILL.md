@@ -36,10 +36,10 @@ botproxy 是一个本机常驻进程：飞书长连接收消息 → router（无
 0. **先问用户用的是飞书还是 Lark**（国内版是飞书，国际版是 Lark，两者的应用和账号不通用）。用 Lark 时在 `init` 之后把配置里的 `feishu.domain` 改成 `"lark"`；下面的步骤两边相同，只是网址不同、界面是英文。
 1. **建应用**：打开开发者后台——飞书 https://open.feishu.cn/app ，Lark https://open.larksuite.com/app ——点「创建企业自建应用」（Create Custom App），名称随意（比如「我的 Claude」）。
 2. **开机器人**：进入应用 →「添加应用能力」→ 添加「机器人」。
-3. **开权限**：「权限管理」（Permissions & Scopes）里开通下面五项，缺任何一项都会有功能用不了。页面上有「批量导入」（Batch import）时，把这段 JSON 贴进去一次开完；没有就逐个搜索开通。
+3. **开权限**：「权限管理」（Permissions & Scopes）里开通下面六项，缺任何一项都会有功能用不了。页面上有「批量导入」（Batch import）时，把这段 JSON 贴进去一次开完；没有就逐个搜索开通。
 
    ```json
-   {"scopes":{"tenant":["im:message","im:message:send_as_bot","im:message.p2p_msg:readonly","im:message.group_at_msg:readonly","im:chat"],"user":[]}}
+   {"scopes":{"tenant":["im:message","im:message:send_as_bot","im:message.p2p_msg:readonly","im:message.group_at_msg:readonly","im:message.group_msg","im:chat"],"user":[]}}
    ```
 
    | 权限 | 没有它会怎样 |
@@ -48,6 +48,7 @@ botproxy 是一个本机常驻进程：飞书长连接收消息 → router（无
    | `im:message:send_as_bot` | bot 发不出消息 |
    | `im:message.p2p_msg:readonly` | 收不到私聊消息 |
    | `im:message.group_at_msg:readonly` | 收不到群里 @ bot 的消息 |
+   | `im:message.group_msg` | 项目群里每句话都得 @ bot 才有反应（开了就不用 @） |
    | `im:chat` | 不能自动建项目群（bot 会回「Access denied … im:chat」） |
 
    🔴 权限是随版本生效的：之后任何时候补开权限，都要再「创建版本 → 发布」一次，否则不生效。
@@ -68,6 +69,6 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
 - 一个 botproxy 管多个项目，每个群有自己的 router 会话。不要为多个项目起多个 botproxy：同一个飞书应用多开会互相抢消息。
 - 改代码的任务在 git 仓库里各自得到一个 worktree（`worker.worktreeRoot` 下）和 `botproxy/…` 分支，主目录不动；没有改动的自动清理，有改动的保留到用户发 `/clean <任务号>`。
 - 子代理遇到没有预先放行的操作时交给 router：用户说过的事直接允许，超出范围或不可逆的事转问用户。
-- 群里只响应 @ bot 的消息。群内指令：`/status`、`/bind <目录>`、`/unbind`、`/new`、`/cancel t3`、`/clean t3`。
+- 绑定了项目的群里，开通 `im:message.group_msg` 后不用 @ bot；没开通时飞书只把 @ bot 的消息送过来，不 @ 就没有反应。没绑定项目的群里只响应 @。群内指令：`/status`、`/bind <目录>`、`/unbind`、`/new`、`/cancel t3`、`/clean t3`。
 - 子任务预先放行的操作在配置的 `worker.claudeArgs` / `worker.codexArgs` 里，工作目录限制在 `worker.workspaceRoot` 之下。用户要求放宽时改这里并 `restart`，改之前说明影响：这个 bot 能在本机执行命令。
 - 不连飞书的本地验证：`chat`（终端里用「@私聊 文字」「@g1 文字」切换会话）。

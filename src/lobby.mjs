@@ -170,7 +170,10 @@ export class Lobby {
     this.state.data.groups[groupId] = { name, owner: senderId, project, createdAt: Date.now() };
     this.state.save();
     log(`group ${groupId} created for ${project}`);
-    await this.transport.send(groupId, `本群已绑定项目：${project}\n直接在这里说要做什么。/status 看任务，/cancel <任务号> 取消。`);
+    const how = this.state.data.groupMsgOk
+      ? '直接在这里说要做什么。'
+      : '在这里 @我 说要做什么（应用开通「获取群组中所有消息」权限并发布后，就可以不用 @）。';
+    await this.transport.send(groupId, `本群已绑定项目：${project}\n${how}/status 看任务，/cancel <任务号> 取消。`);
     await this.share(lobbyChat, groupId);
     return `已建群「${name}」并绑定 ${project}。点上面的群名片进群，在群里说要做什么。`;
   }

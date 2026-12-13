@@ -17,7 +17,7 @@ export function consoleTransport() {
         let text = line.trim();
         const m = text.match(/^@(\S+)\s+([\s\S]+)$/);
         if (m) { current = m[1] === '私聊' ? 'p2p' : m[1]; text = m[2]; }
-        if (text) onMessage({ chatId: current, chatType: current === 'p2p' ? 'p2p' : 'group', senderId: 'local', text, trusted: true });
+        if (text) onMessage({ chatId: current, chatType: current === 'p2p' ? 'p2p' : 'group', mentioned: true, senderId: 'local', text, trusted: true });
       });
       rl.on('close', () => process.emit('SIGTERM'));
     },
@@ -73,7 +73,7 @@ export async function feishuTransport(cfg) {
           if (Number(message.create_time) < startedAt - 60_000) return;
           if (sender?.sender_type !== 'user') return;
           const isGroup = message.chat_type !== 'p2p';
-          if (isGroup && !(message.mentions || []).length) return; // 群里只响应 @
+          const mentioned = (message.mentions || []).length > 0;
           let text = extractText(message);
           if (text === null) {
             setImmediate(() => this.send(message.chat_id, '目前只支持文字消息。').catch(() => {}));
@@ -84,6 +84,7 @@ export async function feishuTransport(cfg) {
           setImmediate(() => onMessage({
             chatId: message.chat_id,
             chatType: isGroup ? 'group' : 'p2p',
+            mentioned,
             senderId: sender.sender_id?.open_id || '',
             text,
           }));
