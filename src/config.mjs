@@ -62,7 +62,7 @@ export const DEFAULT_CONFIG = {
     },
     // 会话过长会拖慢每一轮：上下文超过 maxContextTokens 后，后台生成摘要，下一轮换新会话并带上摘要。0 = 不换
     // bot 升级等原因让系统提示词、工具、模型这些会话前缀变了时，续接旧会话要把整段历史按新前缀重写一遍缓存：
-    // 这时旧会话上下文超过 promptChangeMinContext 就不再续接，由 summaryModel（便宜的小模型）读旧会话记录的末尾写摘要，换新会话带上。0 = 不因此换
+    // 这时旧会话第一轮之后积累的上下文（不算固定前缀）超过 promptChangeMinContext 就不再续接，由 summaryModel（便宜的小模型）读旧会话记录的末尾写摘要，换新会话带上。0 = 不因此换
     rotate: { ...ROTATE_DEFAULTS },
     // <merge>：由系统脚本把任务分支合并进项目主目录（不经过模型）
     merge: {

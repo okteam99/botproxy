@@ -648,9 +648,10 @@ export class Router {
     if (io.meta) Object.assign(io.meta, { mode: r.mode, ctxTokens: r.ctxTokens || 0, ...(r.timing || {}) });
     const sid = this.state.data.sessions[chatId];
     const stats = ((this.state.data.sessionStats ||= {})[chatId] ||= { sid, turns: 0, ctx: 0 });
-    if (stats.sid !== sid) Object.assign(stats, { sid, turns: 0, ctx: 0 });
+    if (stats.sid !== sid) Object.assign(stats, { sid, turns: 0, ctx: 0, base: 0 });
     stats.turns++;
     if (r.ctxTokens) stats.ctx = r.ctxTokens;
+    if (stats.turns === 1 && r.ctxTokens) stats.base = r.ctxTokens; // 第一轮的上下文≈固定前缀（提示词、工具、项目说明）：之后多出来的才是对话
     stats.fp = spec.key; // 这个会话这一轮用的前缀指纹：下一轮（包括重启之后）续接前和它比
     const h = (this.state.data.handover || {})[chatId];
     if (h && sid && sid !== h.from) delete this.state.data.handover[chatId]; // 新会话的第一轮已经带着摘要成功了
@@ -705,15 +706,18 @@ export class Router {
 
   /**
    * 会话前缀（launchSpec 的 key：系统提示词全文、工具、可访问目录、权限模式、模型、思考力度等启动参数）和这个会话上次用的不一样了，
-   * 续接就要按新前缀把整段历史重写一遍缓存。旧会话上下文超过 rotate.promptChangeMinContext 时返回原因（要换新会话），否则返回 ''。
-   * 上次的指纹没记录（改版前的会话）按未知，照常续接。
+   * 续接就要按新前缀把整段历史重写一遍缓存。旧会话第一轮之后积累的对话（上下文减去第一轮的，第一轮≈固定前缀）超过
+   * rotate.promptChangeMinContext 时返回原因（要换新会话），否则返回 ''：前缀本身换不换会话都要重写，只有对话多了才值得换。
+   * 上次的指纹没记录（改版前的会话）按未知，照常续接；没记第一轮的按 0 算。
    */
   promptChangeReason(chatId, spec) {
     const min = promptChangeMin(this.cfg.router.rotate, ROTATE_DEFAULTS.promptChangeMinContext);
     const sid = this.state.data.sessions[chatId];
     const stats = (this.state.data.sessionStats || {})[chatId];
-    if (!min || !sid || !stats || stats.sid !== sid || !stats.fp || stats.fp === spec.key || !(stats.ctx > min)) return '';
-    return `session prefix fingerprint ${String(stats.fp).slice(0, 12)} -> ${spec.key.slice(0, 12)}, old session ${sid} ~${stats.ctx} tokens (threshold ${min})`;
+    if (!min || !sid || !stats || stats.sid !== sid || !stats.fp || stats.fp === spec.key) return '';
+    const talk = (stats.ctx || 0) - (stats.base || 0);
+    if (!(talk > min)) return '';
+    return `session prefix fingerprint ${String(stats.fp).slice(0, 12)} -> ${spec.key.slice(0, 12)}, old session ${sid} ~${stats.ctx} tokens, ~${talk} beyond its first turn (threshold ${min})`;
   }
 
   /** 前缀变了且旧会话不小：不续接，写好摘要记进 state.data.handover（why: 'prompt'），接着由 handover() 换新会话并带上摘要。 */

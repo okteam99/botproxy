@@ -27,10 +27,14 @@ function answer(input) {
   }
   const ctx = Number(([...input.matchAll(/CTX=(\\d+)/g)].pop() || [])[1] || 10);
   const text = '<reply>收到</reply>';
+  const usage = (n) => ({ input_tokens: 2, cache_creation_input_tokens: 0, cache_read_input_tokens: n - 2 });
   out({ type: 'system', subtype: 'init', session_id: sid });
   out({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } });
-  out({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
-  out({ type: 'result', is_error: false, result: text, session_id: sid, usage: { input_tokens: ctx, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } });
+  out({ type: 'assistant', parent_tool_use_id: null, message: { usage: usage(ctx - 100), content: [{ type: 'tool_use', name: 'Read', input: {} }] } });
+  out({ type: 'assistant', parent_tool_use_id: 'toolu_1', message: { usage: usage(900000), content: [{ type: 'text', text: '子代理' }] } });
+  out({ type: 'assistant', parent_tool_use_id: null, message: { usage: usage(ctx), content: [{ type: 'text', text }] } });
+  // result 的 usage 是这一轮所有调用加起来的，不该当成上下文
+  out({ type: 'result', is_error: false, result: text, session_id: sid, usage: usage(ctx * 3 + 900000) });
 }
 if (val('--input-format') === 'stream-json') {
   let buf = '';
@@ -149,10 +153,11 @@ test('缺省配置：router.rotate 带上提示词变了的门槛 3 万 token �
 for (const persistent of [false, true]) {
   test(`系统提示词变了且旧会话超过 3 万 token：不续接，小模型读会话记录写摘要，换新会话带上（${persistent ? '常驻进程' : '单轮进程'}）`, async () => {
     const { router, state, proj, say } = setup({ persistent });
-    await say('一 CTX=40000', 'u1');
+    await say('一 CTX=20000', 'u1'); // 第一轮≈固定前缀
+    await say('二 CTX=60000', 'u2'); // 之后积累了 4 万的对话
     const sid1 = state.data.sessions.c1;
-    const fp1 = state.data.sessionStats.c1.fp;
-    assert.equal(state.data.sessionStats.c1.ctx, 40000);
+    const { fp: fp1, base, ctx, turns } = state.data.sessionStats.c1;
+    assert.deepEqual({ base, ctx, turns }, { base: 20000, ctx: 60000, turns: 2 }, '上下文取主循环最后一次调用，不是 result 里加总的');
     assert.match(fp1, /^[0-9a-f]{40}$/);
     writeTranscript(sid1, [
       { type: 'user', message: { content: '[用户消息]\n帮我看看登录为什么失败\n\n【当前项目】/x\n\n【任务状态】（没有任务）' } },
@@ -160,7 +165,7 @@ for (const persistent of [false, true]) {
     ]);
     fs.writeFileSync(path.join(proj, 'CLAUDE.md'), '# 新规矩\n'); // 等同于升级后系统提示词变了
     const n = calls().length;
-    await say('二 CTX=500', 'u2');
+    await say('三 CTX=500', 'u3');
     const mine = calls().slice(n);
     assert.equal(mine.length, 2, '一次写摘要，一次正常的一轮');
     const [sum, main] = mine;
@@ -172,13 +177,13 @@ for (const persistent of [false, true]) {
     assert.notEqual(sid2, sid1);
     assert.ok(!main.args.includes('--resume'));
     assert.equal(argOf(main.args, '--session-id'), sid2);
-    assert.match(main.input, /^\[系统：bot 升级等原因让你的提示词或启动参数变了，[^\n]*已经换成新的会话。[^\n]*\]\n交接：用户在做登录功能\n\n\[摘要到此为止，下面是这一轮的输入\]\n\[用户消息\]\n二 CTX=500/);
+    assert.match(main.input, /^\[系统：bot 升级等原因让你的提示词或启动参数变了，[^\n]*已经换成新的会话。[^\n]*\]\n交接：用户在做登录功能\n\n\[摘要到此为止，下面是这一轮的输入\]\n\[用户消息\]\n三 CTX=500/);
     assert.equal(state.data.handover.c1, undefined, '新会话第一轮成功后摘要不再带');
     assert.equal(state.data.sessionStats.c1.sid, sid2);
     assert.notEqual(state.data.sessionStats.c1.fp, fp1);
-    assert.equal(state.data.sessionStats.c1.ctx, 500);
+    assert.deepEqual([state.data.sessionStats.c1.base, state.data.sessionStats.c1.ctx], [500, 500]);
     // 下一轮照常接新会话
-    await say('三 CTX=600', 'u3');
+    await say('四 CTX=600', 'u4');
     const last = calls().at(-1);
     assert.equal(calls().length, n + 3);
     assert.equal(argOf(last.args, persistent ? '--session-id' : '--resume'), sid2);
@@ -187,14 +192,15 @@ for (const persistent of [false, true]) {
   });
 }
 
-test('提示词变了但旧会话不到门槛：照常续接（只重写这一小段缓存），记下新指纹', async () => {
+test('提示词变了但旧会话第一轮之后的对话不到门槛（第一轮本身再大也不算）：照常续接，记下新指纹', async () => {
   const { router, state, proj, say } = setup();
-  await say('一 CTX=20000', 'u1');
+  await say('一 CTX=40000', 'u1'); // 前缀很大（比如项目说明很长）
+  await say('二 CTX=65000', 'u2'); // 对话 2.5 万
   const sid1 = state.data.sessions.c1;
   const fp1 = state.data.sessionStats.c1.fp;
   fs.writeFileSync(path.join(proj, 'CLAUDE.md'), '# 新规矩\n');
   const n = calls().length;
-  await say('二 CTX=20000', 'u2');
+  await say('三 CTX=65000', 'u3');
   const mine = calls().slice(n);
   assert.equal(mine.length, 1);
   assert.equal(argOf(mine[0].args, '--resume'), sid1);
@@ -207,11 +213,13 @@ test('promptChangeReason：指纹没变、旧会话没记指纹（改版前的�
   const { router, state, cfg } = setup();
   state.data.sessions.c1 = 'sid-old';
   state.data.sessionStats = { c1: { sid: 'sid-old', turns: 3, ctx: 50000, fp: 'a'.repeat(40) } };
-  assert.match(router.promptChangeReason('c1', { key: 'b'.repeat(40) }), /aaaaaaaaaaaa -> bbbbbbbbbbbb, old session sid-old ~50000 tokens \(threshold 30000\)/);
+  assert.match(router.promptChangeReason('c1', { key: 'b'.repeat(40) }), /aaaaaaaaaaaa -> bbbbbbbbbbbb, old session sid-old ~50000 tokens, ~50000 beyond its first turn \(threshold 30000\)/, '没记第一轮的按 0 算');
   assert.equal(router.promptChangeReason('c1', { key: 'a'.repeat(40) }), '');
-  state.data.sessionStats.c1.ctx = 30000;
-  assert.equal(router.promptChangeReason('c1', { key: 'b'.repeat(40) }), '', '刚好等于门槛不换');
-  state.data.sessionStats.c1.ctx = 50000;
+  state.data.sessionStats.c1.base = 20000;
+  assert.equal(router.promptChangeReason('c1', { key: 'b'.repeat(40) }), '', '对话刚好等于门槛不换');
+  state.data.sessionStats.c1.base = 19999;
+  assert.match(router.promptChangeReason('c1', { key: 'b'.repeat(40) }), /~30001 beyond its first turn/);
+  delete state.data.sessionStats.c1.base;
   state.data.sessionStats.c1.sid = 'sid-older';
   assert.equal(router.promptChangeReason('c1', { key: 'b'.repeat(40) }), '');
   state.data.sessionStats.c1.sid = 'sid-old';
