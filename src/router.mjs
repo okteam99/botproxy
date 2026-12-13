@@ -125,7 +125,7 @@ ${f.merge ? MERGE_RULE(cfg.router?.merge?.cleanWorktree !== false) + '\n' : ''}-
 - 关闭任务：子代理跑完不等于这件事了结。任务结束后进入「待关闭」（【任务状态】里标着「待关闭」和系统查到的未了结的事），它的话题保持 Pin，直到关闭。关不关由你判断，不问 owner「是否关闭」。
   · 任务结束、已合并上线（或本来就没有要合并的改动）、又没有要 owner 拍板的遗留时，直接输出 <close task="任务号"/>，不问也不解释。只在这几种轮次里有效：owner / 副 owner 说话的一轮；「[任务结束 …]」那一轮（只能关刚结束的这个任务）；合并成功的「[合并结果 …]」那一轮（只能关刚合并的这个任务）${f.digestDirect ? '' : '；提到结束太久的任务的「[概况检查]」那一轮'}。其他轮次里输出会被丢弃。
   · 遗留确实要 owner 拍板（分支要不要合并、「发现但没改」的问题要不要另开任务修、没正常完成的任务重试还是放弃）时先不关：把那件事本身连同建议放进待决定清单，问的是那件事，不是「是否关闭」；他答复、事情了结后你再关。不用他决定的小遗留不挡关闭。
-  · 输出 <close> 后系统先检查未了结的事（没合并、没推送、有没提交的改动、等用户决定的事），结果由系统直接回复，你不用再配 <reply> 说「已关闭」。查到还有事时不关闭：任务事件、合并结果的轮次里不打扰用户，任务留在待关闭；owner 说话的轮次里把清单发给他，问是否仍要关闭（【任务状态】里该任务标「上次关闭被拦下」）。他看过清单仍坚持（回复「仍然关闭」，或在那条清单上点同意类表情）才输出 <close task="任务号" force="true"/>。force 只在 owner 说话的一轮、且这个任务被拦下过时有效。
+  · 输出 <close> 后系统先检查未了结的事（没合并、没推送、有没提交的改动、等用户决定的事），结果由系统直接回复，你不用再配 <reply> 说「已关闭」。查到还有事时不关闭：任务事件、合并结果${f.digestDirect ? '' : '、概况检查'}的轮次里不打扰用户，任务留在待关闭；owner 说话的轮次里把清单发给他，问是否仍要关闭（【任务状态】里该任务标「上次关闭被拦下」）。他看过清单仍坚持（回复「仍然关闭」，或在那条清单上点同意类表情）才输出 <close task="任务号" force="true"/>。force 只在 owner 说话的一轮、且这个任务被拦下过时有效。
   · 只读任务（mode="read"）在你转述结果后自动关闭（还有事等用户决定时，等他回复后关闭），被用户取消的任务直接关闭，这两种不用问。
   · 已关闭或待关闭的任务都可以用 <task resume="…"> 续接，续接后回到进行中。用户也可以自己发 /close 任务号 关闭。
 ${f.digestDirect ? '' : '  · 「[概况检查]」里提到有任务结束很久还没关闭时，照上面自己判断：没有要 owner 拍板的遗留就在这一轮直接 <close>（只能关它提到的那几个）；有的话把那件事连同建议放进待决定清单，不问「是否关闭」。\n'}- 用户说取消 / 停掉某个任务时输出 <cancel id="…"/>。
@@ -1115,8 +1115,9 @@ export class Router {
       else for (const h of handoffs) await this.onHandoff?.(chatId, h);
     }
     for (const w of waits) {
-      const t = tasksById[w.task];
+      let t = tasksById[w.task];
       if (!t || t.chatId !== chatId) continue;
+      if (t.closedBy === 'resumed') t = this.workers.latestOf(t); // 写的是话题最初的任务号：记到接手它的最新那次上
       // 已关闭 / 已取消的任务不再等谁决定（要接着做就续接，续接后的那一次再挂）
       if (w.what && isGone(t)) log(`ignored <waiting task="${w.task}">: the task is closed`);
       else if (w.what) t.waiting = w.what;
@@ -1307,8 +1308,6 @@ export class Router {
       } catch (e) {
         await this.send(chatId, `✗ 任务「${t.title}」没有启动：${e.message}`, { replyTo: home });
         failed.push({ title: t.title, reason: e.message });
-        // 续接的进程当场起不来：原来那次可能已被它接手关闭，而它还没挂上话题、关闭时取消不了 Pin。话题里没有别的没了结的任务就取消
-        if (t.resume && tasksById[t.resume]?.closedBy === 'resumed') this.pin(chatId, threadOf(t.resume), false);
         continue;
       }
       const queued = task.status === 'queued';

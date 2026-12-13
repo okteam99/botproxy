@@ -155,6 +155,8 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       remindAfterMs: (cfg.worker.closeRemindHours ?? 24) * 3600_000,
       queueAhead: (t) => workers.queueAhead(t),
       suggest,
+      // 旧做法里概况交给 router：待关闭太久的留在「待关闭」里（带「一直没关」），关不关由它判断，不编成等 owner 回复的事
+      staleAsItems: features(cfg).digestDirect,
     });
   };
   // 观察员给「等你回复」各项写的建议：并进缓存（只留还在列表里的），再按它重新生成概况

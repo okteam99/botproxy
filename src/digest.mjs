@@ -15,7 +15,7 @@ const MARK = { done: '✓', failed: '✗ 失败', cancelled: '⊘ 已取消', ti
  * 返回 { text, hash, items, running, waiting, pending, finished, remind }；remind 是待关闭太久、还没提醒过的任务号；
  * items 是按 1. 2. 3. 编号的等 owner 回复的事（确认请求、等他决定的事、待关闭太久该提醒的），owner 可以直接回「1 同意 2 按建议」。
  */
-export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now(), linkOf = () => '', remindAfterMs = 0, queueAhead = null, suggest = {} }) {
+export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now(), linkOf = () => '', remindAfterMs = 0, queueAhead = null, suggest = {}, staleAsItems = true }) {
   const running = tasks.filter((t) => t.status === 'running');
   // 排队中：超过并发上限，等名额自动启动（queueAhead(t) = 前面还有几个，全 bot 合计；不给就不写）
   const queued = tasks.filter((t) => t.status === 'queued').sort((a, b) => (a.queuedAt || 0) - (b.queuedAt || 0));
@@ -43,7 +43,8 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
   const finished = [...latest.values()].filter((t) => !active(t) && t.endedAt && t.endedAt > since);
   // 编号的待回复事项：等他回复的，加上这次要提醒的待关闭太久的任务
   // （文字里不放精确时长：它是建议缓存的 key 的一部分，要在观察员返回后重新生成时保持不变）
-  const stale = remind.filter((id) => !waitingIds.has(id)).map((id) => ({
+  // staleAsItems = false（旧做法，概况交给 router）：不编号，留在「待关闭」里
+  const stale = remind.filter((id) => staleAsItems && !waitingIds.has(id)).map((id) => ({
     id, title: tasks.find((x) => x.id === id).title, what: `结束超过 ${Math.round(remindAfterMs / 3600_000)} 小时还没关闭`,
   }));
   const items = [...waiting, ...stale].map((w, i) => {

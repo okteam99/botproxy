@@ -625,6 +625,22 @@ test('已关闭的任务不再被挂上 waiting：取消后那一轮以提问收
   assert.equal(T('g-b').waiting, undefined);
 });
 
+test('<waiting> 写的是被续接接手的旧任务号：记到最新那次上', async () => {
+  const { idle, user, inThread, T } = rig([
+    TASK('h-a'), '<reply>做完了</reply>',
+    '<reply>接着改</reply><task resume="h-a" title="继续">做事</task>', '<reply>改好了</reply>',
+    '<reply>有两个方案</reply><waiting task="h-a">选哪个方案</waiting>',
+  ]);
+  await user('做 A');
+  await idle();
+  await inThread('h-a', '再改一下');
+  await idle();
+  assert.equal(T('h-a').closedBy, 'resumed');
+  await user('h-a 怎么样了');
+  await idle();
+  assert.deepEqual([T('h-a').waiting, T('h-a-2').waiting], [undefined, '选哪个方案']);
+});
+
 test('各条关闭路径都清掉 waiting、取消 Pin：/close force、owner 说话轮的强制关闭、取消排队中的（只读自动关、启动时关只读见别的测试）', async () => {
   const { workers, pins, idle, user, T, state } = rig([
     TASK('p-a'), '<reply>做完了，有两个方案。</reply><waiting task="p-a">选哪个方案</waiting>',
@@ -660,7 +676,7 @@ test('各条关闭路径都清掉 waiting、取消 Pin：/close force、owner �
   assert.ok(state.data.tasks['p-q']);
 });
 
-test('续接的进程起不来：原来那次已被它接手关闭时，原话题的 Pin 取消（发消息期间才报错的、续接前就失败的都只按需取消）', async () => {
+test('续接的进程起不来：原来那次回到待关闭（遗留不跟着消失），话题的 Pin 留着；之后关闭以它为准并取消 Pin', async () => {
   const { workers, pins, idle, user, inThread, T, router } = rig([
     TASK('f-a'), '<reply>做完了</reply>',
     '<reply>接着改</reply><task resume="f-a" title="继续">做事</task>', '<silent/>', // 后一条是「任务没有启动」那一轮
@@ -670,13 +686,15 @@ test('续接的进程起不来：原来那次已被它接手关闭时，原话�
   await user('做 A');
   await idle();
   const anchor = T('f-a').anchor;
-  T('f-a').sessionId = 'bad\0id'; // spawn 当场抛错（参数里有 \0），这时原来那次已经被续接关闭
+  T('f-a').sessionId = 'bad\0id'; // spawn 当场抛错（参数里有 \0），这时原来那次已经被续接关闭过
   await inThread('f-a', '再改一下');
   await idle();
-  assert.equal(T('f-a').closedBy, 'resumed');
   assert.deepEqual([T('f-a-2').closedBy, Boolean(T('f-a-2').startError)], ['auto', true]);
+  assert.deepEqual([isOpen(T('f-a')), T('f-a').closedBy], [true, undefined]);
+  assert.deepEqual(pins, [`+${anchor}`]);
+  assert.equal(workers.closeTask('f-a', 'c1').task.id, 'f-a'); // 关的是它本身，不是没起来的那次
   assert.deepEqual(pins, [`+${anchor}`, `-${anchor}`]);
-  // 发开始消息期间才报 spawn 错误：续接的那一次已经挂上原话题，关闭时照常取消，只取消一次
+  // 发开始消息期间才报 spawn 错误：同样还回待关闭，Pin 不取消
   await user('做 B');
   await idle();
   const b = T('f-b').anchor;
@@ -688,7 +706,8 @@ test('续接的进程起不来：原来那次已被它接手关闭时，原话�
   await inThread('f-b', '再改一下');
   await idle();
   assert.deepEqual([T('f-b-2').closedBy, Boolean(T('f-b-2').startError)], ['auto', true]);
-  assert.deepEqual(pins.filter((p) => p.endsWith(b)), [`+${b}`, `-${b}`]);
+  assert.equal(isOpen(T('f-b')), true);
+  assert.deepEqual(pins.filter((p) => p.endsWith(b)), [`+${b}`]);
 });
 
 // ---------- 概况与提醒 ----------
@@ -721,6 +740,11 @@ test('任务概况统计待关闭；待关闭超过设定时间的记进 remind�
   const only = buildDigest({ tasks: [T('stale', { endedAt: now - 25 * H })], now, remindAfterMs: 24 * H });
   assert.deepEqual([only.pending, only.items.length], [1, 1]);
   assert.doesNotMatch(only.text, /待关闭（/);
+  // 旧做法（概况交给 router 判断）：不编成等 owner 回复的事，留在「待关闭」里，仍记进 remind
+  const legacy = buildDigest({ tasks: [T('stale', { endedAt: now - 25 * H })], now, remindAfterMs: 24 * H, staleAsItems: false });
+  assert.deepEqual([legacy.items.length, legacy.remind], [0, ['stale']]);
+  assert.match(legacy.text, /等你回复 0 · 待关闭 1 ·[\s\S]*· stale {2}标题stale（✓，已结束 25 小时 0 分钟，一直没关）/);
+  assert.doesNotMatch(legacy.text, /按编号答复/);
 });
 
 test('任务概况的「等你回复」不算已关闭 / 已取消的任务：残留的 waiting、挂在它们身上的确认请求都不列', () => {
