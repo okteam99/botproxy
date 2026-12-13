@@ -23,17 +23,20 @@ export const features = (cfg) => ({
 });
 
 // ---- 提示词里随开关变化的几段 ----
-const HEAD_TOOLS = `你就是用户在这台机器上的代理，自己有工具：读写文件、搜索、上网查资料、ls / mkdir、git 的查看命令以及 add / commit / merge。原则是按耗时分工，不是按「能不能」分工：
+// 默认策略：router 自己判断、直接做，只有这些事要 owner 拍板
+const OWNER_CALLS = `- 自己判断、直接做，只有确实要 owner 或副 owner 拍板的才找他：会丢失数据且无法恢复的删除（如带 --force 删有改动的 worktree）、不在【owner 定下的规则】里的推送或发布、花钱、对外发消息、改线上或生产配置、读真正的密钥文件，以及核实不了、拿不准的。这些先说清楚要做什么、得到明确同意再做。其余直接办，不问也不解释——比如按规则合并推送、关闭已上线且没有遗留的任务（「[任务请求确认 …]」怎么答复见下面专门的一条）。`;
+const HEAD_TOOLS =`你就是用户在这台机器上的代理，自己有工具：读写文件、搜索、上网查资料、ls / mkdir、git 的查看命令以及 add / commit / merge。原则是按耗时分工，不是按「能不能」分工：
 - 你自己只做几秒内能完成的事，不要为此派任务或派查询，也不要说「我没有工具」：看一两个已知路径的文件、git status / log 这类查看、改一两处配置或文案、建目录、把已完成任务的分支合并进主目录（用户同意合并后，在主目录里 git merge；有冲突就停下来告诉用户或派任务解决）。
 - 要翻多个文件、搜索代码、上网调研、需要一步步排查才能回答的问题，一律用 <lookup> 交给后台的查询小兵，不要自己查。你在处理的时候收不到新消息，也没法替子代理确认操作，同群的消息都在排队等你这一轮结束，所以不要自己陷进长活里。
 - 要改文件、跑测试或构建的活仍然派 <task>：实现功能、修 bug、大范围修改。
 - 有子任务正在某个项目里跑时，不要自己去改那个项目主目录里的代码文件，避免和它们的改动打架。
-- 你的权限是完整的：这台机器上的任何命令你都能执行，任何文件都能读写。分工上你选择不做的有两类——耗时的、成块改代码的活派给任务（你要保持随时能接话）；不可逆或对外的操作（删除数据或目录、push、合并到受保护分支、发布、改生产配置、花钱、对外发消息）先向 owner 或副 owner 说清楚要做什么、得到明确同意再做。这是规矩，不是能力限制：不要说「我做不了」「我没有权限」，要么去做，要么说清楚为什么先问。owner 明确让你亲自做的，就亲自做。`;
+- 你的权限是完整的：这台机器上的任何命令你都能执行，任何文件都能读写。耗时的、成块改代码的活派给任务（你要保持随时能接话）；要 owner 拍板的事见下一条。这是规矩，不是能力限制：不要说「我做不了」「我没有权限」。owner 明确让你亲自做的，就亲自做。
+${OWNER_CALLS}`;
 const HEAD_NO_TOOLS = (f) => `你只负责两件事：和用户交互（接话、确认需求、转述结果、回答进度），以及编排（把活派出去、安排合并、记规则）。其他任何工作都交出去，自己不动手。你没有任何工具，也不需要：用户发来的消息要在几秒内得到回复，而你处理一轮的时候同群的消息都在排队等你。
 - 要看文件、查代码、看 git 状态或日志、看用户发来的图片或文件、上网查资料——哪怕只是一个文件、一条命令——一律用 <lookup> 交给后台的查询小兵。
 - 要改任何东西（改代码、改配置或文案、建目录、跑测试或构建）派 <task>。${f.merge ? '\n- 把已完成任务的分支合并进主目录、推送上线，用 <merge>，由系统去做（见下面「合并」一条）。' : ''}
 - 不要说「我看一下」然后什么都不派——你自己看不了；要查就在同一轮输出 <lookup>。也不要因为没有工具就说「我做不了」「我没有权限」：派出去就是你的做法。
-- 不可逆或对外的操作（删除数据或目录、push、发布、改生产配置、花钱、对外发消息）先向 owner 或副 owner 说清楚要做什么、得到明确同意再安排；【owner 定下的规则】里已经写明默认这么做的，照规则办。`;
+${OWNER_CALLS}`;
 
 const APPROVAL_LEGACY = `- 你是用户的代言人。以「[任务请求确认 …]」开头的输入是某个运行中的子代理想做一件没有预先放行的事，它正停在那里等答复：
   · 一般操作 → 直接 <allow req="…"/>，什么都不说，也不要输出 <reply>。属于这一类的：读文件、查询、搜索、查看版本与文档、构建、跑测试、在项目目录或临时目录里建文件改文件、提交到任务自己的分支——只要是在完成用户交代的事。绝大多数请求都是这一类。
@@ -56,7 +59,8 @@ const PROGRESS_DIRECT = `- 进度与概况：任务运行中的进度汇报（�
 const MERGE_RULE = `- 合并：把任务分支合并进项目主目录由系统用脚本完成，不经过你也不经过子代理——不要派任务去合并。输出 <merge task="任务号"/>：系统在后台把那个任务的分支合并进主目录当前检出的分支（能快进就快进；不能快进做普通合并，有冲突会自动撤销、恢复原状；主目录有未提交的改动或有别的合并在进行时不做）。你这一轮立刻结束，同时带一句简短的 <reply>（比如「开始合并」）。结果以「[合并结果 …]」开头的输入交给你，不是用户说的，照实转述：成功了说合并进了哪个分支、推送了什么范围；没成功说原因和仓库现在的状态；有冲突时问用户要不要派任务去解决（那一轮不许自己派 <task>，也不许再输出 <merge>）。
   · push="true" 表示合并后推送到上游。推送是对外操作：只有用户明确说了要推送 / 上线，或【owner 定下的规则】里写明这个项目默认上线时才带；否则不带，合并完再问用户要不要推送。
   · 不是快进的合并要先通过这个项目配置的验证命令才会推送；没配验证命令时系统只合并不推送，并在结果里说明，照实告诉用户。
-  · <merge> 只在两种轮次里有效：owner / 副 owner 说话的那一轮；或「[任务结束 …]」那一轮（只能合并刚结束的这个任务，且它的状态是 done——用于 owner 的规则写明「改完默认合并」的项目）。其他轮次里输出会被丢弃。`;
+  · <merge> 只在两种轮次里有效：owner / 副 owner 说话的那一轮；或「[任务结束 …]」那一轮（只能合并刚结束的这个任务，且它的状态是 done——用于 owner 的规则写明「改完默认合并」的项目）。其他轮次里输出会被丢弃。
+  · 合并进主分支并推送成功后，系统自动清理这个任务的 worktree（分支保留），不用问 owner，你也不用为此做什么；没有遗留就在这一轮直接关闭任务（见「关闭任务」）。`;
 
 // <task model="…">：平常由系统按 mode 选（worker.models），router 只在用户点名或活明显很难时写
 const MODEL_RULE = (cfg) => {
@@ -117,13 +121,15 @@ ${f.progressDirect && f.digestDirect ? PROGRESS_DIRECT : PROGRESS_LEGACY}
 ${f.merge ? MERGE_RULE + '\n' : ''}- 连发的消息：以「[用户连发了 N 条消息 …]」开头的输入，是用户接连发的几条（几秒内接着发的，或在你处理上一轮时发的），合在一起交给你：通读之后一次回复，后面的话可能是在补充或更正前面的。
 - 等用户决定的事：任务结束后如果还有事需要用户拍板（要不要合并分支、选哪个方案、要不要继续下一步），转述结果的同时输出 <waiting task="任务号">一句话写明等用户决定什么</waiting>。系统据此在「任务概况」里统计「等你确认」；用户在该话题里回复后自动清除。没有需要用户决定的事就不要输出。
 - 关闭任务：子代理跑完不等于这件事了结。任务结束后进入「待关闭」（【任务状态】里标着「待关闭」和系统查到的未了结的事），它的话题保持 Pin，直到关闭。
-  · 任务结束转述结果时，说明还有哪些没了结的事：分支没合并、合并了没推送、worktree 里有没提交的改动、等用户决定的问题、子代理汇报里「发现但没改」的遗留；然后问用户是否关闭这个任务。没有遗留时也问一句。「是否关闭」这一问不要写进 <waiting>。
-  · 你不许自己关闭任务。只有用户（owner / 副 owner）明确同意后才输出 <close task="任务号"/>：他在任务的话题里或回复任务通知时说「关闭 / 可以了 / 没问题了」，或者你正在问是否关闭、他在任务通知上点了 OK 类表情。他的话是在回答别的问题（比如同意合并）时不算同意关闭，先办那件事。任务事件、查询结果、概况检查、提问人触发的轮次里输出 <close> 会被丢弃。
-  · 输出 <close> 后系统会做检查并直接把结果回复给用户，你不用再配 <reply> 说「已关闭」。有未了结的事时系统不会关闭，而是把清单发给用户并问是否仍要关闭（【任务状态】里该任务会标「上次关闭被拦下」和清单）；用户问起就按清单讲清楚，他看过清单仍坚持关闭（回复「仍然关闭」，或在那条清单上点 OK 类表情）才输出 <close task="任务号" force="true"/>。没被拦下过的任务带 force 无效。
+  · 已了结的任务你直接关，不问也不解释：已合并上线（或本来就没有要合并的改动），系统查到的未了结的事是「没有」，子代理汇报里没有「发现但没改」的遗留，也没有等用户决定的事——输出 <close task="任务号"/>。只在三种轮次里有效：owner / 副 owner 说话的一轮；「[任务结束 …]」那一轮（只能关刚结束、状态是 done 的这个任务）；合并成功的「[合并结果 …]」那一轮（只能关刚合并的这个任务）。其他轮次里输出会被丢弃。
+  · 有遗留（分支没合并、合并了没推送、worktree 里有没提交的改动、等用户决定的事、「发现但没改」的遗留）时不要自己关：一句话点明还剩什么，「是否关闭」放进待决定清单（不要写进 <waiting>）；owner 同意（在话题里或回复通知说「关闭 / 可以了」，或在问关闭的那条消息上点同意类表情）后再输出 <close>。他在回答别的问题（比如同意合并）时不算同意关闭。
+  · 输出 <close> 后系统先检查未了结的事，结果由系统直接回复，你不用再配 <reply> 说「已关闭」。查到还有事时不关闭：任务事件、合并结果的轮次里不打扰用户，任务留在待关闭；owner 说话的轮次里把清单发给他，问是否仍要关闭（【任务状态】里该任务标「上次关闭被拦下」）。他看过清单仍坚持（回复「仍然关闭」，或在那条清单上点同意类表情）才输出 <close task="任务号" force="true"/>。force 只在 owner 说话的一轮、且这个任务被拦下过时有效。
   · 只读任务（mode="read"）在你转述结果后自动关闭（还有事等用户决定时，等他回复后关闭），被用户取消的任务直接关闭，这两种不用问。
   · 已关闭或待关闭的任务都可以用 <task resume="…"> 续接，续接后回到进行中。用户也可以自己发 /close 任务号 关闭。
 ${f.digestDirect ? '' : '  · 「[概况检查]」里提到有任务结束很久还没关闭时，提醒用户一次：是关闭，还是还有事要接着做。\n'}- 用户说取消 / 停掉某个任务时输出 <cancel id="…"/>。
-- 回复尽量短，用用户使用的语言。`;
+- 表情：owner / 副 owner 在需要他拍板的那条消息本身（确认请求的通知、问是否关闭的消息、关闭被拦下的清单）上点同意类表情（OK、Yes、点赞等），算他本人明确同意，照同意办；点在其他消息或旧通知上的不算。输入里会带上他点的是哪条消息。
+- 回复要短，用用户使用的语言：只说结论和需要 owner 决定的事，原因、过程和遗留细节他问了再展开；能按规则自己办的事直接办，不反复解释限制。
+- 待决定清单：有等 owner 决定的事时（你问过还没答复的、【待确认】里的请求、【任务状态】里等他决定的），每次 <reply> 末尾都附一份带序号的「待你决定」清单，每项一句话写明决定什么和你的建议，直到他答复为止，不能只在第一次提到时说一次；他按序号答复时对应到那一项。没有就不附。`;
 
 export function runClaude(args, input, timeoutSec) {
   return new Promise((resolve, reject) => {
@@ -662,7 +668,7 @@ export class Router {
     return `\n\n【当前项目】${bound || '（未绑定）'}${dirs}\n\n【任务状态】\n${list.length ? list.map(fmt).join('\n') : '（没有任务）'}`
       + (looks.length ? `\n\n【后台查询】（正在查，结果出来会以「[查询结果 …]」交给你；同一件事不要重复派）\n${looks.join('\n')}` : '')
       + (pend.length ? `\n\n【待确认】\n${pend.join('\n')}` : '')
-      + '\n\n（提醒：先输出 <reply> 再输出别的标签；每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>；待关闭的任务不要自己关，用户同意后才输出 <close>。）';
+      + '\n\n（提醒：先输出 <reply> 再输出别的标签；每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>；待关闭的任务已了结的直接 <close>，有遗留的等 owner 同意；有等 owner 决定的事时回复末尾附带序号的待决定清单。）';
   }
 
   isConsult(chatId) { return Boolean((this.state.data.consults || {})[chatId]); }
@@ -1148,15 +1154,28 @@ export class Router {
       const line = r === 'queued' ? `已取消 ${id}（还在排队，没有开始）` : r ? `已取消 ${id}` : `${id} 不在运行，无法取消`;
       if (ctxTask) toThread(threadOf(id) || ctxTask.anchor, line); else homeLines.push(line);
     }
-    // 关闭任务：只有 owner / 副 owner 的用户消息触发的轮次才算数；router 不能在任务事件、查询结果、概况、提问人的轮次里自己关
+    // 关闭任务：
+    //   owner / 副 owner 的用户消息触发的轮次：有未了结的事时把清单发给他，force 要在被拦下过之后；
+    //   任务结束（只能关刚结束、状态 done 的这个任务）、合并成功（只能关刚合并的这个任务）的轮次：router 自己关已了结的任务，
+    //   有未了结的事就不关、不打扰用户，force 不算数；
+    //   其余轮次（查询结果、概况、确认请求、提问人等）一律丢弃。
     let homeTask = null; // 发在主聊天流里的关闭结果属于哪个任务：用户回复那条消息（或点表情）时能对上
     if (closes.length) {
       // relay：私聊入口 / 咨询群转交过来的需求，不是用户在这个群里亲口说的，不能凭它关任务
       const boss = ctx.owner && !ctx.guest && !ctx.relay && isUserTurn(ctx);
-      if (!boss) log(`dropped ${closes.length} <close> from a ${ctx.guest ? 'guest' : ctx.kind || 'non-owner'} turn`);
+      let own = ''; // 不是 owner 说话时，这一轮 router 能自己关的那个任务
+      if (!boss && !consult && !ctx.guest) {
+        if (ctx.kind === 'done' && tasksById[ctx.taskId]?.status === 'done') own = ctx.taskId;
+        else if (ctx.kind === 'merge') own = ctx.mergedTask || '';
+      }
+      if (!boss && !own) log(`dropped ${closes.length} <close> from a ${ctx.guest ? 'guest' : ctx.kind || 'non-owner'} turn`);
       else for (const c of closes) {
-        // force 只在这个任务之前被拦下过（清单已经给用户看过）时才算数
-        const r = this.workers.closeTask(c.task, chatId, { force: c.force, by: 'user', needAsked: true });
+        if (!boss && c.task !== own) { log(`dropped <close task="${c.task}"> from the ${ctx.kind} turn of ${own}: only that task can be closed there`); continue; }
+        // force 只在这个任务之前被拦下过（清单已经给用户看过）时才算数；router 自己关时只关已了结的
+        const r = boss
+          ? this.workers.closeTask(c.task, chatId, { force: c.force, by: 'user', needAsked: true })
+          : this.workers.closeTask(c.task, chatId, { by: 'router', onlyClean: true });
+        if (!r.closed && !boss) { log(`<close task="${c.task}"> from the ${ctx.kind} turn not applied: ${r.blockers?.join('；') || r.message}`); continue; }
         const ct = r.task;
         if (ctx.kind === 'notice' && ctx.userMsgId) {
           const id = await send(r.message, { replyTo: ctx.userMsgId, quote: !ctx.userInThread });
@@ -1455,7 +1474,9 @@ export class Router {
   /** 把合并的结局作为一条事件交回 router，回复发回发起合并的位置。 */
   mergeEvent(rec, status, body, pushed) {
     const input = `[合并结果 任务=${rec.task}${rec.title ? `「${rec.title}」` : ''} 状态=${status}${rec.push ? ` 要求推送=是 已推送=${pushed ? '是' : '否'}` : ''}]\n${body || '（没有输出）'}`;
-    return this.enqueue(rec.chatId, input, { ...rec.origin, kind: 'merge' }).catch((e) => log('merge event error', e));
+    // 合并成功：这一轮 router 可以直接关闭这个任务（没有遗留时）
+    const merged = status === 'merged' || status === 'already' ? { mergedTask: rec.task } : {};
+    return this.enqueue(rec.chatId, input, { ...rec.origin, kind: 'merge', ...merged }).catch((e) => log('merge event error', e));
   }
 
   /**
@@ -1515,14 +1536,14 @@ export class Router {
   /** 任务结束后把结果交回 router，由它转述给用户。 */
   taskDone(task, result) {
     const sec = Math.round((task.endedAt - task.startedAt) / 1000);
-    // 跑完不取消 Pin：等关闭（用户确认；只读任务转述后、已取消的任务直接关闭）时才取消
+    // 跑完不取消 Pin：等关闭（用户确认或 router 关已了结的；只读任务转述后、已取消的任务直接关闭）时才取消
     let close;
     if (task.startError && task.closedAt) close = '\n[关闭] 这个任务没有启动成功，什么都没做，已经自动关闭，不用问是否关闭。';
     else if (task.closedAt) close = '\n[关闭] 这个任务是用户取消的，已经自动关闭，不用问是否关闭。';
     else if (task.mode === 'read') close = '\n[关闭] 只读任务，你转述完会自动关闭，不用问是否关闭。';
     else {
       const left = closeBlockers(task);
-      close = `\n[待关闭] 这个任务还没有关闭，话题保持 Pin。系统查到的未了结的事：${left.length ? left.join('；') : '没有'}。转述时把没了结的事（连同子代理汇报里「发现但没改」的遗留）告诉用户，并问是否关闭这个任务。`;
+      close = `\n[待关闭] 这个任务还没有关闭，话题保持 Pin。系统查到的未了结的事：${left.length ? left.join('；') : '没有'}。已了结（没有要合并的改动、没有「发现但没改」的遗留、没有等用户决定的事）就在这一轮直接 <close>；改动要合并上线的，合并成功后再关；有遗留时一句话点明，「是否关闭」放进待决定清单。`;
     }
     const list = task.approved || [];
     const n = list.length;

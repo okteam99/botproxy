@@ -668,7 +668,7 @@ export class Workers {
     return t;
   }
 
-  /** 记为已关闭。by: user（用户确认）| auto（只读 / 已取消，自动）| resumed（被续接接手）| legacy（升级前结束的）。left: 强制关闭时留下的未了结的事。 */
+  /** 记为已关闭。by: user（用户确认）| router（router 关已了结的任务）| auto（只读 / 已取消，自动）| resumed（被续接接手）| legacy（升级前结束的）。left: 强制关闭时留下的未了结的事。 */
   markClosed(t, by, left = [], { quiet = false } = {}) {
     t.closedAt = Date.now();
     t.closedBy = by;
@@ -684,9 +684,10 @@ export class Workers {
   /**
    * 关闭一个已经跑完的任务。有未了结的事时不关闭，返回清单；force 才强制关闭。
    * needAsked：force 只有在这个任务之前被拦下过（清单已经给用户看过）时才算数——router 的 <close force> 用它，免得第一次就带 force 绕过确认。
+   * onlyClean：router 自己关（没有 owner 同意）时用——有未了结的事就不关，也不记「被拦下」（清单没给用户看过，之后的 force 不能凭它算数）。
    * 返回 { closed, task, blockers, message }，message 是给用户看的一句话。
    */
-  closeTask(id, chatId, { force = false, by = 'user', needAsked = false } = {}) {
+  closeTask(id, chatId, { force = false, by = 'user', needAsked = false, onlyClean = false } = {}) {
     let t = this.state.data.tasks[id];
     if (!t || t.chatId !== chatId) return { closed: false, message: `找不到任务 ${id || '（未指定）'}。` };
     if (t.closedBy === 'resumed') t = this.latestOf(t); // 已经被续接接手：要关的是最新的那一次
@@ -695,6 +696,7 @@ export class Workers {
     if (t.status === 'queued') return { closed: false, task: t, message: `${t.id} 还在排队，没有开始；不要了发 /cancel ${t.id}。` };
     if (t.closedAt) return { closed: false, task: t, message: `${t.id} 已经关闭。` };
     const blockers = closeBlockers(t);
+    if (blockers.length && onlyClean) return { closed: false, task: t, blockers, message: '' };
     if (blockers.length && !(force && (!needAsked || t.closeRefusedAt))) {
       t.closeRefusedAt = Date.now();
       t.closeRefused = blockers;
