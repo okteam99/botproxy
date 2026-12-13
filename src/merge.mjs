@@ -99,20 +99,55 @@ export function describeMerge(r) {
     if (r.before) parts.push(r.restored ? `主目录保持在合并前的状态（HEAD ${r.before}）。` : `主目录可能处于不完整的状态（当前 HEAD ${r.after || '未知'}），需要人工检查。`);
   }
   if (r.worktreeDirty) parts.push(`注意：任务的 worktree（${r.worktree}）里还有 ${r.worktreeDirty} 个文件的改动没有提交，这些不在这次合并里。`);
+  if (r.cleanup) parts.push(r.cleanup.done ? `任务的 worktree（${r.worktree}）已清理${r.cleanup.reason ? `（${r.cleanup.reason}）` : ''}，分支 ${r.branch} 保留。` : `任务的 worktree（${r.worktree}）没有清理：${r.cleanup.reason}。`);
   return parts.join('\n');
 }
 
-async function doMerge({ repo, branch, push = false, verify = '', worktree = '', verifyTimeoutSec = 900, pushTimeoutSec = 120, log = () => {} }) {
+/**
+ * 合并结果已经在远端后清理任务的 worktree：只用 git worktree remove（不加 --force），分支保留。
+ * 有没提交的改动、或 worktree 里有没合并进去的提交时不动。永不抛错，返回 { done, reason }。
+ */
+async function cleanWorktreeAfterPush({ repo, worktree, head, log }) {
+  try {
+    if (!fs.existsSync(worktree)) {
+      await run('git', ['-C', repo, 'worktree', 'prune']);
+      return { done: true, reason: '目录早已不在' };
+    }
+    if (fs.realpathSync(worktree) === fs.realpathSync(repo)) return { done: false, reason: '它就是主目录' };
+    const ws = await run('git', ['-C', worktree, 'status', '--porcelain']);
+    if (ws.code !== 0) return { done: false, reason: `读不到它的状态：${tailOf(ws.err, 200)}` };
+    if (ws.out) return { done: false, reason: `里面有 ${ws.out.split('\n').length} 个文件的改动没有提交` };
+    const wh = await run('git', ['-C', worktree, 'rev-parse', 'HEAD']);
+    if (wh.code !== 0 || (await run('git', ['-C', repo, 'merge-base', '--is-ancestor', wh.out, head])).code !== 0) {
+      return { done: false, reason: '里面有没合并进去的提交' };
+    }
+    const rm = await run('git', ['-C', repo, 'worktree', 'remove', worktree]);
+    if (rm.code !== 0) {
+      log(`worktree cleanup failed: ${worktree} — ${tailOf(rm.err, 300).split('\n')[0]}`);
+      return { done: false, reason: `git worktree remove 失败：${tailOf(rm.err, 200).replace(/\s*\n\s*/g, ' / ') || `退出码 ${rm.code}`}` };
+    }
+    return { done: true, reason: '' };
+  } catch (e) {
+    log(`worktree cleanup error: ${worktree} — ${e?.message || e}`);
+    return { done: false, reason: `清理出错：${e?.message || e}` };
+  }
+}
+
+async function doMerge({ repo, branch, push = false, verify = '', worktree = '', cleanWorktree = false, verifyTimeoutSec = 900, pushTimeoutSec = 120, log = () => {} }) {
   const r = {
     status: 'failed', ff: false, repo, branch, target: '', before: '', after: '', beforeFull: '', afterFull: '', commits: 0, conflicts: [],
-    verify: null, pushed: false, push: null, pushSkipped: '', restored: false, reason: '', worktree, worktreeDirty: 0, text: '',
+    verify: null, pushed: false, push: null, pushSkipped: '', restored: false, reason: '', worktree, worktreeDirty: 0, cleanup: null, text: '',
   };
   const g = (...args) => run('git', ['-C', repo, ...args]);
   const done = (status, reason = '') => {
     r.status = status;
     if (reason) r.reason = reason;
+    // 要求清理但没走到清理那一步：写明为什么没清理
+    if (cleanWorktree && worktree && !r.cleanup) {
+      r.cleanup = { done: false, reason: status !== 'merged' && status !== 'already' ? '合并没有成功' : !push ? '这次没有要求推送' : '合并结果没有推送到远端' };
+    }
     r.text = describeMerge(r);
-    log(`merge ${branch} -> ${repo}: ${status}${r.pushed ? ' (pushed)' : ''}${r.reason ? ` — ${r.reason.split('\n')[0]}` : ''}`);
+    log(`merge ${branch} -> ${repo}: ${status}${r.pushed ? ' (pushed)' : ''}${r.cleanup?.done ? ' (worktree cleaned)' : ''}${r.reason ? ` — ${r.reason.split('\n')[0]}` : ''}`);
     return r;
   };
   const refuse = (reason) => { if (push) r.pushSkipped = '没有合并'; return done('refused', reason); };
@@ -220,15 +255,16 @@ async function doMerge({ repo, branch, push = false, verify = '', worktree = '',
   }
 
   // ---- 5. 推送 ----
+  let onRemote = false; // 合并结果已经在远端：这次推送成功，或上游早已包含
   if (push) {
     if (!up) r.pushSkipped = `主目录的分支 ${r.target} 没有设置上游分支，不知道推到哪里`;
     else if (untested && !verify) r.pushSkipped = '不是快进的合并，没有配置验证命令（router.merge.verify），按规定没有推送';
-    else if (ahead === 0) r.pushSkipped = `上游 ${up.remote}/${up.ref} 已经包含这些提交，没有需要推送的`;
+    else if (ahead === 0) { onRemote = true; r.pushSkipped = `上游 ${up.remote}/${up.ref} 已经包含这些提交，没有需要推送的`; }
     else {
       const now = await head();
       const p = await run('git', ['-C', repo, 'push', up.remote, `${now}:refs/heads/${up.ref}`], { timeoutSec: pushTimeoutSec });
       if (p.code === 0) {
-        r.pushed = true;
+        r.pushed = onRemote = true;
         const count = up.tracking ? Number((await g('rev-list', '--count', `${up.tracking}..${now}`)).out) : null;
         r.push = { remote: up.remote, ref: up.ref, from: short(up.tracking), to: short(now), count: Number.isFinite(count) ? count : null };
       } else {
@@ -236,6 +272,9 @@ async function doMerge({ repo, branch, push = false, verify = '', worktree = '',
       }
     }
   }
+
+  // ---- 6. 清理任务 worktree：只在合并结果已经在远端时；失败只记下原因，不影响合并结果 ----
+  if (cleanWorktree && worktree && onRemote) r.cleanup = await cleanWorktreeAfterPush({ repo, worktree, head: await head(), log });
   return done(r.status);
 }
 
@@ -251,7 +290,8 @@ export async function mergeBranch(opts = {}) {
     try { return await doMerge({ ...opts, log: safeLog }); } catch (e) {
       const r = {
         status: 'failed', ff: false, repo: opts.repo, branch: opts.branch, target: '', before: '', after: '', commits: 0, conflicts: [], verify: null,
-        pushed: false, push: null, pushSkipped: opts.push ? '合并出错' : '', restored: false, reason: tailOf(e?.stack || e?.message || e, 600), worktree: opts.worktree || '', worktreeDirty: 0, text: '',
+        pushed: false, push: null, pushSkipped: opts.push ? '合并出错' : '', restored: false, reason: tailOf(e?.stack || e?.message || e, 600), worktree: opts.worktree || '', worktreeDirty: 0,
+        cleanup: opts.cleanWorktree && opts.worktree ? { done: false, reason: '合并出错' } : null, text: '',
       };
       // 出错时如果停在合并中，尽量恢复
       try {
