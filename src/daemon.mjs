@@ -21,7 +21,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     if (!opts?.replyTo || !r?.threadId) return;
     const th = ((state.data.threads ||= {})[opts.replyTo] ||= { n: 0 });
     th.threadId = r.threadId;
-    th.n += 1;
+    th.n += r.parts || 1; // 长消息拆成几条发的，按条数算
     th.pos = r.threadPos ?? th.n;
   };
   // 主聊天流里最近说过的话（给判断要不要发概况用）

@@ -19,7 +19,7 @@ function fakeLark() {
   class Client {
     constructor() {
       this.im = { v1: { message: {
-        reply: async (req) => { calls.push({ api: 'reply', ...req }); return { data: { message_id: `om${++n}` } }; },
+        reply: async (req) => { calls.push({ api: 'reply', ...req }); return { data: { message_id: `om${++n}`, thread_id: 'omt1', thread_message_position: n } }; },
         create: async (req) => { calls.push({ api: 'create', ...req }); return { data: { message_id: `om${++n}` } }; },
       } } };
     }
@@ -72,6 +72,18 @@ test('续接：新指令完整发进原任务的话题；指令为空时不多�
   const again = await setup({ big: { id: 'big', title: '大任务', anchor: 'a1', status: 'done', chatId: 'c1' } });
   await again.router.startTasks('c1', [{ prompt: '  ', title: '空', mode: 'write', cwd: '', resume: 'big', slug: '' }], { senderId: 'owner' });
   assert.equal(again.inThread('a1').length, 1, '只有开始那条');
+});
+
+test('飞书通道：拆成几条发时返回第一条的 id、最后一条的话题位置和条数；只有一条时照旧', async () => {
+  const { lark } = fakeLark();
+  const t = await feishuTransport({ feishu: { appId: 'a', appSecret: 's', domain: 'feishu' } }, lark);
+  const r = await t.send('c1', longPrompt, { replyTo: 'a1' });
+  assert.equal(r.id, 'om1');
+  assert.equal(r.threadId, 'omt1');
+  assert.ok(r.parts >= 3);
+  assert.equal(r.threadPos, r.parts, '位置是最后一条的');
+  const one = await t.send('c1', '短的', { replyTo: 'a1' });
+  assert.equal(one.parts, undefined);
 });
 
 test('chunkText：没有换行的长文按上限硬切，内容一字不丢', () => {
