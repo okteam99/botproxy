@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
-import { paths, log, HOME, MODEL_DEFAULTS } from './config.mjs';
+import { paths, log, HOME, MODEL_DEFAULTS, ROTATE_DEFAULTS } from './config.mjs';
 const FILES_DIR = `${HOME}/files`;
 import path from 'node:path';
 import fs from 'node:fs';
 import { parseRouterOutput, slugify, replyStreamer, topLevel } from './parse.mjs';
+import { findTranscript, transcriptTail, promptChangeMin } from './session-prefix.mjs';
 import { rulesBlock, applyMemory, MEMORY_PROMPT } from './memory.mjs';
 import { runClaudeStream, ClaudeSession, supportsSnapshotFlag } from './claude-proc.mjs';
 import { usageEnabled } from './usage.mjs';
@@ -149,6 +150,12 @@ export function runClaude(args, input, timeoutSec) {
 const SUMMARY_REQUEST = `[系统：这不是用户说的。这段对话太长了，接下来要换一个新的会话接着做，请为新会话写一份交接摘要。]
 写清楚：用户是谁、在做什么项目、长期的偏好和约定；最近在谈的事和各自的结论；还没了结的事（等用户答复的问题、说好要做但还没派的活、要等的结果）；最近几轮对话的要点（谁说了什么、你答了什么）。
 任务的实时状态和 owner 的规则每一轮都会另外给，不用抄。不超过 1500 字。只输出 <summary>…</summary>，不要输出任何别的标签。`;
+
+// 会话前缀变了时写摘要：不续接旧会话（那样要按新前缀把整段历史重写一遍缓存），由小模型单独读旧会话记录的末尾来写
+const TRANSCRIPT_SUMMARY_PROMPT = `你在为一个飞书 bot 的「大总管」会话写交接摘要。大总管代表用户和他对话，把要查的、要改的事派给后台的查询和任务。这个会话要换成新的会话接着做，新会话看不到旧对话，只能看到你写的摘要。
+输入是旧会话最后一段对话的记录，按时间顺序：「〔输入〕」是大总管收到的消息（用户说的话，或系统发来的任务结束、确认请求等事件），「〔回复〕」是大总管的输出（<reply> 是发给用户的话，<task>、<lookup> 等是派出的活）。记录可能从中间开始，单条过长的已截断。
+写清楚：用户是谁、在做什么项目、长期的偏好和约定；最近在谈的事和各自的结论；还没了结的事（等用户答复的问题、说好要做但还没派的活、要等的结果）；最近几轮对话的要点（谁说了什么、大总管答了什么）。
+只根据记录写，记录里没有的不要编。任务的实时状态和 owner 的规则新会话每一轮都会另外给，不用抄。不超过 1500 字。只输出 <summary>…</summary>，不要输出任何别的内容。`;
 
 /** 小模型判断（不带工具、带超时）：确认处理层、进度检查、概况观察员都用它。 */
 export function runSmall(systemPrompt, input, { model = 'haiku', timeoutSec = 60 } = {}) {
@@ -524,6 +531,7 @@ export class Router {
    */
   async ask(chatId, input, io = {}) {
     const spec = await this.launchSpec(chatId);
+    await this.rotateOnPromptChange(chatId, spec);
     input = this.handover(chatId) + input;
     let r = null;
     if (this.persistCfg.enabled && this.persistOk(chatId)) {
@@ -643,8 +651,10 @@ export class Router {
     if (stats.sid !== sid) Object.assign(stats, { sid, turns: 0, ctx: 0 });
     stats.turns++;
     if (r.ctxTokens) stats.ctx = r.ctxTokens;
+    stats.fp = spec.key; // 这个会话这一轮用的前缀指纹：下一轮（包括重启之后）续接前和它比
     const h = (this.state.data.handover || {})[chatId];
     if (h && sid && sid !== h.from) delete this.state.data.handover[chatId]; // 新会话的第一轮已经带着摘要成功了
+    this.state.save();
     const max = this.cfg.router.rotate?.maxContextTokens || 0;
     if (max && stats.ctx > max && sid && !this.summarizing.has(chatId) && !(this.state.data.handover || {})[chatId]) {
       this.summarize(chatId, sid, spec).catch((e) => log('session summary error', e.message));
@@ -677,8 +687,9 @@ export class Router {
   handover(chatId) {
     const h = (this.state.data.handover || {})[chatId];
     if (!h) return '';
+    const prompt = h.why === 'prompt';
     if (h.from === this.state.data.sessions[chatId]) {
-      log(`router session for ${chatId} is too long, switching to a new session with a summary`);
+      log(`router session for ${chatId} ${prompt ? 'has a changed prompt' : 'is too long'}, switching to a new session with a summary`);
       delete this.state.data.sessions[chatId];
       delete (this.state.data.sessionStats || {})[chatId];
       this.dropProc(chatId);
@@ -686,9 +697,63 @@ export class Router {
     }
     if (this.state.data.sessions[chatId]) { delete this.state.data.handover[chatId]; return ''; }
     const after = (this.state.data.sent?.[chatId] || []).filter((m) => m.at > h.at).map((m) => `${m.who}：${m.text}`).join('\n');
-    return `[系统：这个群之前的对话太长，已经换成新的会话。下面是之前对话的摘要。任务的当前情况以每条输入末尾的【任务状态】为准，owner 的规则见【owner 定下的规则】]\n${h.summary}`
+    const why = prompt ? 'bot 升级等原因让你的提示词或启动参数变了，接着用旧会话要把整段对话按新的提示词重新缓存一遍，很费 token' : '这个群之前的对话太长';
+    return `[系统：${why}，已经换成新的会话。下面是之前对话的摘要。任务的当前情况以每条输入末尾的【任务状态】为准，owner 的规则见【owner 定下的规则】]\n${h.summary}`
       + (after ? `\n\n[写摘要之后主聊天流里又有这些消息]\n${after}` : '')
       + '\n\n[摘要到此为止，下面是这一轮的输入]\n';
+  }
+
+  /**
+   * 会话前缀（launchSpec 的 key：系统提示词全文、工具、可访问目录、权限模式、模型、思考力度等启动参数）和这个会话上次用的不一样了，
+   * 续接就要按新前缀把整段历史重写一遍缓存。旧会话上下文超过 rotate.promptChangeMinContext 时返回原因（要换新会话），否则返回 ''。
+   * 上次的指纹没记录（改版前的会话）按未知，照常续接。
+   */
+  promptChangeReason(chatId, spec) {
+    const min = promptChangeMin(this.cfg.router.rotate, ROTATE_DEFAULTS.promptChangeMinContext);
+    const sid = this.state.data.sessions[chatId];
+    const stats = (this.state.data.sessionStats || {})[chatId];
+    if (!min || !sid || !stats || stats.sid !== sid || !stats.fp || stats.fp === spec.key || !(stats.ctx > min)) return '';
+    return `session prefix fingerprint ${String(stats.fp).slice(0, 12)} -> ${spec.key.slice(0, 12)}, old session ${sid} ~${stats.ctx} tokens (threshold ${min})`;
+  }
+
+  /** 前缀变了且旧会话不小：不续接，写好摘要记进 state.data.handover（why: 'prompt'），接着由 handover() 换新会话并带上摘要。 */
+  async rotateOnPromptChange(chatId, spec) {
+    const sid = this.state.data.sessions[chatId];
+    const h = (this.state.data.handover || {})[chatId];
+    if (h && h.from === sid) return; // 「会话过长」那条路已经备好摘要，这一轮本来就要换
+    const why = this.promptChangeReason(chatId, spec);
+    if (!why) return;
+    log(`router session for ${chatId} will not be resumed: ${why}`);
+    const at = Date.now();
+    const { summary, how } = await this.transcriptSummary(chatId, sid);
+    if (this.state.data.sessions[chatId] !== sid) return; // 期间已经换了会话（/new 等）
+    (this.state.data.handover ||= {})[chatId] = { from: sid, summary: summary.slice(0, 8000), at, why: 'prompt' };
+    this.state.save();
+    log(`session summary ready for ${chatId} (${how}, ${summary.length} chars)`);
+  }
+
+  /**
+   * 不续接旧会话写摘要：从 claude 的会话记录里取旧会话最后一段对话，交给便宜的小模型（rotate.summaryModel）写。
+   * 小模型是全新的一次调用，不带旧会话、不读也不写它的缓存，输入只有最后几万字对话。
+   * 小模型没写成就直接用那段对话的末尾；会话记录也找不到就用主聊天流里最近的消息。返回 { summary, how }。
+   */
+  async transcriptSummary(chatId, sid) {
+    const rc = { ...ROTATE_DEFAULTS, ...(this.cfg.router.rotate || {}) };
+    const file = findTranscript(sid, paths.routerCwd);
+    const dialogue = file ? transcriptTail(file) : '';
+    if (dialogue) {
+      const model = rc.summaryModel || 'haiku';
+      try {
+        // 这一步卡着这一轮的回复，超时不超过 60 秒
+        const out = await runSmall(TRANSCRIPT_SUMMARY_PROMPT, `[下面是旧会话最后一段对话的记录，请据此写交接摘要]\n${dialogue}`, { model, timeoutSec: Math.min(Number(rc.summaryTimeoutSec) || 120, 60) });
+        const s = ((out.match(/<summary>([\s\S]*?)<\/summary>/) || [])[1] || '').trim();
+        if (s) return { summary: s, how: `${model} read the transcript` };
+        log(`transcript summary for ${chatId}: no <summary> in the output`);
+      } catch (e) { log(`transcript summary failed for ${chatId}:`, e.message); }
+      return { summary: `（没能生成摘要。下面是旧会话最后几段对话的原文，可能从中间开始：）\n${dialogue.slice(-6000)}`, how: 'raw transcript tail' };
+    }
+    const recent = (this.state.data.sent?.[chatId] || []).map((m) => `${m.who}：${m.text}`).join('\n');
+    return { summary: `（没能生成摘要，也没找到旧会话的记录。主聊天流里最近的消息：）\n${recent || '（没有记录）'}`, how: 'recent chat messages' };
   }
 
   /** 处理一轮，并把这一轮的耗时分解记进日志。meta：{ at: 输入到达的时间, n: 合并了几条 }。 */

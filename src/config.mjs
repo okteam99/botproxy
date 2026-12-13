@@ -16,7 +16,9 @@ export const paths = {
 
 /** 任务按 mode 的缺省模型、续接前检查旧会话的缺省值（配置文件里的 worker.models / worker.resumeCheck 覆盖它们）。 */
 export const MODEL_DEFAULTS = { read: 'sonnet', write: 'opus' };
-export const RESUME_CHECK_DEFAULTS = { maxContextTokens: 100000, maxIdleMin: 60, carryMaxChars: 6000 };
+export const RESUME_CHECK_DEFAULTS = { maxContextTokens: 100000, maxIdleMin: 60, carryMaxChars: 6000, promptChangeMinContext: 30000 };
+/** router 换会话的缺省值（配置文件里的 router.rotate 覆盖它们）。 */
+export const ROTATE_DEFAULTS = { maxContextTokens: 120000, summaryTimeoutSec: 120, promptChangeMinContext: 30000, summaryModel: 'haiku' };
 
 export const DEFAULT_CONFIG = {
   feishu: {
@@ -59,7 +61,9 @@ export const DEFAULT_CONFIG = {
       stallSec: 120, // 一轮里连续这么久没有任何输出按卡死处理（只在大总管不带工具时检查）
     },
     // 会话过长会拖慢每一轮：上下文超过 maxContextTokens 后，后台生成摘要，下一轮换新会话并带上摘要。0 = 不换
-    rotate: { maxContextTokens: 120000, summaryTimeoutSec: 120 },
+    // bot 升级等原因让系统提示词、工具、模型这些会话前缀变了时，续接旧会话要把整段历史按新前缀重写一遍缓存：
+    // 这时旧会话上下文超过 promptChangeMinContext 就不再续接，由 summaryModel（便宜的小模型）读旧会话记录的末尾写摘要，换新会话带上。0 = 不因此换
+    rotate: { ...ROTATE_DEFAULTS },
     // <merge>：由系统脚本把任务分支合并进项目主目录（不经过模型）
     merge: {
       enabled: true, // false = 不认 <merge> 标签，提示词退回「派任务去合并」
@@ -91,6 +95,7 @@ export const DEFAULT_CONFIG = {
     models: { ...MODEL_DEFAULTS },
     // 续接前检查旧会话（只对 claude 引擎）：旧会话上下文超过 maxContextTokens，或离上次结束超过 maxIdleMin 分钟（缓存已过期），
     // 就不接旧会话，开新会话并带上原任务的指令和上次的结果（最多 carryMaxChars 字）。0 = 不检查这一项；两个都为 0 = 旧做法
+    // promptChangeMinContext：模型或影响提示缓存的启动参数和旧会话上次用的不一样了（续接要整段重写缓存），且旧会话上下文超过这么多时，同样换新会话。0 = 不检查
     resumeCheck: { ...RESUME_CHECK_DEFAULTS },
     // 附加给 claude 任务的省 token 做法：子代理用独立上下文和便宜模型、看文件和命令输出只取需要的部分。false = 退回旧的分工说明
     tokenTips: true,
