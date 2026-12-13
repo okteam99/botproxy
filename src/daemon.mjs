@@ -6,7 +6,7 @@ import { Lobby } from './lobby.mjs';
 /** 把传输层（飞书 / 本地终端）、router、子任务接在一起。 */
 export async function runDaemon(transport, cfg = loadConfig()) {
   const state = new State();
-  const send = (chatId, text) => transport.send(chatId, text);
+  const send = (chatId, text, opts) => transport.send(chatId, text, opts);
   let router;
   const workers = new Workers(cfg, state,
     (task, result) => router.taskDone(task, result),
@@ -15,40 +15,41 @@ export async function runDaemon(transport, cfg = loadConfig()) {
   router = new Router(cfg, state, workers, send);
   const lobby = new Lobby(cfg, state, workers, transport);
 
-  const builtin = async (chatId, text) => {
+  const builtin = async (chatId, text, opts) => {
+    const say = (t) => send(chatId, t, opts);
     const [cmd, arg] = text.split(/\s+/);
     if (cmd === '/status') {
       const list = workers.recent(chatId);
-      await send(chatId, `项目：${state.data.bindings[chatId] || '（未绑定）'}\n` + (list.length
+      await say(`项目：${state.data.bindings[chatId] || '（未绑定）'}\n` + (list.length
         ? list.map((t) => `${t.id} [${t.status}] ${t.title}（${t.engine} · ${t.project || t.cwd}${t.worktree ? ` · ${t.worktree.branch}` : ''}）`).join('\n')
         : '没有任务。'));
       return true;
     }
     if (cmd === '/bind') {
-      await send(chatId, arg ? router.bind(chatId, arg) : `当前项目：${state.data.bindings[chatId] || '（未绑定）'}。用法：/bind /workspace/项目目录`);
+      await say(arg ? router.bind(chatId, arg) : `当前项目：${state.data.bindings[chatId] || '（未绑定）'}。用法：/bind /workspace/项目目录`);
       return true;
     }
-    if (cmd === '/unbind') { await send(chatId, router.bind(chatId, '')); return true; }
-    if (cmd === '/clean') { await send(chatId, workers.cleanWorktree(arg, chatId)); return true; }
+    if (cmd === '/unbind') { await say(router.bind(chatId, '')); return true; }
+    if (cmd === '/clean') { await say(workers.cleanWorktree(arg, chatId)); return true; }
     if (cmd === '/approvals') {
       const t = state.data.tasks[arg];
       const list = t && t.chatId === chatId ? (t.approved || []) : null;
-      await send(chatId, !list ? `找不到任务 ${arg || '（未指定）'}。` : list.length ? `${arg} 期间代你允许的操作：\n` + list.map((x, i) => `${i + 1}. ${x}`).join('\n') : `${arg} 没有需要确认的操作。`);
+      await say(!list ? `找不到任务 ${arg || '（未指定）'}。` : list.length ? `${arg} 期间代你允许的操作：\n` + list.map((x, i) => `${i + 1}. ${x}`).join('\n') : `${arg} 没有需要确认的操作。`);
       return true;
     }
     if (cmd === '/new') {
       router.reset(chatId);
-      await send(chatId, '已开始新的对话（正在运行的任务不受影响）。');
+      await say('已开始新的对话（正在运行的任务不受影响）。');
       return true;
     }
     if (cmd === '/cancel') {
-      await send(chatId, workers.cancel(arg, chatId) ? `已取消 ${arg}` : `${arg || '（未指定）'} 不在运行。`);
+      await say(workers.cancel(arg, chatId) ? `已取消 ${arg}` : `${arg || '（未指定）'} 不在运行。`);
       return true;
     }
     return false;
   };
 
-  const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned }) => {
+  const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned, rootId, threadTask }) => {
     try {
       if (chatType === 'group' && !mentioned) {
         // 没 @ 的群消息只有应用开通了「获取群组中所有消息」才会送到。
@@ -72,8 +73,18 @@ export async function runDaemon(transport, cfg = loadConfig()) {
         await lobby.enqueue(chatId, senderId, text);
         return;
       }
-      if (text.startsWith('/') && await builtin(chatId, text)) return;
-      await router.enqueue(chatId, `[用户消息]\n${text}`);
+      // 用户在某个任务的话题里说话：这句话默认就是对那个任务说的
+      let task = threadTask ? state.data.tasks[threadTask] : null;
+      if (!task && rootId) {
+        const first = state.data.tasks[(state.data.anchors || {})[rootId]];
+        // 话题里最新的那个任务（续接的任务共用一个话题）
+        if (first) task = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && t.anchor === first.anchor).pop();
+      }
+      if (task && task.chatId !== chatId) task = null;
+      const replyTo = task?.anchor || rootId || undefined;
+      if (text.startsWith('/') && await builtin(chatId, text, { replyTo })) return;
+      if (task) await router.enqueue(chatId, `[用户在任务 ${task.id}「${task.title}」的话题里说]\n${text}`, { taskId: task.id, senderId });
+      else await router.enqueue(chatId, `[用户消息]\n${text}`, { replyTo, senderId });
     } catch (e) {
       log('onMessage error', e);
     }

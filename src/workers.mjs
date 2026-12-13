@@ -86,7 +86,7 @@ export class Workers {
   }
 
   /** 返回任务记录；参数不合法时抛错。mode: write（默认，git 仓库里会建 worktree）| read（只读，在原目录跑）。 */
-  start({ chatId, prompt, cwd, engine, title, resume, mode }) {
+  start({ chatId, prompt, cwd, engine, title, resume, mode, owner }) {
     if (this.running().length >= this.cfg.maxConcurrent) throw new Error(`同时运行的任务已达上限 ${this.cfg.maxConcurrent}`);
     let prev = null;
     if (resume) {
@@ -126,7 +126,7 @@ export class Workers {
       prompt += '\n\n[工作区说明] 这是只读任务：可以读文件、执行查询类命令，不要修改任何文件。';
     }
 
-    const task = { id, chatId, title, engine: eng, mode: taskMode, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined };
+    const task = { id, chatId, owner: owner || prev?.owner || '', title, engine: eng, mode: taskMode, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined };
     this.state.data.tasks[id] = task;
     this.state.save();
 

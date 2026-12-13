@@ -4,6 +4,7 @@ import { log } from './config.mjs';
 
 /** 本地终端：不连飞书，用来验证 router 与子任务。 */
 let groupSeq = 0;
+let msgSeq = 0;
 
 export function consoleTransport() {
   return {
@@ -17,12 +18,17 @@ export function consoleTransport() {
         let text = line.trim();
         const m = text.match(/^@(\S+)\s+([\s\S]+)$/);
         if (m) { current = m[1] === '私聊' ? 'p2p' : m[1]; text = m[2]; }
-        if (text) onMessage({ chatId: current, chatType: current === 'p2p' ? 'p2p' : 'group', mentioned: true, senderId: 'local', text, trusted: true });
+        // 「#t2 文字」= 在任务 t2 的话题里说话
+        const th = text.match(/^#(t\d+)\s+([\s\S]+)$/);
+        if (th) text = th[2];
+        if (text) onMessage({ chatId: current, chatType: current === 'p2p' ? 'p2p' : 'group', mentioned: true, threadTask: th ? th[1] : undefined, senderId: 'local', text, trusted: true });
       });
       rl.on('close', () => process.emit('SIGTERM'));
     },
-    async send(chatId, text) {
-      console.log(`\n🤖 [${chatId}] ${text}\n`);
+    async send(chatId, text, opts = {}) {
+      const id = `m${++msgSeq}`;
+      console.log(`\n🤖 [${chatId}${opts.replyTo ? ` ↳话题 ${opts.replyTo}` : ''}] (${id}) ${opts.mention ? '@你 ' : ''}${text}\n`);
+      return id;
     },
     async shareChat(toChatId, groupId) {
       console.log(`\n🤖 [${toChatId}] 〔群名片：${groupId}，点击进入〕\n`);
@@ -85,6 +91,7 @@ export async function feishuTransport(cfg) {
             chatId: message.chat_id,
             chatType: isGroup ? 'group' : 'p2p',
             mentioned,
+            rootId: message.root_id || undefined,
             senderId: sender.sender_id?.open_id || '',
             text,
           }));
@@ -123,17 +130,33 @@ export async function feishuTransport(cfg) {
         data: { receive_id: toChatId, msg_type: 'share_chat', content: JSON.stringify({ chat_id: groupId }) },
       });
     },
-    async send(chatId, text) {
-      for (const part of chunkText(text)) {
+    /**
+     * 发文字消息，返回第一条的 message_id。
+     * opts.replyTo：回在这条消息的话题下；opts.mention：开头 @ 这个 open_id。
+     */
+    async send(chatId, text, opts = {}) {
+      let firstId;
+      const parts = chunkText(text);
+      for (let i = 0; i < parts.length; i++) {
+        const body = (i === 0 && opts.mention ? `<at user_id="${opts.mention}"></at> ` : '') + parts[i];
+        const content = JSON.stringify({ text: body });
         try {
-          await client.im.v1.message.create({
-            params: { receive_id_type: 'chat_id' },
-            data: { receive_id: chatId, msg_type: 'text', content: JSON.stringify({ text: part }) },
-          });
+          const res = opts.replyTo
+            ? await client.im.v1.message.reply({ path: { message_id: opts.replyTo }, data: { msg_type: 'text', content, reply_in_thread: true } })
+            : await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chatId, msg_type: 'text', content } });
+          firstId ||= res?.data?.message_id;
         } catch (e) {
           log('feishu send failed:', e?.response?.data?.msg || e.message);
+          // 话题回不进去（锚点被撤回等）时退回主聊天流，消息不能丢
+          if (opts.replyTo) {
+            try {
+              const res = await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chatId, msg_type: 'text', content } });
+              firstId ||= res?.data?.message_id;
+            } catch (e2) { log('feishu send fallback failed:', e2?.response?.data?.msg || e2.message); }
+          }
         }
       }
+      return firstId;
     },
   };
 }

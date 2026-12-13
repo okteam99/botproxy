@@ -35,6 +35,7 @@ const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（r
   · 不可逆或对外可见的（推送代码、发布、部署、删除数据、花钱、给别人发消息），或超出用户说过的范围 → 不要自己决定，用 <reply> 说清它想做什么并问是否同意；用户回答后再输出 <allow> 或 <deny>。
   · 【待确认】里列着还没答复的请求，别忘了它们；用户说「同意 / 可以 / 不行」时对应到那里的请求。
 - 子代理的结果如果是在向用户提问：用户已经说过答案的，直接用 <task resume="…"> 把答案带回去；没说过的问用户。
+- 话题：每个任务在群里有自己的话题。任务事件（请求确认、任务结束）触发的 <reply> 会发在那个任务的话题里，并 @ 用户。以「[用户在任务 tN 的话题里说]」开头的输入是用户在那个话题里说的话：默认说的就是这个任务——回答它的待确认请求，或是追问、让它接着改（用 <task resume="tN">，它会留在同一个话题里）；你的回复也发在那个话题里。不带这个前缀的用户消息来自主聊天流，是新的需求或总体问题。在话题里收到明显与该任务无关的新需求时，照常派新任务（新任务会有自己的话题），并在回复里说一声。
 - 用户说取消 / 停掉某个任务时输出 <cancel id="…"/>。
 - 回复尽量短，用用户使用的语言。`;
 
@@ -75,9 +76,16 @@ export class Router {
     this.queues = new Map(); // chatId -> Promise
   }
 
-  enqueue(chatId, input) {
+  /**
+   * ctx 说明这一轮的回复发到哪里：
+   *   taskId  这一轮属于某个任务（任务事件，或用户在该任务的话题里说话）→ 回在那个任务的话题下
+   *   replyTo 回在这条消息的话题下（用户在一个不属于任何任务的话题里说话）
+   *   mention 回复时 @ 这个用户（任务事件没人在场，要把人叫回来）
+   *   senderId 说话的用户，新任务记在他名下
+   */
+  enqueue(chatId, input, ctx = {}) {
     const prev = this.queues.get(chatId) || Promise.resolve();
-    const next = prev.then(() => this.turn(chatId, input)).catch((e) => log('router turn error', e));
+    const next = prev.then(() => this.turn(chatId, input, ctx)).catch((e) => log('router turn error', e));
     this.queues.set(chatId, next);
     return next;
   }
@@ -135,47 +143,71 @@ export class Router {
     return result;
   }
 
-  async turn(chatId, input) {
+  async turn(chatId, input, ctx = {}) {
+    const tasksById = this.state.data.tasks;
+    const threadOf = (taskId) => tasksById[taskId]?.anchor || null;
+    const home = ctx.taskId ? threadOf(ctx.taskId) : (ctx.replyTo || null);
     let raw;
     try {
       raw = await this.ask(chatId, input + this.statusBlock(chatId));
     } catch (e) {
-      await this.send(chatId, `router 出错：${e.message}`);
+      await this.send(chatId, `router 出错：${e.message}`, { replyTo: home });
       return;
     }
     const { reply, tasks, cancels, decisions, bind } = parseRouterOutput(raw);
-    const notes = [];
-    if (bind !== undefined) notes.push(this.bind(chatId, bind));
+    // 每条输出回到它所属的话题：'' 是主聊天流，其余是话题的锚点消息
+    const outs = new Map();
+    const emit = (replyTo, line) => { const k = replyTo || ''; outs.set(k, [...(outs.get(k) || []), line]); };
+    if (reply) emit(home, reply);
+    if (bind !== undefined) emit(home, this.bind(chatId, bind));
     for (const d of decisions) {
       const a = this.workers.decide(d.req, d.allow, d.message, chatId);
       if (!a) continue;
       if (d.allow) {
         // 用户要求范围内的放行不逐条打扰：记在任务上，任务结束时汇总，/approvals <任务号> 可查明细
-        const t = this.state.data.tasks[a.taskId];
+        const t = tasksById[a.taskId];
         if (t) { t.approved = [...(t.approved || []), describeApproval(a).slice(0, 300)].slice(-100); this.state.save(); }
-        if (d.notify) notes.push(`ℹ️ ${a.taskId}：${d.notify.slice(0, 120)}`);
+        if (d.notify) emit(threadOf(a.taskId), `ℹ️ ${a.taskId}：${d.notify.slice(0, 120)}`);
       } else {
-        notes.push(`✗ 已拒绝 ${a.taskId} 执行 ${describeApproval(a).slice(0, 200)}`);
+        emit(threadOf(a.taskId), `✗ 已拒绝 ${a.taskId} 执行 ${describeApproval(a).slice(0, 200)}`);
       }
     }
     for (const id of cancels) {
-      notes.push(this.workers.cancel(id, chatId) ? `已取消 ${id}` : `${id} 不在运行，无法取消`);
+      emit(threadOf(id) || home, this.workers.cancel(id, chatId) ? `已取消 ${id}` : `${id} 不在运行，无法取消`);
     }
+    for (const [k, lines] of outs) {
+      const isHome = k === (home || '');
+      await this.send(chatId, lines.join('\n\n'), { replyTo: k || undefined, mention: isHome && reply ? ctx.mention : undefined });
+    }
+
     for (const t of tasks) {
+      let task;
       try {
-        const task = this.workers.start({ chatId, ...t, cwd: t.cwd || this.state.data.bindings[chatId] || '' });
-        notes.push(`▶ ${task.id} 已开始：${task.title}（${task.engine} · ${task.mode === 'read' ? '只读' : task.worktree ? `分支 ${task.worktree.branch}` : '直接改'} · ${task.project}）`);
+        const owner = ctx.senderId || tasksById[t.resume]?.owner || tasksById[ctx.taskId]?.owner || '';
+        task = this.workers.start({ chatId, ...t, owner, cwd: t.cwd || this.state.data.bindings[chatId] || '' });
       } catch (e) {
-        notes.push(`✗ 任务「${t.title}」没有启动：${e.message}`);
+        await this.send(chatId, `✗ 任务「${t.title}」没有启动：${e.message}`, { replyTo: home });
+        continue;
       }
+      const where = `${task.engine} · ${task.mode === 'read' ? '只读' : task.worktree ? `分支 ${task.worktree.branch}` : '直接改'} · ${task.project}`;
+      const prevAnchor = threadOf(t.resume);
+      if (prevAnchor) {
+        // 续接的任务留在原来的话题里
+        task.anchor = prevAnchor;
+        await this.send(chatId, `▶ ${task.id} 已开始（接着 ${t.resume}）：${task.title}`, { replyTo: prevAnchor });
+      } else {
+        // 新任务：在主聊天流发一条消息，它就是这个任务的话题，之后的进度、确认、结果都回在它下面
+        const id = await this.send(chatId, `▶ ${task.id} ${task.title}（${where}）\n进度和结果在这条消息的话题里。`);
+        if (id) task.anchor = id;
+      }
+      if (task.anchor) (this.state.data.anchors ||= {})[task.anchor] = task.id;
+      this.state.save();
     }
-    const text = [reply, notes.join('\n')].filter(Boolean).join('\n\n');
-    if (text) await this.send(chatId, text);
   }
 
   /** 子代理要做没有预先放行的事：交给 router，由它代用户决定或转问用户。 */
   approvalRequested(task, a) {
-    return this.enqueue(task.chatId, `[任务请求确认 req=${a.req} 任务=${task.id}「${task.title}」]\n${describeApproval(a)}`);
+    return this.enqueue(task.chatId, `[任务请求确认 req=${a.req} 任务=${task.id}「${task.title}」]\n${describeApproval(a)}`, { taskId: task.id, mention: task.owner });
   }
 
   /** 任务结束后把结果交回 router，由它转述给用户。 */
@@ -184,6 +216,6 @@ export class Router {
     const n = task.approved?.length || 0;
     const approved = n ? `\n[期间你代用户允许了 ${n} 项操作。转述时用一句话提到，并告诉用户发 /approvals ${task.id} 可以看明细]` : '';
     const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}${approved}`;
-    return this.enqueue(task.chatId, input);
+    return this.enqueue(task.chatId, input, { taskId: task.id, mention: task.owner });
   }
 }
