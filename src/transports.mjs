@@ -256,19 +256,21 @@ export async function feishuTransport(cfg, lark) {
       });
     },
     /**
-     * 发文字消息，返回第一条的 { id, threadId, threadPos }。
+     * 发文字消息，返回第一条的 { id, threadId, threadPos }，parts 是发出去的每一条 { id, text }（点表情时按它对回）。
      * opts.replyTo：回在这条消息的话题下；opts.quote：改为普通的引用回复（不进话题）；opts.mention：开头 @ 这个 open_id。
      * 引用回复时文字太长分成几条，只有第一条带引用，后面的直接跟在主聊天流里。
      */
     async send(chatId, text, opts = {}) {
       let first;
       const parts = chunkText(text);
+      const sent = [];
       for (let i = 0; i < parts.length; i++) {
         const body = (i === 0 && opts.mention ? `<at user_id="${opts.mention}"></at> ` : '') + parts[i];
         const r = await this.deliver(chatId, 'text', JSON.stringify({ text: body }), opts.quote && i > 0 ? undefined : opts.replyTo, opts.quote);
         first ||= r;
+        if (r.id) sent.push({ id: r.id, text: parts[i] });
       }
-      return first || {};
+      return sent.length ? { ...first, parts: sent } : {};
     },
     /** 发富文本：rows 的每段是 { text, href? }，带 href 的是可点的链接。发不出去时退回纯文字。 */
     async sendPost(chatId, title, rows, opts = {}) {
