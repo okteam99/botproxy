@@ -33,7 +33,7 @@ test('chunkText splits on newlines and keeps everything', () => {
 test('allow / deny decisions', () => {
   const r = parseRouterOutput('<allow req="r1"/><deny req="r2">不要推送</deny><deny req="r3"/>');
   assert.deepEqual(r.decisions, [
-    { req: 'r1', allow: true, message: '' },
+    { req: 'r1', allow: true, message: '', notify: '' },
     { req: 'r2', allow: false, message: '不要推送' },
     { req: 'r3', allow: false, message: '' },
   ]);
@@ -44,4 +44,9 @@ test('bind / unbind / mode', () => {
   assert.equal(parseRouterOutput('<bind cwd="/workspace/kiln"/>').bind, '/workspace/kiln');
   assert.equal(parseRouterOutput('<unbind/>').bind, '');
   assert.equal(parseRouterOutput('<task mode="read" title="x">看</task>').tasks[0].mode, 'read');
+});
+
+test('allow with notify', () => {
+  const r = parseRouterOutput('<allow req="r4" notify="t2 要全局安装 pnpm"/>');
+  assert.deepEqual(r.decisions, [{ req: 'r4', allow: true, message: '', notify: 't2 要全局安装 pnpm' }]);
 });

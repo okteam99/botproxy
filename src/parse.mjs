@@ -46,8 +46,8 @@ export function parseRouterOutput(text) {
   const decisions = [];
   for (const m of src.matchAll(/<allow\b([^>]*?)\/?>(?:\s*<\/allow>)?/g)) {
     sawTag = true;
-    const req = attrs(m[1]).req;
-    if (req) decisions.push({ req, allow: true, message: '' });
+    const a = attrs(m[1]);
+    if (a.req) decisions.push({ req: a.req, allow: true, message: '', notify: a.notify || '' });
   }
   for (const m of src.matchAll(/<deny\b([^>]*?)(?:\/>|>([\s\S]*?)<\/deny>)/g)) {
     sawTag = true;
