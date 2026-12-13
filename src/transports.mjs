@@ -28,7 +28,11 @@ export function consoleTransport() {
     async send(chatId, text, opts = {}) {
       const id = `m${++msgSeq}`;
       console.log(`\n🤖 [${chatId}${opts.replyTo ? ` ↳话题 ${opts.replyTo}` : ''}] (${id}) ${opts.mention ? '@你 ' : ''}${text}\n`);
-      return id;
+      return { id, threadId: opts.replyTo ? `omt_${opts.replyTo}` : undefined };
+    },
+    async sendPost(chatId, title, rows, opts = {}) {
+      const body = rows.map((r) => r.map((x) => (x.href ? `[${x.text}](${x.href})` : x.text)).join('')).join('\n');
+      return this.send(chatId, `${title}\n${body}`, opts);
     },
     async shareChat(toChatId, groupId) {
       console.log(`\n🤖 [${toChatId}] 〔群名片：${groupId}，点击进入〕\n`);
@@ -64,6 +68,7 @@ export async function feishuTransport(cfg) {
   const client = new lark.Client({ appId, appSecret, domain });
   const seen = new Set();
   const startedAt = Date.now();
+  let loggedThreadKeys = false;
 
   return {
     name: 'feishu',
@@ -131,32 +136,45 @@ export async function feishuTransport(cfg) {
       });
     },
     /**
-     * 发文字消息，返回第一条的 message_id。
+     * 发文字消息，返回第一条的 { id, threadId, threadPos }。
      * opts.replyTo：回在这条消息的话题下；opts.mention：开头 @ 这个 open_id。
      */
     async send(chatId, text, opts = {}) {
-      let firstId;
+      let first;
       const parts = chunkText(text);
       for (let i = 0; i < parts.length; i++) {
         const body = (i === 0 && opts.mention ? `<at user_id="${opts.mention}"></at> ` : '') + parts[i];
-        const content = JSON.stringify({ text: body });
-        try {
-          const res = opts.replyTo
-            ? await client.im.v1.message.reply({ path: { message_id: opts.replyTo }, data: { msg_type: 'text', content, reply_in_thread: true } })
-            : await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chatId, msg_type: 'text', content } });
-          firstId ||= res?.data?.message_id;
-        } catch (e) {
-          log('feishu send failed:', e?.response?.data?.msg || e.message);
-          // 话题回不进去（锚点被撤回等）时退回主聊天流，消息不能丢
-          if (opts.replyTo) {
-            try {
-              const res = await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chatId, msg_type: 'text', content } });
-              firstId ||= res?.data?.message_id;
-            } catch (e2) { log('feishu send fallback failed:', e2?.response?.data?.msg || e2.message); }
-          }
-        }
+        const r = await this.deliver(chatId, 'text', JSON.stringify({ text: body }), opts.replyTo);
+        first ||= r;
       }
-      return firstId;
+      return first || {};
+    },
+    /** 发富文本：rows 的每段是 { text, href? }，带 href 的是可点的链接。发不出去时退回纯文字。 */
+    async sendPost(chatId, title, rows, opts = {}) {
+      const content = rows.map((r) => r.map((x) => (x.href ? { tag: 'a', text: x.text, href: x.href } : { tag: 'text', text: x.text })));
+      const r = await this.deliver(chatId, 'post', JSON.stringify({ zh_cn: { title, content } }), opts.replyTo);
+      if (r.id) return r;
+      return this.send(chatId, `${title}\n${rows.map((row) => row.map((x) => x.text).join('')).join('\n')}`, opts);
+    },
+    async deliver(chatId, msgType, content, replyTo) {
+      const info = (res) => {
+        const d = res?.data || {};
+        if (replyTo && !loggedThreadKeys) { loggedThreadKeys = true; log('thread reply fields:', Object.keys(d).join(',')); }
+        return { id: d.message_id, threadId: d.thread_id, threadPos: d.thread_message_position ?? d.message_position };
+      };
+      const create = () => client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chatId, msg_type: msgType, content } });
+      try {
+        return info(replyTo
+          ? await client.im.v1.message.reply({ path: { message_id: replyTo }, data: { msg_type: msgType, content, reply_in_thread: true } })
+          : await create());
+      } catch (e) {
+        log('feishu send failed:', e?.response?.data?.msg || e.message);
+        // 话题回不进去（锚点被撤回等）时退回主聊天流，消息不能丢
+        if (replyTo) {
+          try { return { id: (await create())?.data?.message_id }; } catch (e2) { log('feishu send fallback failed:', e2?.response?.data?.msg || e2.message); }
+        }
+        return {};
+      }
     },
   };
 }

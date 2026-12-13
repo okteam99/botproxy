@@ -10,7 +10,28 @@ import { describeApproval } from './router.mjs';
 export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}) {
   let lastActivity = Date.now();
   const state = new State();
-  const send = (chatId, text, opts) => transport.send(chatId, text, opts);
+  // 记下每个话题的 id 与最新位置，用来生成「点一下进话题」的链接
+  const noteThread = (opts, r) => {
+    if (!opts?.replyTo || !r?.threadId) return;
+    const th = ((state.data.threads ||= {})[opts.replyTo] ||= { n: 0 });
+    th.threadId = r.threadId;
+    th.n += 1;
+    th.pos = r.threadPos ?? th.n;
+  };
+  const send = async (chatId, text, opts) => {
+    const r = (await transport.send(chatId, text, opts)) || {};
+    noteThread(opts, r);
+    return r.id;
+  };
+  const linkOf = (taskId) => {
+    const t = state.data.tasks[taskId];
+    const th = t?.anchor && (state.data.threads || {})[t.anchor];
+    if (!th?.threadId) return '';
+    const host = cfg.feishu.domain === 'lark' ? 'applink.larksuite.com' : 'applink.feishu.cn';
+    // 两种写法的参数都带上：桌面端和手机端认的不一样
+    const q = new URLSearchParams({ openthreadid: th.threadId, openchatid: t.chatId, open_thread_id: th.threadId, open_chat_id: t.chatId, thread_position: String(th.pos) });
+    return `https://${host}/client/thread/open?${q}`;
+  };
   let router;
   const workers = new Workers(cfg, state,
     (task, result) => { lastActivity = Date.now(); return router.taskDone(task, result); },
@@ -28,10 +49,11 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       tasks: Object.values(state.data.tasks).filter((t) => t.chatId === chatId),
       approvals: workers.pendingApprovals(chatId).map((a) => ({ taskId: a.taskId, asked: a.asked, text: describeApproval(a).slice(0, 80) })),
       since: last?.at || Date.now() - 30 * 60_000,
+      linkOf,
     });
   };
   const postDigest = async (chatId, d, opts) => {
-    await send(chatId, d.text, opts);
+    noteThread(opts, await transport.sendPost(chatId, d.title, d.rows, opts));
     state.data.digests[chatId] = { hash: d.hash, at: Date.now(), running: d.running };
     state.save();
   };

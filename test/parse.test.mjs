@@ -65,3 +65,11 @@ test('silent means no reply', () => {
 test('waiting', () => {
   assert.deepEqual(parseRouterOutput('<reply>改完了</reply><waiting task="fix-login">是否合并分支</waiting>').waits, [{ task: 'fix-login', what: '是否合并分支' }]);
 });
+
+test('lastQuestion', async () => {
+  const { lastQuestion } = await import('../src/router.mjs');
+  assert.equal(lastQuestion('改好了。提交在分支 x 上。'), '');
+  assert.equal(lastQuestion('改好了。要不要合并进主目录？'), '要不要合并进主目录？');
+  assert.match(lastQuestion('改好了。\n两个问题：\n1. 要不要合并进主目录？\n2. WSL 那种情况要不要一并处理？'), /合并进主目录？.*WSL 那种情况要不要一并处理？/);
+  assert.equal(lastQuestion('为什么会错？因为写成了减法。' + '后面还有很多说明。'.repeat(5)), '');
+});

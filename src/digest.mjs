@@ -1,4 +1,4 @@
-// 项目群的任务概况：进行中几个、等用户确认几个、最近完成几个。
+// 项目群的任务概况：进行中几个、等用户回复几个、最近完成几个。
 // 纯函数，由守护进程定时或按需调用；不经过 router，数字直接来自任务状态。
 
 const mins = (ms) => {
@@ -12,7 +12,7 @@ const MARK = { done: '✓', failed: '✗ 失败', cancelled: '⊘ 已取消', ti
  * since: 上次汇报的时间，「最近完成」从它算起。
  * 返回 { text, hash, running, waiting, finished }。
  */
-export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now() }) {
+export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now(), linkOf = () => '' }) {
   const running = tasks.filter((t) => t.status === 'running');
   const waiting = [];
   for (const a of approvals) {
@@ -25,23 +25,27 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
   }
   const finished = tasks.filter((t) => t.status !== 'running' && t.endedAt && t.endedAt > since);
 
-  const lines = ['📋 任务概况', `进行中 ${running.length} · 等你确认 ${waiting.length} · 最近完成 ${finished.length}`];
+  // 每行是若干段文字，带 href 的段在飞书里是可点的链接（点任务号进它的话题）
+  const idSeg = (id) => { const href = linkOf(id); return href ? { text: id, href } : { text: id }; };
+  const rows = [[{ text: `进行中 ${running.length} · 等你回复 ${waiting.length} · 最近完成 ${finished.length}` }]];
   if (running.length) {
-    lines.push('', '进行中');
-    for (const t of running) lines.push(`· ${t.id}  ${t.title}（${mins(now - t.startedAt)}）`);
+    rows.push([{ text: '' }], [{ text: '进行中' }]);
+    for (const t of running) rows.push([{ text: '· ' }, idSeg(t.id), { text: `  ${t.title}（${mins(now - t.startedAt)}）` }]);
   }
   if (waiting.length) {
-    lines.push('', '等你确认（到对应话题里回复）');
-    for (const w of waiting) lines.push(`· ${w.id}  ${w.title}：${String(w.what).slice(0, 80)}`);
+    rows.push([{ text: '' }], [{ text: '等你回复（点任务号进话题）' }]);
+    for (const w of waiting) rows.push([{ text: '· ' }, idSeg(w.id), { text: `  ${w.title}：${String(w.what).slice(0, 80)}` }]);
   }
   if (finished.length) {
-    lines.push('', '最近完成');
-    for (const t of finished.slice(-10)) lines.push(`· ${MARK[t.status] || t.status}  ${t.id}  ${t.title}`);
+    rows.push([{ text: '' }], [{ text: '最近完成' }]);
+    for (const t of finished.slice(-10)) rows.push([{ text: `· ${MARK[t.status] || t.status}  ` }, idSeg(t.id), { text: `  ${t.title}` }]);
   }
-  if (!running.length && !waiting.length && !finished.length) lines.push('', '现在没有任务。');
+  if (!running.length && !waiting.length && !finished.length) rows.push([{ text: '' }], [{ text: '现在没有任务。' }]);
+  const title = '📋 任务概况';
+  const lines = [title, ...rows.map((r) => r.map((x) => x.text).join(''))];
 
   const hash = JSON.stringify([running.map((t) => t.id), waiting.map((w) => `${w.id}:${w.what}`), finished.map((t) => t.id)]);
-  return { text: lines.join('\n'), hash, running: running.length, waiting: waiting.length, finished: finished.length };
+  return { title, rows, text: lines.join('\n'), hash, running: running.length, waiting: waiting.length, finished: finished.length };
 }
 
 /**

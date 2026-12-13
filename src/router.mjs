@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { paths, log } from './config.mjs';
-import { parseRouterOutput } from './parse.mjs';
+import { parseRouterOutput, slugify } from './parse.mjs';
 
 const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（router）。用户通过飞书和你对话。
 你自己没有任何工具，不能读写文件、不能执行命令、不能上网。你只做三件事：
@@ -66,6 +66,17 @@ export function runClaude(args, input, timeoutSec) {
     child.stdin.on('error', () => {});
     child.stdin.end(input);
   });
+}
+
+/** 回复的结尾部分在向用户提问时，返回那句（或那几句）问题；否则返回 ''。 */
+export function lastQuestion(reply) {
+  const tail = String(reply || '').trim().slice(-400);
+  const parts = tail.split(/(?<=[。！？?!\n])/).map((x) => x.trim()).filter(Boolean);
+  const qs = parts.filter((x) => /[？?]$/.test(x));
+  if (!qs.length) return '';
+  // 只有问题出现在最后三句之内才算「以提问收尾」
+  if (!parts.slice(-3).some((x) => /[？?]$/.test(x))) return '';
+  return qs.slice(-2).join(' ').replace(/^\d+[.、]\s*/, '').slice(0, 120);
 }
 
 export function describeApproval({ tool, input }) {
@@ -171,7 +182,8 @@ export class Router {
     const pend = this.workers.pendingApprovals(chatId).map((a) => `- ${a.req}（任务 ${a.taskId}）${describeApproval(a)}`);
     const bound = this.state.data.bindings[chatId];
     return `\n\n【当前项目】${bound || '（未绑定）'}\n\n【任务状态】\n${list.length ? list.map(fmt).join('\n') : '（没有任务）'}`
-      + (pend.length ? `\n\n【待确认】\n${pend.join('\n')}` : '');
+      + (pend.length ? `\n\n【待确认】\n${pend.join('\n')}` : '')
+      + '\n\n（提醒：每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>。）';
   }
 
   async ask(chatId, input) {
@@ -208,6 +220,11 @@ export class Router {
     for (const w of waits) {
       const t = tasksById[w.task];
       if (t && t.chatId === chatId) t.waiting = w.what;
+    }
+    // 任务结束时 router 的回复以提问收尾，而它没有标 <waiting>：也算在等用户回复
+    if (ctx.kind === 'done' && ctx.taskId && tasksById[ctx.taskId] && !waits.some((w) => w.task === ctx.taskId)) {
+      const q = lastQuestion(reply);
+      if (q) tasksById[ctx.taskId].waiting = q;
     }
     // 续接一个任务 = 用户已经对它做了决定
     for (const t of tasks) if (t.resume && tasksById[t.resume]) delete tasksById[t.resume].waiting;
@@ -248,6 +265,18 @@ export class Router {
     await this.startTasks(chatId, tasks, ctx, home);
   }
 
+  /** router 忘了给任务起英文短名时补一个；失败就用 task-N。 */
+  async suggestSlug(title) {
+    try {
+      const out = await runClaude(['-p', '--output-format', 'json', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--model', 'haiku',
+        '--system-prompt', '把用户给的任务标题翻译成一个英文短名：小写字母加短横线，2 到 4 个词。只输出短名本身。'], title, 30);
+      return slugify(out.trim().split('\n').pop());
+    } catch (e) {
+      log('suggestSlug failed:', e.message);
+      return '';
+    }
+  }
+
   async startTasks(chatId, tasks, ctx = {}, home = null) {
     const tasksById = this.state.data.tasks;
     const threadOf = (taskId) => tasksById[taskId]?.anchor || null;
@@ -255,6 +284,7 @@ export class Router {
       let task;
       try {
         const owner = ctx.senderId || tasksById[t.resume]?.owner || tasksById[ctx.taskId]?.owner || '';
+        if (!t.resume && !t.slug) t.slug = await this.suggestSlug(t.title);
         task = this.workers.start({ chatId, ...t, owner, cwd: t.cwd || this.state.data.bindings[chatId] || '' });
       } catch (e) {
         await this.send(chatId, `✗ 任务「${t.title}」没有启动：${e.message}`, { replyTo: home });
@@ -269,7 +299,11 @@ export class Router {
       } else {
         // 新任务：在主聊天流发一条消息，它就是这个任务的话题，之后的进度、确认、结果都回在它下面
         const id = await this.send(chatId, `▶ ${task.id} ${task.title}（${where}）\n进度和结果在这条消息的话题里。`);
-        if (id) task.anchor = id;
+        if (id) {
+          task.anchor = id;
+          // 先在话题里放一条，话题就建好了（概况里的链接才点得进去），也让用户看到交给子代理的是什么
+          await this.send(chatId, `交给子代理的指令：\n${t.prompt.slice(0, 800)}${t.prompt.length > 800 ? '…' : ''}`, { replyTo: id });
+        }
       }
       if (task.anchor) (this.state.data.anchors ||= {})[task.anchor] = task.id;
       this.state.save();
@@ -295,6 +329,6 @@ export class Router {
     const n = task.approved?.length || 0;
     const approved = n ? `\n[期间你代用户允许了 ${n} 项操作。转述时用一句话提到，并告诉用户发 /approvals ${task.id} 可以看明细]` : '';
     const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}${approved}`;
-    return this.enqueue(task.chatId, input, { taskId: task.id, mention: task.owner });
+    return this.enqueue(task.chatId, input, { taskId: task.id, mention: task.owner, kind: 'done' });
   }
 }
