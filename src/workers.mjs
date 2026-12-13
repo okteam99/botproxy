@@ -4,6 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { paths, log } from './config.mjs';
+const PREVIEW_BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
 import { repoInfo, createWorktree, summarize, removeWorktree } from './worktree.mjs';
 
 const APPROVE_MCP = fileURLToPath(new URL('./approve-mcp.mjs', import.meta.url));
@@ -133,6 +134,10 @@ export class Workers {
         + '只在这个目录里改动；完成后把改动提交到这个分支。不要 push，不要切换分支，不要修改主目录或别的 worktree。';
     } else if (taskMode === 'read' && !prev) {
       prompt += '\n\n[工作区说明] 这是只读任务：可以读文件、执行查询类命令，不要修改任何文件。';
+    }
+    {
+      // 用户在飞书里，看不到本机地址：要给他看页面、设计稿时发临时公网地址
+      prompt += `\n\n[预览规则] 做出了需要用户亲眼看的东西（网页、设计稿、可交互的原型、生成的 HTML 报告）时，不要给 localhost / 127.0.0.1 这类本机地址，用户打不开。执行 \`node ${PREVIEW_BIN} preview <本机端口，或目录，或单个 HTML 文件> [分钟]\` 生成一个临时公网地址，把它输出的地址和有效期写进你的结果里。有效期默认 15 分钟，到时自动关闭；用户明确要更久时才加长（最多 120）。这个地址谁拿到都能打开，所以只预览要给用户看的那个页面或目录，不要把含密钥、凭据、内部数据的目录或服务暴露出去。`;
     }
     if (eng === 'claude') {
       prompt += '\n\n[分工说明] 在这一个任务里把事情做完，不要建议另开任务。需要并行或分工时用你自己的 subagent（Agent 工具），并按活的难度给 subagent 选模型以节省成本：'

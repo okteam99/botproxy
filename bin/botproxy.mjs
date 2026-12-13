@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOME, paths, initConfig, loadConfig, ensureHome } from '../src/config.mjs';
 import { ROOT, version, headCommit, selfUpdate } from '../src/update.mjs';
+import { startPreview, runPreview, stopPreviews } from '../src/preview.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 
@@ -141,6 +142,21 @@ const commands = {
     try { console.log(fs.readFileSync(paths.log, 'utf8').split('\n').slice(-n).join('\n')); } catch { console.log('还没有日志'); }
   },
 
+  /** 临时预览：botproxy preview <端口|目录|文件> [分钟，默认 15]；botproxy preview stop 关掉全部。 */
+  async preview() {
+    const target = process.argv[3];
+    if (!target) { console.log('用法：botproxy preview <端口|目录|文件> [分钟，默认 15]　|　botproxy preview stop'); process.exit(1); }
+    if (target === 'stop') { console.log(`已关闭 ${stopPreviews()} 个预览`); return; }
+    const minutes = Number(process.argv[4]) || 15;
+    try {
+      const o = await startPreview(SELF, target, minutes);
+      console.log(`预览地址：${o.url}\n有效期 ${minutes} 分钟，到时自动关闭。任何拿到这个地址的人在有效期内都能打开。`);
+    } catch (e) { console.error(`预览没有建好：${e.message}`); process.exit(1); }
+  },
+  async 'preview-run'() {
+    await runPreview({ id: process.argv[3], target: process.argv[4], minutes: Number(process.argv[5]) || 15 });
+  },
+
   'install-skill'() {
     const src = path.join(ROOT, 'skill');
     for (const base of [path.join(os.homedir(), '.claude', 'skills'), path.join(os.homedir(), '.codex', 'skills')]) {
@@ -156,7 +172,7 @@ const commands = {
 
 const cmd = process.argv[2];
 if (!commands[cmd]) {
-  console.log('用法：botproxy <init|start|stop|restart|update|status|logs [n]|run|chat|install-skill>');
+  console.log('用法：botproxy <init|start|stop|restart|update|status|logs [n]|preview <端口|目录> [分钟]|run|chat|install-skill>');
   process.exit(cmd ? 1 : 0);
 }
 await commands[cmd]();
