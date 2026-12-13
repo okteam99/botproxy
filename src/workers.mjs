@@ -16,6 +16,14 @@ import { isOpen, isActive, closeBlockers, migrateClosed } from './close.mjs';
  */
 export const LOOKUP_TOOLS = ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'Bash'];
 
+/** 请求方断开期间到的答复留多久（毫秒）：过了就作废，再请求要重新问。 */
+const UNCLAIMED_MS = 10 * 60_000;
+
+/** 改代码的任务整个放行的工具：命令和改文件都不逐条确认。 */
+export const OPEN_TOOLS = ['Bash', 'Read', 'Edit', 'Write', 'NotebookEdit', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Agent', 'Skill'];
+/** 只读任务预先放行的工具（Bash 不在里面）。 */
+const READ_TOOLS = ['Read', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Agent'];
+
 /** claudeArgs 里和权限有关的参数（带一个值）：权限由 bot 自己定，配置文件里旧的写法不再生效。 */
 const PERMISSION_FLAGS = ['--permission-mode', '--allowedTools', '--allowed-tools', '--permission-prompt-tool'];
 
@@ -35,13 +43,13 @@ export function stripPermissionArgs(list = []) {
  * 给子代理的确认规则：哪些事做之前要先请求确认、怎么请求。系统不再预先检查子代理的命令，全靠它自己判断、自己上报。
  * bin = botproxy.mjs 的路径；timeoutMs = 等答复时 Bash 调用要设的超时。
  */
-export function askRules(bin, timeoutMs) {
+export function askRules(bin, timeoutMs, configFile = paths.config) {
   return '\n\n[确认规则] 你的命令不会被预先检查，正常执行即可。下面这些事做之前必须先请求确认，等到答复再做：'
-    + '推送到远端（git push 等）；发布或部署；删除自己 worktree 以外的数据，或无法恢复的删除（包括带 --force 删有改动的 worktree）；'
-    + '读真正的密钥文件（比如 /root/.config/botproxy/config.json、.env、私钥）；花钱；对外发消息；改线上或生产配置。'
-    + `请求方式：执行 \`node ${bin} ask "要做什么、为什么"\`（说明里写清具体动的是什么：哪个仓库、分支、文件或地址；调用 Bash 时把 timeout 设为 ${timeoutMs}）。`
+    + '推送到远端（git push 等）；发布或部署；删除自己工作区（worktree）以外的数据，或无法恢复的删除（包括带 --force 删有改动的 worktree）；'
+    + `读真正的密钥文件（比如 ${configFile}、.env、私钥）；花钱；对外发消息；改线上或生产配置。`
+    + `请求方式：执行 \`node ${bin} ask "要做什么、为什么"\`（说明里写清具体动的是什么：哪个仓库、分支、文件或地址；执行这条命令时把超时设为 ${timeoutMs} 毫秒）。`
     + '命令会一直等到有答复，输出「同意」或「拒绝」和原因。同意了才做，而且只做说明里写的那件事；被拒绝就换做法，或者停下来在结果里汇报。'
-    + '等待中命令被中断（超时等）就原样再执行一次，会接着等同一个请求。其余的事直接做，不用请求确认；任务指令里已经写明不许做的事（比如不要 push），不要为它请求确认。';
+    + '等待中命令被中断（超时等）就原样再执行一次，会接着等同一个请求。其余的事直接做，不用请求确认。';
 }
 
 /** 后台查询（lookup）的缺省配置，可在配置文件的 worker.lookup 里改。 */
@@ -128,7 +136,6 @@ export class Workers {
     this.approvals = new Map(); // reqId -> { req, taskId, chatId, text, at, waiters, timer }
     this.unclaimed = new Map(); // 答复时请求方已经断开的：任务号 + 说明 -> 答复，同一个请求再来时直接给它
     this.answeredAt = new Map(); // 任务号 -> 最近一次确认请求答复（或超时）的时间：进度检查从这里重新算空闲
-    this.reqSeq = 0;
     this.procs = new Map(); // id -> child
     // 升级到「关闭要确认」之前就结束的任务一律视为已关闭，不冒出一批「待关闭」
     const legacy = migrateClosed(state);
@@ -160,7 +167,11 @@ export class Workers {
           if (req.url !== '/ask') answer = { allow: false, message: '请求无效：不认识的地址' };
           else if (!task || task.status !== 'running') answer = { allow: false, message: '请求无效：只有运行中的任务才能请求确认' };
           else if (!say) answer = { allow: false, message: '请求无效：没有写要做什么、为什么' };
-          else { waiting = this.requestApproval(task, say); answer = await waiting.promise; }
+          else {
+            waiting = this.requestApproval(task, say);
+            answer = await waiting.promise;
+            if (res.destroyed) this.keepAnswer(task.id, say.slice(0, 2000), answer); // 答复到了但连接刚断：留给它重试
+          }
         } catch (e) { log('approval request error', e.message); }
         if (res.destroyed) return;
         res.setHeader('content-type', 'application/json');
@@ -180,10 +191,13 @@ export class Workers {
     text = String(text).slice(0, 2000);
     const key = `${task.id}\n${text}`;
     const done = this.unclaimed.get(key);
-    if (done) { this.unclaimed.delete(key); return { promise: Promise.resolve(done), drop() {} }; }
+    this.unclaimed.delete(key);
+    if (done && Date.now() - done.at < UNCLAIMED_MS) return { promise: Promise.resolve(done.answer), drop() {} };
     let a = [...this.approvals.values()].find((x) => x.taskId === task.id && x.text === text);
     if (!a) {
-      const req = `r${++this.reqSeq}`;
+      // 请求号记在状态里接着编：重启后不会和重启前问过用户的请求号撞上
+      const req = `r${this.state.data.reqSeq = (Number(this.state.data.reqSeq) || 0) + 1}`;
+      this.state.save();
       a = { req, taskId: task.id, chatId: task.chatId, text, at: Date.now(), waiters: new Set() };
       a.timer = setTimeout(() => this.decide(req, false, '等待确认超时'), this.cfg.approvalTimeoutMin * 60_000);
       a.timer.unref?.();
@@ -206,8 +220,14 @@ export class Workers {
     log(`approval ${req} ${allow ? 'allowed' : 'denied'}`);
     const answer = { allow, message };
     if (a.waiters.size) for (const w of a.waiters) w(answer);
-    else if (this.state.data.tasks[a.taskId]?.status === 'running') this.unclaimed.set(`${a.taskId}\n${a.text}`, answer); // 请求方断开了：留给它重试时取
+    else this.keepAnswer(a.taskId, a.text, answer); // 请求方断开了：留给它重试时取
     return a;
+  }
+
+  /** 答复没能交到请求方手里（它断开了）：留几分钟，同一个任务用同样的说明再请求时直接给它。 */
+  keepAnswer(taskId, text, answer) {
+    if (this.state.data.tasks[taskId]?.status !== 'running') return;
+    this.unclaimed.set(`${taskId}\n${text}`, { answer, at: Date.now() });
   }
 
   /** 任务结束：它还没答复的确认请求作废（请求方已经不在了），留给它重试的答复也清掉。 */
@@ -333,14 +353,14 @@ export class Workers {
     }
     if (worktree && newSession) {
       prompt += `\n\n[工作区说明] 你在一个独立的 git worktree 里工作：${worktree.path}，分支 ${worktree.branch}（从主目录 ${worktree.repo} 当时的 HEAD 建出，不含主目录里没提交的改动）。`
-        + '只在这个目录里改动；完成后把改动提交到这个分支。不要 push，不要切换分支，不要修改主目录或别的 worktree。';
+        + '只在这个目录里改动；完成后把改动提交到这个分支。不要自行 push（指令明确要求推送时，按确认规则先请求确认），不要切换分支，不要修改主目录或别的 worktree。';
     } else if (taskMode === 'read' && newSession) {
       prompt += '\n\n[工作区说明] 这是只读任务：可以读文件、执行查询类命令，不要修改任何文件。';
     }
     prompt += '\n\n[图片说明] 产出本身是图片（logo、截图、图表）时，在结果里写出每张图片的绝对路径和它是什么，大总管会把图直接发给用户；不用为了看图另起预览。';
     {
       // 用户在飞书里，看不到本机地址：要给他看页面、设计稿时发临时公网地址
-      prompt += `\n\n[预览规则] 做出了需要用户亲眼看的东西（网页、设计稿、可交互的原型、生成的 HTML 报告）时，不要给 localhost / 127.0.0.1 这类本机地址，用户打不开。执行 \`node ${BIN} preview<本机端口，或目录，或单个 HTML 文件> [分钟]\` 生成一个临时公网地址，把它输出的地址和有效期写进你的结果里。有效期默认 15 分钟，到时自动关闭；用户明确要更久时才加长（最多 120）。这个地址谁拿到都能打开，所以只预览要给用户看的那个页面或目录，不要把含密钥、凭据、内部数据的目录或服务暴露出去。`;
+      prompt += `\n\n[预览规则] 做出了需要用户亲眼看的东西（网页、设计稿、可交互的原型、生成的 HTML 报告）时，不要给 localhost / 127.0.0.1 这类本机地址，用户打不开。执行 \`node ${BIN} preview <本机端口，或目录，或单个 HTML 文件> [分钟]\` 生成一个临时公网地址，把它输出的地址和有效期写进你的结果里。有效期默认 15 分钟，到时自动关闭；用户明确要更久时才加长（最多 120）。这个地址谁拿到都能打开，所以只预览要给用户看的那个页面或目录，不要把含密钥、凭据、内部数据的目录或服务暴露出去。`;
     }
     prompt += askRules(BIN, this.askTimeoutMs);
     prompt += rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || project || dir);
@@ -566,14 +586,21 @@ export class Workers {
 
   /**
    * 子任务启动参数里影响提示缓存前缀的部分：claudeArgs（去掉 --model 和权限相关的参数）、模型、可访问的目录、权限模式、只读任务禁用的工具。--model 只出现一次。
-   * 工具权限全部放开（bypassPermissions）：系统不预先检查子代理的命令，需要确认的事由子代理自己用 botproxy ask 提出。
+   * 改代码的任务工具权限全部放开（OPEN_TOOLS 整个放行）：系统不预先检查子代理的命令，需要确认的事由子代理自己用 botproxy ask 提出。
+   * 不用 bypassPermissions：claude 不让 root 用它，而 bot 常以 root 运行。
+   * 只读任务（咨询群里别人触发的任务也都是只读）和查询小兵一样靠工具范围保证只读：没有写文件的工具，Bash 不整个放行，
+   * claude 只执行它自己认定只读的命令；另外放行 botproxy ask / preview 这两条规定动作。
    */
   prefixArgs(taskModel, taskMode) {
     const args = stripPermissionArgs(stripModelArg(this.cfg.claudeArgs).args);
     if (taskModel) args.push('--model', taskModel);
     args.push('--add-dir', path.join(HOME, 'files')); // 用户发来的图片和文件
-    args.push('--permission-mode', 'bypassPermissions');
-    if (taskMode === 'read') args.push('--disallowedTools', 'Edit,Write,NotebookEdit');
+    if (taskMode === 'read') {
+      args.push('--permission-mode', 'default', '--allowedTools', [...READ_TOOLS, `Bash(node ${BIN} ask:*)`, `Bash(node ${BIN} preview:*)`].join(','),
+        '--disallowedTools', 'Edit,Write,NotebookEdit');
+    } else {
+      args.push('--permission-mode', 'acceptEdits', '--allowedTools', OPEN_TOOLS.join(','));
+    }
     return args;
   }
 

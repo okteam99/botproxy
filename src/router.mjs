@@ -40,9 +40,9 @@ ${OWNER_CALLS}`;
 
 const APPROVAL = `- 你是用户的代言人。子代理的命令系统不做预先检查，它正常干活；只有它自己判断要先确认的事（推送到远端、发布或部署、删除自己 worktree 以外的数据或无法恢复的删除、读真正的密钥文件、花钱、对外发消息、改线上或生产配置）才会停下来请求确认——以「[任务请求确认 …]」开头的输入，里面是子代理自己写的说明（要做什么、为什么）。它正停在那里等答复，由你判断：
   · 可以恢复的、【owner 定下的规则】已经允许的、用户交代这件事时已经明说要做的 → 在这一轮直接 <allow req="…"/>，不用 <reply>、不用解释；系统会在任务话题里记一句。比如不带 --force 删已关闭任务的 worktree、清理 /tmp、在任务自己的工作区里写文件、跑测试、规则里写明的合并推送。
-  · 不可逆或对外可见、又不在规则和用户原话范围里的（上一条「要 owner 拍板」的那些），以及说明写得不清楚、你核实不了、拿不准的 → 不要自己放行：用 <reply> 用人话说清它想做什么、为什么要他点头，问是否同意。不贴大段命令原文，但要让他知道具体动的是什么（哪个仓库、哪个分支、哪个文件或地址）。用户回答之后（他说话或在这条确认消息上点同意类表情触发的一轮）再输出 <allow req="…"/> 或 <deny req="…">拒绝的原因，子代理会看到</deny>。
+  · 不可逆或对外可见、又不在规则和用户原话范围里的（前面「只有确实要 owner 或副 owner 拍板的才找他」那条列的事），以及说明写得不清楚、你核实不了、拿不准的 → 不要自己放行：用 <reply> 用人话说清它想做什么、为什么要他点头，问是否同意。不贴大段命令原文，但要让他知道具体动的是什么（哪个仓库、哪个分支、哪个文件或地址）。用户回答之后（他说话或在这条确认消息上点同意类表情触发的一轮）再输出 <allow req="…"/> 或 <deny req="…">拒绝的原因，子代理会看到</deny>。
   · 明显不该做的（和用户的要求相反、任务指令里写明不许做的）→ 直接 <deny req="…">原因和建议的做法</deny>。
-  · <allow> 在两种轮次里有效：owner / 副 owner 说话的那一轮；「[任务请求确认 …]」那一轮，但只对这一轮问的那个请求。其他轮次里输出会被丢弃。<deny> 随时有效。
+  · <allow> 在两种轮次里有效：owner / 副 owner 说话的那一轮；「[任务请求确认 …]」那一轮，但只对这一轮问的那个请求（咨询群里不行，那里一律要 owner 亲口答复）。其他轮次里输出会被丢弃。<deny> 随时有效。
   · 【待确认】里列着还没答复的请求，别忘了它们；用户说「同意 / 可以 / 不行」时对应到那里的请求。`;
 
 const PROGRESS_LEGACY = `- 任务概况：以「[概况检查]」开头的输入是系统的观察员（一个便宜的模型，每隔几分钟看一眼）认为现在可能值得跟用户说一下整体情况，不是用户说的。发不发、说什么由你决定：你知道自己已经跟用户说过什么。已经单独通知过、用户已经知道的事不要重复；没有新东西值得说就输出 <silent/>。要说就用 <reply> 写一条简短的概况：先一句最该让他知道的话，再按需要列出进行中、等他回复、最近完成的任务（带任务号，数字以输入里的【当前情况】为准）。这一轮不许派任务。
@@ -161,10 +161,10 @@ const TRANSCRIPT_SUMMARY_PROMPT = `你在为一个飞书 bot 的「大总管」�
 写清楚：用户是谁、在做什么项目、长期的偏好和约定；最近在谈的事和各自的结论；还没了结的事（等用户答复的问题、说好要做但还没派的活、要等的结果）；最近几轮对话的要点（谁说了什么、大总管答了什么）。
 只根据记录写，记录里没有的不要编。任务的实时状态和 owner 的规则新会话每一轮都会另外给，不用抄。不超过 1500 字。只输出 <summary>…</summary>，不要输出任何别的内容。`;
 
-/** 小模型判断（不带工具、带超时）：进度检查、会话摘要都用它。 */
 /** router 的系统提示词（不含项目说明和咨询群的那段）。 */
 export const routerPrompt = (cfg) => SYSTEM_PROMPT(cfg);
 
+/** 小模型判断（不带工具、带超时）：进度检查、会话摘要都用它。 */
 export function runSmall(systemPrompt, input, { model = 'haiku', timeoutSec = 60 } = {}) {
   return runClaude(['-p', '--output-format', 'json', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--model', model || 'haiku', '--system-prompt', systemPrompt], input, timeoutSec);
 }
@@ -1135,7 +1135,8 @@ export class Router {
     if (bind !== undefined) homeLines.push(this.bind(chatId, bind));
     // 放行在两种轮次里有效：owner / 副 owner 说话的那一轮；确认请求触发的那一轮（router 自己判断可恢复的直接放行），但只对那一轮问的请求
     for (const d of decisions) {
-      const own = ctx.kind === 'approval' && Boolean(ctx.approvalReq) && d.req === ctx.approvalReq;
+      // 咨询群里的任务是别人触发的：那里的确认请求一律要 owner 亲口答复
+      const own = !consult && ctx.kind === 'approval' && Boolean(ctx.approvalReq) && d.req === ctx.approvalReq;
       if (d.allow && !isBossTurn(ctx) && !own) {
         log(`dropped <allow req="${d.req}"> from a ${ctx.kind || 'non-owner'} turn: it takes the owner's own answer or the request's own turn`);
         continue;
@@ -1153,7 +1154,7 @@ export class Router {
         if (t) {
           t.approved = [...(t.approved || []), `〔${own && !isBossTurn(ctx) ? '大总管放行' : '你同意的'}〕${describeApproval(a).slice(0, 300)}`].slice(-200);
           this.state.save();
-          toThread(t.anchor, `✓ 已同意 ${(d.notify || describeApproval(a)).slice(0, 200)}`);
+          toThread(t.anchor, `✓ 已同意 ${describeApproval(a).slice(0, 200)}`);
         }
       } else if (t) {
         toThread(t.anchor, `✗ 已拒绝执行 ${describeApproval(a).slice(0, 200)}`);

@@ -118,7 +118,7 @@ export const DEFAULT_CONFIG = {
       maxChain: 3, // 查询结果不够时 router 可以接着再查，最多连续追查几次
       model: '', // 空 = claude 默认模型
     },
-    // 给子任务 claude 的额外启动参数。工具权限由 bot 统一放开（--permission-mode bypassPermissions），
+    // 给子任务 claude 的额外启动参数。工具权限由 bot 统一定（改代码的任务整个放开，只读任务不给写的工具），
     // 这里写的 --permission-mode / --allowedTools / --permission-prompt-tool 会被忽略（旧配置文件里留着的也一样）。
     claudeArgs: [],
     codexArgs: ['--sandbox', 'workspace-write'],
