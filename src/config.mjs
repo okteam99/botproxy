@@ -11,6 +11,7 @@ export const paths = {
   routerCwd: path.join(HOME, 'router'),
   tasks: path.join(HOME, 'tasks'),
   socket: path.join(HOME, 'approve.sock'),
+  version: path.join(HOME, 'daemon.version'),
 };
 
 export const DEFAULT_CONFIG = {
@@ -21,6 +22,8 @@ export const DEFAULT_CONFIG = {
     // 只有这些 open_id 的消息会被处理。留空时 bot 只回显发送者的 open_id，不执行任何东西。
     allowedOpenIds: [],
   },
+  // 守护进程空闲时自己检查并升级到仓库远端的最新版本
+  autoUpdate: { enabled: true, intervalMin: 10 },
   router: {
     model: '', // 空 = claude 默认模型
     timeoutSec: 180,

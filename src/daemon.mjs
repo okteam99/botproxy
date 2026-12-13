@@ -1,15 +1,17 @@
+import { spawn } from 'node:child_process';
 import { loadConfig, State, log } from './config.mjs';
 import { Workers } from './workers.mjs';
 import { Router } from './router.mjs';
 import { Lobby } from './lobby.mjs';
 
 /** 把传输层（飞书 / 本地终端）、router、子任务接在一起。 */
-export async function runDaemon(transport, cfg = loadConfig()) {
+export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}) {
+  let lastActivity = Date.now();
   const state = new State();
   const send = (chatId, text, opts) => transport.send(chatId, text, opts);
   let router;
   const workers = new Workers(cfg, state,
-    (task, result) => router.taskDone(task, result),
+    (task, result) => { lastActivity = Date.now(); return router.taskDone(task, result); },
     (task, a) => router.approvalRequested(task, a));
   workers.listen();
   router = new Router(cfg, state, workers, send);
@@ -51,6 +53,7 @@ export async function runDaemon(transport, cfg = loadConfig()) {
 
   const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned, rootId, threadTask }) => {
     try {
+      lastActivity = Date.now();
       if (chatType === 'group' && !mentioned) {
         // 没 @ 的群消息只有应用开通了「获取群组中所有消息」才会送到。
         // 绑定了项目的群里每句话都算对 bot 说的；别的群里不 @ 就不理。
@@ -98,6 +101,18 @@ export async function runDaemon(transport, cfg = loadConfig()) {
   };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
+
+  // 自动升级：只在空闲时做（没有任务在跑、没有等确认的请求、最近两分钟没有对话），
+  // 交给一个独立的进程去更新并重启，这样重启后跑的是新代码。
+  if (selfPath && cfg.autoUpdate.enabled) {
+    setInterval(() => {
+      const idle = workers.running().length === 0 && workers.approvals.size === 0 && Date.now() - lastActivity > 120_000;
+      if (!idle) return;
+      const child = spawn(process.execPath, [selfPath, 'update', '--quiet'], { detached: true, stdio: 'ignore' });
+      child.on('error', (e) => log('auto-update spawn failed', e.message));
+      child.unref();
+    }, Math.max(1, cfg.autoUpdate.intervalMin) * 60_000).unref();
+  }
 
   await transport.start(onMessage);
   log(`botproxy running (${transport.name})`);

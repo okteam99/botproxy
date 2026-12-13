@@ -5,9 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOME, paths, initConfig, loadConfig, ensureHome } from '../src/config.mjs';
+import { ROOT, version, headCommit, selfUpdate } from '../src/update.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
-const ROOT = path.dirname(path.dirname(SELF));
 
 function pid() {
   try {
@@ -17,57 +17,33 @@ function pid() {
   } catch { return 0; }
 }
 
-function sh(cmd, args, timeout = 20_000) {
-  return execFileSync(cmd, args, { cwd: ROOT, encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }).trim();
-}
-
-function version() {
-  try { return sh('git', ['rev-parse', '--short', 'HEAD']); } catch { return '未知'; }
-}
-
 function runningTasks() {
   try {
     return Object.values(JSON.parse(fs.readFileSync(paths.state, 'utf8')).tasks || {}).filter((t) => t.status === 'running').length;
   } catch { return 0; }
 }
 
-/**
- * 把本机的 botproxy（代码和 skill 是同一个仓库）更新到远端最新。
- * 只做快进：本地有改动、有未推送的提交或连不上远端时不动，并说明原因。
- * 返回 { updated, note }。
- */
-function selfUpdate() {
-  let before;
-  try {
-    before = sh('git', ['rev-parse', 'HEAD']);
-    sh('git', ['rev-parse', '--abbrev-ref', '@{upstream}']);
-  } catch { return { updated: false, note: '不是带上游分支的 git 仓库，跳过更新检查。' }; }
-  try { sh('git', ['fetch', '--quiet'], 30_000); } catch { return { updated: false, note: '连不上远端，沿用本地版本。' }; }
-  const behind = Number(sh('git', ['rev-list', '--count', 'HEAD..@{upstream}']));
-  if (behind === 0) return { updated: false, note: `已是最新（${before.slice(0, 7)}）。` };
-  if (sh('git', ['status', '--porcelain', '--untracked-files=no'])) return { updated: false, note: `远端有 ${behind} 个新提交，但本地有未提交的改动，没有更新。` };
-  if (Number(sh('git', ['rev-list', '--count', '@{upstream}..HEAD'])) > 0) return { updated: false, note: `远端有 ${behind} 个新提交，但本地有未推送的提交，没有更新。` };
-  try { sh('git', ['merge', '--ff-only', '--quiet', '@{upstream}']); } catch (e) { return { updated: false, note: `更新失败：${String(e.stderr || e.message).trim()}` }; }
-  const after = sh('git', ['rev-parse', 'HEAD']);
-  const changed = sh('git', ['diff', '--name-only', before, after]).split('\n');
-  if (changed.includes('package-lock.json') || changed.includes('package.json')) {
-    try { sh('npm', ['install', '--silent'], 180_000); } catch (e) { return { updated: true, note: `已更新到 ${after.slice(0, 7)}，但 npm install 失败：${String(e.stderr || e.message).trim().slice(-300)}` }; }
-  }
-  return { updated: true, note: `已更新 ${before.slice(0, 7)} → ${after.slice(0, 7)}（${behind} 个提交）。`, skillChanged: changed.some((f) => f.startsWith('skill/')) };
-}
-
 const commands = {
   /** 更新代码与 skill；守护进程在运行且没有任务在跑时自动重启。 */
   async update() {
+    const quiet = process.argv.includes('--quiet');
     const r = selfUpdate();
-    console.log(r.note);
-    if (!r.updated) return;
-    if (r.skillChanged) console.log('SKILL_UPDATED：skill 的说明变了，请重新读一遍 SKILL.md 再继续。');
+    if (!quiet || r.updated) console.log(r.note);
+    if (r.updated && r.skillChanged) console.log('SKILL_UPDATED：skill 的说明变了，请重新读一遍 SKILL.md 再继续。');
     if (!pid()) return;
+    // 守护进程启动时的版本和磁盘上的不一样（刚更新，或本机改过代码）就需要重启
+    let running = '';
+    try { running = fs.readFileSync(paths.version, 'utf8').trim(); } catch { /* 旧版本启动的，没有记录 */ }
+    if (running === headCommit()) return;
     const n = runningTasks();
-    if (n > 0) return console.log(`守护进程还在跑旧版本：有 ${n} 个任务在运行，没有自动重启。任务结束后执行 restart 生效。`);
+    if (n > 0) return console.log(`守护进程还在跑旧版本：有 ${n} 个任务在运行，没有自动重启。任务结束后会自动切换。`);
     // 换一个新进程来重启，用的才是更新后的代码
-    console.log(execFileSync(process.execPath, [SELF, 'restart', '--no-update'], { encoding: 'utf8' }).trim());
+    try {
+      console.log(execFileSync(process.execPath, [SELF, 'restart', '--no-update'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim());
+    } catch (e) {
+      console.log(`重启失败：${String(e.stdout || '').trim()} ${String(e.stderr || '').trim().split('\n')[0]}`);
+      process.exitCode = 1;
+    }
   },
 
   init() {
@@ -80,7 +56,8 @@ const commands = {
     const { runDaemon } = await import('../src/daemon.mjs');
     const { feishuTransport } = await import('../src/transports.mjs');
     const cfg = loadConfig();
-    await runDaemon(await feishuTransport(cfg), cfg);
+    fs.writeFileSync(paths.version, headCommit());
+    await runDaemon(await feishuTransport(cfg), cfg, { selfPath: SELF });
   },
 
   async chat() { // 前台运行，本地终端代替飞书
@@ -145,7 +122,9 @@ const commands = {
   status() {
     const p = pid();
     console.log(p ? `运行中（pid ${p}）` : '未运行');
-    console.log(`本机版本：${version()}`);
+    let running = '';
+    try { running = fs.readFileSync(paths.version, 'utf8').trim().slice(0, 7); } catch { /* 没有记录 */ }
+    console.log(`本机版本：${version()}${p && running && running !== version() ? `（守护进程还在跑 ${running}，空闲后自动切换）` : ''}`);
     console.log(`配置目录：${HOME}`);
     try {
       const s = JSON.parse(fs.readFileSync(paths.state, 'utf8'));
