@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
-import { paths, log, HOME } from './config.mjs';
+import { paths, log, HOME, MODEL_DEFAULTS } from './config.mjs';
 const FILES_DIR = `${HOME}/files`;
 import path from 'node:path';
 import fs from 'node:fs';
@@ -56,6 +56,13 @@ const MERGE_RULE = `- 合并：把任务分支合并进项目主目录由系统�
   · 不是快进的合并要先通过这个项目配置的验证命令才会推送；没配验证命令时系统只合并不推送，并在结果里说明，照实告诉用户。
   · <merge> 只在两种轮次里有效：owner / 副 owner 说话的那一轮；或「[任务结束 …]」那一轮（只能合并刚结束的这个任务，且它的状态是 done——用于 owner 的规则写明「改完默认合并」的项目）。其他轮次里输出会被丢弃。`;
 
+// <task model="…">：平常由系统按 mode 选（worker.models），router 只在用户点名或活明显很难时写
+const MODEL_RULE = (cfg) => {
+  const m = { ...MODEL_DEFAULTS, ...(cfg.worker?.models || {}) };
+  const name = (x) => x || 'claude 默认模型';
+  return `- model 可选，只对 claude 引擎有效：系统按 mode 自动选模型（只读任务用 ${name(m.read)}，改代码的用 ${name(m.write)}），平常不用写。用户点名要哪个模型就照他说的写（如 model="sonnet"）；明显很难的活（大范围重构、疑难 bug、核心流程改造）才写 model="fable"。续接任务不写 model 就沿用上次的模型。`;
+};
+
 const SYSTEM_PROMPT = (cfg, f = features(cfg)) => `你是用户的飞书 bot 背后的路由器（router）。用户通过飞书和你对话。
 ${f.tools ? HEAD_TOOLS : HEAD_NO_TOOLS(f)}
 项目目录见每条输入末尾的【当前项目】，${f.tools ? '工具里的路径用绝对路径' : '标签里的路径用绝对路径'}。你做三件事：
@@ -85,6 +92,7 @@ ${f.autoApprove ? '' : '<allow req="r5" notify="一句话告诉用户它做了�
 - mode 必填：只是查看、分析、回答问题的任务用 mode="read"（在项目目录里直接跑，不能改文件）；要改文件的用 mode="write"。write 任务在 git 仓库里会自动得到一个独立的 worktree 和新分支，所以同一个项目可以同时跑多个 write 任务而不互相覆盖。
 - write 任务结束时结果末尾的「[工作区]」写着分支、提交数和 worktree 位置：改动只在那个分支上，还没有合并进主目录，转述时要告诉用户分支名，并问要不要合并${f.merge ? '（【owner 定下的规则】写明这个项目改完默认合并的，不用问，直接按「合并」一条处理）' : ''}。${f.merge ? '用户要合并时输出 <merge task="任务号"/>，见下面「合并」一条' : '用户要合并时派一个 write 任务去做，或按用户的意思处理'}；用户说不要了，提醒他可以发 /clean <任务号> 清理。
 - engine 可选 claude 或 codex，缺省 ${cfg.worker.defaultEngine}；用户点名才换。
+${MODEL_RULE(cfg)}
 - 要在某个已结束的任务基础上继续（追问、接着改），用 <task resume="fix-login-crash" title="…">后续指令</task>，它会接上那个子代理的会话，不需要 cwd。
 - 派任务的同时一定带一条 <reply> 告诉用户派了什么。互不相关的事可以一次派多个任务。
 - 任务在后台运行，你不用等。每条输入末尾的【任务状态】是当前事实，运行中的任务会列出最近执行的几步；用户问进度就按它回答，不要编造。
@@ -961,15 +969,17 @@ export class Router {
         await this.send(chatId, `✗ 任务「${t.title}」没有启动：${e.message}`, { replyTo: home });
         continue;
       }
-      const where = `${task.engine} · ${task.mode === 'read' ? '只读' : task.worktree ? `分支 ${task.worktree.branch}` : '直接改'} · ${task.project}`;
+      const where = `${task.engine}${task.model ? ` · ${task.model}` : ''} · ${task.mode === 'read' ? '只读' : task.worktree ? `分支 ${task.worktree.branch}` : '直接改'} · ${task.project}`;
       const prevAnchor = threadOf(t.resume);
+      // 续接时换了新会话（旧会话过大 / 空闲过久）：在开始那条消息里说明原因
+      const fresh = task.freshReason ? `\n${task.freshReason}，已换新会话并带上原任务的指令和上次的结果。` : '';
       if (prevAnchor) {
         // 续接的任务留在原来的话题里
         task.anchor = prevAnchor;
-        await this.send(chatId, `▶ ${task.id} 已开始（接着 ${t.resume}）：${task.title}`, { replyTo: prevAnchor });
+        await this.send(chatId, `▶ ${task.id} 已开始（接着 ${t.resume}${task.model ? `，${task.model}` : ''}）：${task.title}${fresh}`, { replyTo: prevAnchor });
       } else {
         // 新任务：在主聊天流发一条消息，它就是这个任务的话题，之后的进度、确认、结果都回在它下面
-        const id = await this.send(chatId, `▶ ${task.id} ${task.title}（${where}）\n进度和结果在这条消息的话题里。`);
+        const id = await this.send(chatId, `▶ ${task.id} ${task.title}（${where}）${fresh}\n进度和结果在这条消息的话题里。`);
         if (id) {
           task.anchor = id;
           // 先在话题里放一条，话题就建好了（概况里的链接才点得进去），也让用户看到交给子代理的是什么

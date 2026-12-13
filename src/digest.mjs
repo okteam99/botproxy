@@ -40,7 +40,7 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
   const rows = [[{ text: `进行中 ${running.length} · 等你回复 ${waiting.length} · 待关闭 ${pending.length} · 最近完成 ${finished.length}` }]];
   if (running.length) {
     rows.push([{ text: '' }], [{ text: '进行中' }]);
-    for (const t of running) rows.push([{ text: '· ' }, idSeg(t.id), { text: `  ${t.title}（${mins(now - t.startedAt)}）` }]);
+    for (const t of running) rows.push([{ text: '· ' }, idSeg(t.id), { text: `  ${t.title}（${t.model ? `${t.model}，` : ''}${mins(now - t.startedAt)}）` }]);
   }
   if (waiting.length) {
     rows.push([{ text: '' }], [{ text: '等你回复（点任务号进话题）' }]);

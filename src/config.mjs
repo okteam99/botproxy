@@ -14,6 +14,10 @@ export const paths = {
   version: path.join(HOME, 'daemon.version'),
 };
 
+/** 任务按 mode 的缺省模型、续接前检查旧会话的缺省值（配置文件里的 worker.models / worker.resumeCheck 覆盖它们）。 */
+export const MODEL_DEFAULTS = { read: 'sonnet', write: 'opus' };
+export const RESUME_CHECK_DEFAULTS = { maxContextTokens: 100000, maxIdleMin: 60, carryMaxChars: 6000 };
+
 export const DEFAULT_CONFIG = {
   feishu: {
     domain: 'feishu', // feishu（open.feishu.cn）| lark（open.larksuite.com）
@@ -72,6 +76,14 @@ export const DEFAULT_CONFIG = {
     worktreeRoot: '/workspace/.botproxy-worktrees',
     timeoutMin: 60,
     resultMaxChars: 6000,
+    // 任务按用途选模型（只对 claude 引擎）。优先级：<task model="…"> > 这里按 mode 的缺省 > claudeArgs 里的 --model > claude 默认。
+    // 空字符串 = 这一类不指定。想退回「所有任务同一个模型」，两个都设成 ''。续接任务没写 model 时沿用上次的模型。
+    models: { ...MODEL_DEFAULTS },
+    // 续接前检查旧会话（只对 claude 引擎）：旧会话上下文超过 maxContextTokens，或离上次结束超过 maxIdleMin 分钟（缓存已过期），
+    // 就不接旧会话，开新会话并带上原任务的指令和上次的结果（最多 carryMaxChars 字）。0 = 不检查这一项；两个都为 0 = 旧做法
+    resumeCheck: { ...RESUME_CHECK_DEFAULTS },
+    // 附加给 claude 任务的省 token 做法：子代理用独立上下文和便宜模型、看文件和命令输出只取需要的部分。false = 退回旧的分工说明
+    tokenTips: true,
     // 子任务遇到没有预先放行的操作、且需要用户拍板时交给 router 去问；超过这个时间没有答复按拒绝处理
     approvalTimeoutMin: 30,
     // 子任务的确认请求先过确认处理层，不占 router 的轮次：硬性规则（不可逆 / 对外的一律上报）→ 规则自动放行 → 拿不准的交小模型

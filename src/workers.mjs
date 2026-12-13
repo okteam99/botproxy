@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { paths, log, HOME } from './config.mjs';
+import { paths, log, HOME, MODEL_DEFAULTS, RESUME_CHECK_DEFAULTS } from './config.mjs';
 const PREVIEW_BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
 import { repoInfo, createWorktree, summarize, removeWorktree } from './worktree.mjs';
 import { LOOKUP_TOOLS, readOnlyViolation } from './readonly.mjs';
@@ -14,6 +14,53 @@ const APPROVE_MCP = fileURLToPath(new URL('./approve-mcp.mjs', import.meta.url))
 
 /** 后台查询（lookup）的缺省配置，可在配置文件的 worker.lookup 里改。 */
 export const LOOKUP_DEFAULTS = { timeoutSec: 300, maxConcurrent: 4, maxChain: 3, model: '' };
+
+// 附加给 claude 任务的分工说明。worker.tokenTips 打开时用省 token 的写法：子代理用独立上下文和便宜模型、看文件和输出只取需要的部分
+const SPLIT_LEGACY = '\n\n[分工说明] 在这一个任务里把事情做完，不要建议另开任务。需要并行或分工时用你自己的 subagent（Agent 工具），并按活的难度给 subagent 选模型以节省成本：'
+  + '跑测试、跑检查、核对结果、截图比对、查找文件、整理清单这类机械性的活用 haiku；'
+  + '方案设计、架构取舍、核心实现、疑难排查、代码审查保持高级模型（不指定模型即沿用你自己的），不要降级。拿不准时不降级。';
+export const SPLIT_TIPS = '\n\n[分工说明] 在这一个任务里把事情做完，不要建议另开任务。'
+  + '查找文件、读代码摸情况、跑测试看结果这类活交给 subagent（Agent 工具）并写明 model：机械性的（跑测试、核对结果、查找文件、整理清单）用 haiku，要读懂代码的用 sonnet；让它只回报结论和关键位置（文件:行号），不贴原文。'
+  + 'subagent_type 用 Explore、general-purpose 这类独立上下文的，不要用 fork（它带着你的整段上下文，很贵）。'
+  + '方案取舍、核心实现、疑难排查、代码审查这类需要和你同等判断力的活才不写 model、沿用你的模型；拿不准时不降级。'
+  + '\n[省 token] 看文件先用 grep / rg 定位，再按行号范围读（Read 带 offset / limit，或 sed -n 只取几十行），不要整文件 cat；'
+  + '命令输出长的用 head / tail / grep 截取；git diff 先看 --stat 再看具体文件；测试输出只看失败的部分（如 2>&1 | tail -40，或 grep 失败的关键词）。';
+
+/** 从 claude 参数里拿掉所有 --model（--model x 与 --model=x 两种写法）；model 是其中最后一个的值，没有为 ''。 */
+export function stripModelArg(list = []) {
+  const args = [];
+  let model = '';
+  for (let i = 0; i < list.length; i++) {
+    const a = String(list[i]);
+    if (a === '--model') { model = String(list[i + 1] ?? ''); i++; continue; }
+    if (a.startsWith('--model=')) { model = a.slice('--model='.length); continue; }
+    args.push(list[i]);
+  }
+  return { args, model };
+}
+
+/**
+ * 任务用哪个模型（'' = claude 默认）。优先级：<task model> > 续接沿用上次的 > 按 mode 的缺省 > claudeArgs 里的 --model。
+ * 改版前的任务没记模型：照旧接会话时它用的就是 claudeArgs 里的那个；换了新会话就按新任务选。
+ */
+export function chooseModel({ model, mode, prev, fresh, models, argModel = '' }) {
+  if (model) return model;
+  if (prev && typeof prev.model === 'string') return prev.model;
+  if (prev && !fresh) return argModel;
+  return { ...MODEL_DEFAULTS, ...(models || {}) }[mode] || argModel || '';
+}
+
+/** 一次调用的上下文大小：输入 + 读缓存 + 写缓存。 */
+function contextOf(u) {
+  if (!u) return 0;
+  return (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+}
+
+const STATUS_TEXT = { done: '完成', failed: '失败', timeout: '超时', cancelled: '被取消', lost: '中断' };
+
+function readTaskFile(id, kind) {
+  try { return fs.readFileSync(path.join(paths.tasks, `${id}.${kind}.txt`), 'utf8'); } catch { return ''; }
+}
 
 /** 把子进程的标准输出按行切开交给 onLine；flush 处理最后没有换行的一截。 */
 function lineReader(onLine) {
@@ -164,7 +211,7 @@ export class Workers {
   }
 
   /** 返回任务记录；参数不合法时抛错。mode: write（默认，git 仓库里会建 worktree）| read（只读，在原目录跑）。 */
-  start({ chatId, prompt, cwd, engine, title, resume, mode, owner, slug }) {
+  start({ chatId, prompt, cwd, engine, title, resume, mode, owner, slug, model }) {
     if (this.running().length >= this.cfg.maxConcurrent) throw new Error(`同时运行的任务已达上限 ${this.cfg.maxConcurrent}`);
     let prev = null;
     if (resume) {
@@ -202,10 +249,21 @@ export class Workers {
     }
     // 用户交代的事的开头一段：确认处理层和进度检查的小模型据此判断「是不是在做用户说的事」
     const ask = String(prompt).replace(/\s+/g, ' ').slice(0, 600);
-    if (worktree && !prev) {
+    const instruction = String(prompt); // router 给的指令原文，记下来供以后换新会话续接时交接
+    // 续接前看旧会话：太大或空闲太久就不接，开新会话并在指令前面带上交接内容
+    const freshReason = prev && eng === 'claude' ? this.resumeCheck(prev) : '';
+    if (freshReason) prompt = this.carryOver(prev, { dir, worktree }) + prompt;
+    const newSession = !prev || !!freshReason;
+    let taskModel;
+    if (eng === 'claude') {
+      taskModel = chooseModel({ model, mode: taskMode, prev, fresh: !!freshReason, models: this.cfg.models, argModel: stripModelArg(this.cfg.claudeArgs).model });
+    } else if (model) {
+      log(`task model "${model}" ignored: engine ${eng}`);
+    }
+    if (worktree && newSession) {
       prompt += `\n\n[工作区说明] 你在一个独立的 git worktree 里工作：${worktree.path}，分支 ${worktree.branch}（从主目录 ${worktree.repo} 当时的 HEAD 建出，不含主目录里没提交的改动）。`
         + '只在这个目录里改动；完成后把改动提交到这个分支。不要 push，不要切换分支，不要修改主目录或别的 worktree。';
-    } else if (taskMode === 'read' && !prev) {
+    } else if (taskMode === 'read' && newSession) {
       prompt += '\n\n[工作区说明] 这是只读任务：可以读文件、执行查询类命令，不要修改任何文件。';
     }
     prompt += '\n\n[图片说明] 产出本身是图片（logo、截图、图表）时，在结果里写出每张图片的绝对路径和它是什么，大总管会把图直接发给用户；不用为了看图另起预览。';
@@ -214,14 +272,13 @@ export class Workers {
       prompt += `\n\n[预览规则] 做出了需要用户亲眼看的东西（网页、设计稿、可交互的原型、生成的 HTML 报告）时，不要给 localhost / 127.0.0.1 这类本机地址，用户打不开。执行 \`node ${PREVIEW_BIN} preview <本机端口，或目录，或单个 HTML 文件> [分钟]\` 生成一个临时公网地址，把它输出的地址和有效期写进你的结果里。有效期默认 15 分钟，到时自动关闭；用户明确要更久时才加长（最多 120）。这个地址谁拿到都能打开，所以只预览要给用户看的那个页面或目录，不要把含密钥、凭据、内部数据的目录或服务暴露出去。`;
     }
     prompt += rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || project || dir);
-    if (eng === 'claude') {
-      prompt += '\n\n[分工说明] 在这一个任务里把事情做完，不要建议另开任务。需要并行或分工时用你自己的 subagent（Agent 工具），并按活的难度给 subagent 选模型以节省成本：'
-        + '跑测试、跑检查、核对结果、截图比对、查找文件、整理清单这类机械性的活用 haiku；'
-        + '方案设计、架构取舍、核心实现、疑难排查、代码审查保持高级模型（不指定模型即沿用你自己的），不要降级。拿不准时不降级。';
-    }
+    if (eng === 'claude') prompt += this.cfg.tokenTips === false ? SPLIT_LEGACY : SPLIT_TIPS;
 
     const task = { id, slug: base, chatId, owner: owner || prev?.owner || '', title, ask, engine: eng, mode: taskMode, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined };
+    if (taskModel !== undefined) task.model = taskModel;
+    if (freshReason) task.freshReason = freshReason;
     this.state.data.tasks[id] = task;
+    try { fs.writeFileSync(path.join(paths.tasks, `${id}.prompt.txt`), instruction); } catch (e) { log(`task ${id} prompt not saved: ${e.message}`); }
     // 续接：这件事回到进行中，由新的这一次接手；原来那次不再单独等关闭
     if (prev && !prev.closedAt) this.markClosed(prev, 'resumed', [], { quiet: true });
     this.state.save();
@@ -230,9 +287,11 @@ export class Workers {
     let cmd, args;
     if (eng === 'claude') {
       cmd = 'claude';
-      args = ['-p', '--output-format', 'stream-json', '--verbose', ...this.cfg.claudeArgs];
+      // --model 只出现一次：claudeArgs 里原有的拿掉，按上面选出的模型放一个
+      args = ['-p', '--output-format', 'stream-json', '--verbose', ...stripModelArg(this.cfg.claudeArgs).args];
+      if (taskModel) args.push('--model', taskModel);
       args.push('--add-dir', path.join(HOME, 'files')); // 用户发来的图片和文件
-      if (prev) args.push('--resume', prev.sessionId);
+      if (prev && !freshReason) args.push('--resume', prev.sessionId);
       if (taskMode === 'read') args.push('--disallowedTools', 'Edit,Write,NotebookEdit');
       // 没有预先放行的操作不直接拒绝，而是经这个工具交给 router 决定
       args.push(...this.approvalArgs(id));
@@ -254,11 +313,13 @@ export class Workers {
     const fresh = []; // 上次进度检查之后的新动作
     let lastEventAt = Date.now();
     let final = null; // claude 流式输出里的 result 行
+    let lastUsage = null; // 主会话最后一次调用的 usage（子代理的消息带 parent_tool_use_id，不算）
     const onLine = (line) => {
       let ev;
       try { ev = JSON.parse(line); } catch { return; }
       if (ev.type === 'result') { final = ev; return; }
       if (ev.type !== 'assistant') return;
+      if (!ev.parent_tool_use_id && ev.message?.usage) lastUsage = ev.message.usage;
       for (const b of ev.message?.content || []) {
         // 子代理中途说的话（它对自己进展的描述）和动作都记下来，供进度汇报用
         if (b.type === 'text' && b.text?.trim()) { fresh.push(`说：${b.text.trim().replace(/\s+/g, ' ').slice(0, 300)}`); lastEventAt = Date.now(); }
@@ -321,6 +382,9 @@ export class Workers {
           task.sessionId = final.session_id;
           if (final.is_error) code = code || 1;
         } else if (!code) code = 1; // 没有 result 行就不算成功
+        // 会话的上下文大小记在任务上，下次续接时据此决定接不接旧会话；这次没量到就沿用接上的那个会话的
+        const ctx = contextOf(lastUsage) || (prev && !freshReason ? prev.contextTokens : 0);
+        if (ctx) task.contextTokens = ctx;
       } else {
         try { result = fs.readFileSync(outFile, 'utf8'); } catch { /* 没写出最终消息 */ }
         const m = stdout.match(/"thread_id"\s*:\s*"([^"]+)"/) || stdout.match(/"session_id"\s*:\s*"([^"]+)"/);
@@ -343,8 +407,39 @@ export class Workers {
     child.on('error', (e) => finish(1, e));
     child.on('close', (code) => finish(code ?? 1));
 
-    log(`task ${id} started (${eng}) cwd=${dir} title=${title}`);
+    log(`task ${id} started (${eng}${taskModel ? `, ${taskModel}` : ''}) cwd=${dir} title=${title}`);
+    if (freshReason) log(`task ${id} resumes ${prev.id} in a new session: ${freshReason}`);
     return task;
+  }
+
+  /** 续接前看旧会话：上下文太大或离上次结束太久，返回原因（换新会话）；否则返回 ''（照旧接上）。上下文大小没记录的按未知，只看空闲时间。 */
+  resumeCheck(prev, now = Date.now()) {
+    const rc = { ...RESUME_CHECK_DEFAULTS, ...(this.cfg.resumeCheck || {}) };
+    const maxTok = Number(rc.maxContextTokens) || 0;
+    const maxIdle = Number(rc.maxIdleMin) || 0;
+    const why = [];
+    if (maxTok > 0 && prev.contextTokens > maxTok) why.push(`旧会话过大（约 ${Math.round(prev.contextTokens / 1000)}k token，上限 ${Math.round(maxTok / 1000)}k）`);
+    const idle = prev.endedAt ? now - prev.endedAt : 0;
+    if (maxIdle > 0 && idle > maxIdle * 60_000) why.push(`旧会话空闲过久（${Math.round(idle / 60_000)} 分钟，上限 ${maxIdle} 分钟）`);
+    return why.join('、');
+  }
+
+  /** 换新会话续接时放在指令前面的交接内容：原任务的标题和最初的指令、上一次的指令和结果、分支和 worktree。每段最多 carryMaxChars 字。 */
+  carryOver(prev, { dir, worktree }) {
+    const max = Number({ ...RESUME_CHECK_DEFAULTS, ...(this.cfg.resumeCheck || {}) }.carryMaxChars) || RESUME_CHECK_DEFAULTS.carryMaxChars;
+    const cap = (v) => { const t = String(v || '').trim(); return t.length > max ? `${t.slice(0, max)}\n…（已截断，共 ${t.length} 字）` : t; };
+    const tasks = this.state.data.tasks;
+    let root = prev; // 续接链的起点就是原任务
+    for (let i = 0; root.resumeOf && tasks[root.resumeOf] && i < 100; i++) root = tasks[root.resumeOf];
+    const instructionOf = (t) => readTaskFile(t.id, 'prompt') || t.ask || '（没有记录）';
+    let s = `[接续说明] 这是接着任务 ${root.id}「${root.title || ''}」上一次的工作，为了省 token 开了一个新会话：之前的对话细节不在你的上下文里，需要时自己看 git log / git diff 和相关文件。`;
+    s += `\n\n[原任务最初的指令]\n${cap(instructionOf(root))}`;
+    if (prev !== root) s += `\n\n[上一次（${prev.id}）的指令]\n${cap(instructionOf(prev))}`;
+    s += `\n\n[上一次运行的结果汇报（${STATUS_TEXT[prev.status] || prev.status}）]\n${cap(readTaskFile(prev.id, 'result')) || '（没有留下结果）'}`;
+    s += worktree
+      ? `\n\n[分支与工作区] 分支 ${worktree.branch}，worktree ${worktree.path}：之前的改动都在这里，接着在这里做。`
+      : `\n\n[工作目录] ${dir}`;
+    return `${s}\n\n[这次的指令]\n`;
   }
 
   /** 子进程的确认请求经 approve-mcp 回到本进程（listen）；id 是任务号或查询号。 */

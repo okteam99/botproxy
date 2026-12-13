@@ -1,12 +1,23 @@
 // 解析 router 的输出。router 没有任何工具，它只能用这三种标签表达意图：
 //   <reply>给用户的话</reply>
-//   <task cwd="/abs/path" engine="claude|codex" title="短标题" resume="fix-login">交给子代理的完整指令</task>
+//   <task cwd="/abs/path" engine="claude|codex" title="短标题" resume="fix-login" model="fable">交给子代理的完整指令</task>
 //   <cancel id="fix-login"/>
 //   <allow req="r5"/>   <deny req="r5">原因</deny>
 //   <close task="fix-login"/>   <close task="fix-login" force="true"/>
 //   <lookup cwd="/abs/path">交给后台查询小兵的完整指令</lookup>
 //   <merge task="fix-login" push="true"/>   由系统把任务分支合并进主目录（push 可省略）
 // 没有任何标签时，整段文字当作回复。
+import { log } from './config.mjs';
+
+/**
+ * <task model="…">：模型别名（sonnet、opus、fable、haiku…）或模型 id（claude-opus-5-5、us.anthropic.…:0、opus[1m]）。
+ * 不合法返回 ''（由调用方忽略）。只有字母的别名统一成小写。
+ */
+export function cleanModel(v) {
+  const s = String(v || '').trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:@/[\]-]{0,99}$/.test(s)) return '';
+  return /^[A-Za-z]+$/.test(s) ? s.toLowerCase() : s;
+}
 
 function attrs(s) {
   const out = {};
@@ -46,7 +57,7 @@ export function parseRouterOutput(text) {
     const a = attrs(m[1]);
     const prompt = m[2].trim();
     if (!prompt) continue;
-    tasks.push({
+    const task = {
       prompt,
       cwd: a.cwd || '',
       engine: a.engine || '',
@@ -54,7 +65,14 @@ export function parseRouterOutput(text) {
       resume: a.resume || '',
       slug: slugify(a.slug),
       mode: a.mode === 'read' ? 'read' : 'write',
-    });
+    };
+    // model 可选：不合法的忽略（按缺省选模型），记一笔日志
+    if (a.model !== undefined) {
+      const model = cleanModel(a.model);
+      if (model) task.model = model;
+      else log(`ignored invalid task model attribute: ${JSON.stringify(a.model.slice(0, 120))}`);
+    }
+    tasks.push(task);
   }
   const lookups = []; // 后台只读查询，一轮可以有多个
   for (const m of full.matchAll(/<lookup\b([^>]*)>([\s\S]*?)<\/lookup>/g)) {
