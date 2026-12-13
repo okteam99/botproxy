@@ -1,4 +1,4 @@
-// 任务的「跑完」与「关闭」：跑完后待关闭、Pin 保留；关闭要 owner 确认，有未了结的事先列清单，force 才强制关闭。
+// 任务的「跑完」与「关闭」：跑完后待关闭、Pin 保留；已了结的 router 可在任务结束 / 合并成功那一轮直接关；有遗留时要 owner 同意，先列清单，force 才强制关闭。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -180,10 +180,10 @@ test('检查项：未提交改动、未合并、已合并未推送（没有上�
 });
 
 // ---------- 跑完 ≠ 关闭 ----------
-test('任务跑完后 Pin 不取消、进入待关闭；<close> 只在 owner 用户消息的轮次生效；关闭后才取消 Pin', async () => {
+test('任务跑完后 Pin 不取消、进入待关闭；查询结果、概况、提问人等轮次里的 <close> 丢弃；关闭后才取消 Pin', async () => {
   const { router, state, sent, pins, asked, idle, inThread, T } = rig([
     TASK('t-a'),
-    '<reply>做完了，没有遗留。是否关闭这个任务？</reply><close task="t-a"/>', // 任务事件的轮次里自己关：丢弃
+    '<reply>做完了，还要你看一眼。</reply>',
     '<close task="t-a"/>', // 提问人
     '<close task="t-a"/>', // 查询结果
     '<close task="t-a"/>', // 概况检查
@@ -199,7 +199,7 @@ test('任务跑完后 Pin 不取消、进入待关闭；<close> 只在 owner 用
   assert.equal(t.waiting, undefined); // 「是否关闭」不记成等用户决定的事
   assert.deepEqual(pins, [`+${anchor}`]); // 跑完了，Pin 还在
   assert.match(asked[1], /^\[任务结束 id=t-a 状态=done/);
-  assert.match(asked[1], /\[待关闭\] 这个任务还没有关闭[\s\S]*未了结的事：没有。[\s\S]*问是否关闭这个任务/);
+  assert.match(asked[1], /\[待关闭\] 这个任务还没有关闭[\s\S]*未了结的事：没有。已了结[\s\S]*直接 <close>；[\s\S]*有遗留时[\s\S]*待决定清单/);
 
   await router.enqueue('c1', '[提问人 小王说]\n关了吧', { msgId: 'u2', senderId: 'g1', guest: true });
   assert.match(asked[2], /- t-a \[done·待关闭（未了结：没有）\]/); // 【任务状态】里标明待关闭
@@ -262,6 +262,158 @@ test('router 第一次就带 force：不算数，照样先给清单', async () =
   assert.ok(sent.some((m) => /先不关闭/.test(m.text)));
   await user('仍然关闭');
   assert.ok(T('t-c').closedAt);
+});
+
+// ---------- router 自己关已了结的任务 ----------
+test('任务结束那一轮：没有遗留时 router 直接关闭这个任务；同一轮里关别的任务丢弃', async () => {
+  const { pins, idle, user, T, sent } = rig([
+    TASK('t-o'), '<reply>做完了</reply>', // 先留一个待关闭的别的任务
+    TASK('t-d'), '<reply>查过了，不用改。</reply><close task="t-d"/><close task="t-o"/>',
+  ]);
+  await user('做 O');
+  await idle();
+  await user('做 D');
+  await idle();
+  const t = T('t-d');
+  assert.ok(t.closedAt);
+  assert.equal(t.closedBy, 'router');
+  assert.ok(pins.includes(`-${t.anchor}`));
+  assert.ok(sent.some((m) => m.replyTo === t.anchor && /\n✓ 已关闭 t-d「标题t-d」。/.test(m.text))); // 关闭结果跟在转述后面进话题
+  assert.equal(isOpen(T('t-o')), true); // 只能关刚结束的这个任务
+});
+
+test('任务结束那一轮：有未合并提交、或这一轮标了等用户决定的事时不关，不发清单、不记被拦下，force 也不算数', async () => {
+  const { idle, user, T, sent } = rig([
+    TASK('t-e', 'DO_COMMIT'), '<reply>改好了</reply><close task="t-e"/><close task="t-e" force="true"/>',
+    TASK('t-g'), '<reply>有两个方案。</reply><waiting task="t-g">选哪个方案</waiting><close task="t-g"/>',
+    TASK('t-q'), '<reply>做完了。要不要顺手把文档也改了？</reply><close task="t-q"/>',
+  ]);
+  for (const s of ['E', 'G', 'Q']) { await user(`做 ${s}`); await idle(); }
+  for (const id of ['t-e', 't-g', 't-q']) {
+    assert.equal(isOpen(T(id)), true, id);
+    assert.equal(T(id).closeRefusedAt, undefined, id);
+  }
+  assert.ok(!sent.some((m) => /先不关闭|已关闭/.test(m.text)));
+});
+
+test('合并成功的那一轮：router 直接关闭刚合并的任务；合并没成功时 <close> 丢弃', async () => {
+  const { router, idle, user, T, pins } = rig([
+    TASK('t-m', 'DO_COMMIT'), '<reply>改好了</reply><merge task="t-m"/>',
+    '<reply>合并好了。</reply><close task="t-m"/>',
+    TASK('t-n', 'DO_COMMIT'), '<reply>改好了</reply><merge task="t-n"/>',
+    '<reply>合并有冲突。</reply><close task="t-n"/>',
+  ]);
+  await user('做 M');
+  await idle();
+  await until(() => T('t-m').merged && !router.merging.size, '合并完成');
+  await idle();
+  const t = T('t-m');
+  assert.ok(t.closedAt, '合并成功后关闭');
+  assert.equal(t.closedBy, 'router');
+  assert.ok(pins.includes(`-${t.anchor}`));
+
+  router.mergeBranch = async () => ({ status: 'conflict', pushed: false, text: '有冲突，已撤销' });
+  await user('做 N');
+  await idle();
+  await until(() => !router.merging.size, '合并结束');
+  await idle();
+  assert.equal(isOpen(T('t-n')), true);
+  assert.equal(T('t-n').closeRefusedAt, undefined);
+});
+
+test('任务结束那一轮：回复末尾待决定清单里写着别的任务号、请求号的问题不记到这个任务上，不挡住它关闭', async () => {
+  const { idle, user, T } = rig([
+    TASK('t-o2', 'DO_COMMIT'), '<reply>改好了</reply>',
+    TASK('t-l'), '<reply>查过了，不用改。\n待你决定：\n1. t-o2 的分支要不要合并？建议合并。\n2. r3：要推送到 origin，同意吗？建议同意。</reply><close task="t-l"/>',
+    TASK('t-l2'), '<reply>做完了。\n待你决定：\n1. 要不要把文档也改了？建议改。\n2. t-o2 的分支要不要合并？建议合并。</reply><close task="t-l2"/>',
+  ]);
+  for (const s of ['O2', 'L', 'L2']) { await user(`做 ${s}`); await idle(); }
+  assert.equal(T('t-l').waiting, undefined);
+  assert.equal(T('t-l').closedBy, 'router');
+  // 清单里没写任务号的那一项算在问这个任务：记成等用户决定，挡住关闭
+  assert.match(T('t-l2').waiting, /要不要把文档也改了？/);
+  assert.equal(isOpen(T('t-l2')), true);
+});
+
+test('router 自关的兜底：没正常完成的任务、要求推送却没推上去的合并、续接后迟到的事件都不关', async () => {
+  const { router, idle, user, T, repo } = rig([
+    TASK('t-f'), '<reply>做完了</reply>',
+    '<reply>失败了</reply><close task="t-f"/>', // 状态不是 done 的任务结束轮
+    TASK('t-p', 'DO_COMMIT'), '<reply>改好了</reply><merge task="t-p" push="true"/>',
+    '<reply>合并了，没推上去。</reply><close task="t-p"/>',
+    TASK('s-x'), '<reply>做完了</reply>',
+    '<reply>接着做</reply><task resume="s-x" title="继续">接着</task>', '<reply>又做完了</reply>',
+    '<close task="s-x"/>', // s-x 的任务结束事件迟到：s-x 已经被续接成 s-x-2
+  ]);
+  await user('做 F'); await idle();
+  T('t-f').status = 'failed';
+  await router.enqueue('c1', '[任务结束 id=t-f 状态=failed]\n出错了', { taskId: 't-f', kind: 'done' });
+  assert.equal(isOpen(T('t-f')), true);
+
+  router.mergeBranch = async ({ branch }) => { git(repo, 'merge', '-q', '--ff-only', branch); return { status: 'merged', pushed: false, target: 'main', text: '没有上游，没推送' }; };
+  await user('做 P'); await idle();
+  await until(() => T('t-p').merged && !router.merging.size, '合并完成');
+  await idle();
+  assert.equal(isOpen(T('t-p')), true);
+
+  await user('做 X'); await idle();
+  await user('s-x 接着做'); await idle();
+  assert.equal(T('s-x').closedBy, 'resumed');
+  await router.enqueue('c1', '[任务结束 id=s-x 状态=done]\n做完了', { taskId: 's-x', kind: 'done' });
+  assert.equal(isOpen(T('s-x-2')), true);
+});
+
+test('表情触发的强制关闭只认点在这个任务的消息上的', async () => {
+  const { router, idle, user, T } = rig([
+    TASK('t-r', 'DO_COMMIT'), '<reply>改好了</reply>',
+    '<close task="t-r"/>', // owner 要关：清单拦下
+    '<close task="t-r" force="true"/>', // 表情点在别的任务的消息上
+    '<close task="t-r" force="true"/>', // 表情点在 t-r 的清单上
+  ]);
+  await user('做 R'); await idle();
+  await user('关掉 t-r');
+  assert.ok(T('t-r').closeRefusedAt);
+  const react = (taskId, msgId) => router.enqueue('c1', '[用户消息]\n（点了表情 OK，表示同意 / 可以）', { senderId: 'owner', owner: true, msgId, reaction: { emoji: 'OK', msgId, taskId } });
+  await react('t-other', 'u90');
+  assert.equal(isOpen(T('t-r')), true);
+  await react('t-r', 'u91');
+  assert.ok(T('t-r').closedAt);
+});
+
+test('owner 说话的一轮：已了结的任务直接关；有遗留时照旧发清单拦下', async () => {
+  const { idle, user, T, sent } = rig([
+    TASK('t-h'), '<reply>做完了</reply>',
+    TASK('t-i', 'DO_COMMIT'), '<reply>改好了</reply>',
+    '<reply>好</reply><close task="t-h"/><close task="t-i"/>',
+  ]);
+  await user('做 H'); await idle();
+  await user('做 I'); await idle();
+  await user('看看还有什么');
+  assert.equal(T('t-h').closedBy, 'user');
+  assert.equal(isOpen(T('t-i')), true);
+  assert.ok(T('t-i').closeRefusedAt);
+  assert.ok(sent.some((m) => /^t-i「标题t-i」 还有没了结的事，先不关闭/.test(m.text)));
+});
+
+test('系统提示词带上默认策略：回复要短、待决定清单、表情算同意、合并后清理 worktree、只在必要时找 owner、已了结的任务直接关', async () => {
+  const { router } = rig([]);
+  const { args } = await router.launchSpec('c1');
+  const sys = fs.readFileSync(args[args.indexOf('--system-prompt-file') + 1], 'utf8');
+  for (const re of [
+    /回复要短[\s\S]*只说结论和需要 owner 决定的事[\s\S]*他问了再展开/,
+    /每次给 owner 的 <reply> 末尾都附一份带序号的「待你决定」清单，每项一句话写明决定什么[^。]*和你的建议，直到他答复为止/,
+    /在需要他拍板的那条消息本身[\s\S]*同意类表情[\s\S]*算他本人明确同意[\s\S]*点在其他消息或旧通知上的不算/,
+    /推送成功后，系统自动清理这个任务的 worktree（分支保留），不用问 owner/,
+    /会丢失数据且无法恢复的删除（如带 --force 删有改动的 worktree）[\s\S]*读真正的密钥文件，以及核实不了、拿不准的/,
+    /已了结的任务你直接关，不问也不解释/,
+    /有遗留[\s\S]*时不要自己关/,
+  ]) assert.match(sys, re);
+  // 旧的、与默认策略矛盾的条文已经删掉
+  for (const re of [/你不许自己关闭任务/, /没有遗留时也问一句/, /回复尽量短/]) assert.doesNotMatch(sys, re);
+  // 关掉合并后清理 worktree 的开关：提示词里不再说系统会清理
+  router.cfg.router.merge = { cleanWorktree: false };
+  const off = await router.launchSpec('c1');
+  assert.doesNotMatch(fs.readFileSync(off.args[off.args.indexOf('--system-prompt-file') + 1], 'utf8'), /自动清理这个任务的 worktree/);
 });
 
 // ---------- 自动关闭 ----------

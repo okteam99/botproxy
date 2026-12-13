@@ -332,6 +332,133 @@ test('主目录 + git worktree 的真实布局：合并正常；worktree 里没�
   assert.equal(r2.target, 'botproxy/fix-it');
 });
 
+/** 主目录（带 bare 远端）+ 一个任务 worktree，worktree 的分支上有一个提交。 */
+function mkTask(name = 'fix-it') {
+  const m = mk({ remote: true });
+  const wt = path.join(m.dir, 'wt', name);
+  git(m.repo, 'worktree', 'add', '-q', '-b', `botproxy/${name}`, wt, 'HEAD');
+  const tip = commit(wt, 'b.txt', 'b\n');
+  return { ...m, wt, tip, branch: `botproxy/${name}` };
+}
+const hasBranch = (repo, b) => { try { git(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${b}`); return true; } catch { return false; } };
+
+test('清理 worktree：合并并推送成功后 git worktree remove，分支保留，结果里写一句', async () => {
+  const { repo, bare, wt, tip, branch } = mkTask();
+  const logs = [];
+  const r = await mergeBranch({ repo, branch, push: true, worktree: wt, cleanWorktree: true, log: (s) => logs.push(s) });
+  assert.equal(r.status, 'merged');
+  assert.equal(r.pushed, true);
+  assert.equal(head(bare, 'main'), tip);
+  assert.deepEqual(r.cleanup, { done: true, reason: '' });
+  assert.equal(fs.existsSync(wt), false);
+  assert.doesNotMatch(git(repo, 'worktree', 'list'), /fix-it/);
+  assert.equal(hasBranch(repo, branch), true);
+  assert.match(r.text, /已推送到 origin\/main[\s\S]*任务的 worktree（.*fix-it）已清理，分支 botproxy\/fix-it 保留。/);
+  assert.match(logs.at(-1), /\(pushed\) \(worktree cleaned\)/);
+  // 再合并一次（早已合入、上游也已包含）：目录早已不在，算已清理
+  const again = await mergeBranch({ repo, branch, push: true, worktree: wt, cleanWorktree: true });
+  assert.equal(again.status, 'already');
+  assert.deepEqual(again.cleanup, { done: true, reason: '目录早已不在' });
+});
+
+test('清理 worktree：已合入且上游早已包含时也清理；没传 cleanWorktree 时不清理、不写', async () => {
+  const { repo, wt, branch } = mkTask();
+  const r0 = await mergeBranch({ repo, branch, push: true, worktree: wt });
+  assert.equal(r0.pushed, true);
+  assert.equal(r0.cleanup, null);
+  assert.equal(fs.existsSync(wt), true);
+  assert.doesNotMatch(r0.text, /清理/);
+  const r = await mergeBranch({ repo, branch, push: true, worktree: wt, cleanWorktree: true });
+  assert.equal(r.status, 'already');
+  assert.equal(r.pushed, false);
+  assert.match(r.pushSkipped, /已经包含这些提交/);
+  assert.equal(r.cleanup.done, true);
+  assert.equal(fs.existsSync(wt), false);
+});
+
+test('清理 worktree：有没提交的改动 / 只合并没推送 / 推送被拒 / 冲突 / 有没合进去的提交时都不清理', async () => {
+  // 有没提交的改动（未跟踪文件；用户把 status.showUntrackedFiles 关了也要看得到）
+  let s = mkTask();
+  git(s.repo, 'config', 'status.showUntrackedFiles', 'no');
+  fs.writeFileSync(path.join(s.wt, 'wip.txt'), 'wip\n');
+  let r = await mergeBranch({ repo: s.repo, branch: s.branch, push: true, worktree: s.wt, cleanWorktree: true });
+  assert.equal(r.pushed, true);
+  assert.deepEqual(r.cleanup, { done: false, reason: '里面有 1 个文件的改动没有提交' });
+  assert.equal(fs.existsSync(path.join(s.wt, 'wip.txt')), true);
+  assert.match(r.text, /没有清理：里面有 1 个文件的改动没有提交。/);
+  // 只合并没推送
+  s = mkTask();
+  r = await mergeBranch({ repo: s.repo, branch: s.branch, push: false, worktree: s.wt, cleanWorktree: true });
+  assert.equal(r.status, 'merged');
+  assert.deepEqual(r.cleanup, { done: false, reason: '这次没有要求推送' });
+  assert.equal(fs.existsSync(s.wt), true);
+  // 要求推送但推送被拒
+  s = mkTask();
+  const other = path.join(s.dir, 'other');
+  execFileSync('git', ['clone', '-q', s.bare, other]);
+  for (const [k, v] of [['user.name', 'o'], ['user.email', 'o@o']]) git(other, 'config', k, v);
+  commit(other, 'o.txt', 'o\n');
+  git(other, 'push', '-q', 'origin', 'main');
+  r = await mergeBranch({ repo: s.repo, branch: s.branch, push: true, worktree: s.wt, cleanWorktree: true });
+  assert.equal(r.status, 'merged');
+  assert.equal(r.pushed, false);
+  assert.deepEqual(r.cleanup, { done: false, reason: '合并结果没有推送到远端' });
+  assert.equal(fs.existsSync(s.wt), true);
+  // 冲突
+  s = mkTask();
+  commit(s.repo, 'b.txt', 'main side\n');
+  git(s.repo, 'push', '-q', 'origin', 'main');
+  r = await mergeBranch({ repo: s.repo, branch: s.branch, push: true, worktree: s.wt, cleanWorktree: true });
+  assert.equal(r.status, 'conflict');
+  assert.deepEqual(r.cleanup, { done: false, reason: '合并没有成功' });
+  assert.match(r.text, /没有清理：合并没有成功。/);
+  assert.equal(fs.existsSync(s.wt), true);
+  // worktree 停在一个没合进去的提交上（detached）
+  s = mkTask();
+  git(s.wt, 'checkout', '-q', '--detach');
+  commit(s.wt, 'd.txt', 'd\n');
+  r = await mergeBranch({ repo: s.repo, branch: s.branch, push: true, worktree: s.wt, cleanWorktree: true });
+  assert.equal(r.pushed, true);
+  assert.deepEqual(r.cleanup, { done: false, reason: '它现在不在分支 botproxy/fix-it 上' });
+  assert.equal(fs.existsSync(s.wt), true);
+  // 正被运行中的任务使用（调用方说不能删）
+  s = mkTask();
+  const asked = [];
+  r = await mergeBranch({ repo: s.repo, branch: s.branch, push: true, worktree: s.wt, cleanWorktree: true, mayClean: (p) => { asked.push(p); return false; } });
+  assert.equal(r.pushed, true);
+  assert.deepEqual(asked, [s.wt]);
+  assert.deepEqual(r.cleanup, { done: false, reason: '它正被运行中或排队的任务使用' });
+  assert.equal(fs.existsSync(s.wt), true);
+  // 合并之后、清理之前分支上又有了新提交（比如续接的任务刚提交）
+  s = mkTask();
+  r = await mergeBranch({ repo: s.repo, branch: s.branch, push: true, worktree: s.wt, cleanWorktree: true, mayClean: () => { commit(s.wt, 'late.txt', 'late\n'); return true; } });
+  assert.equal(r.pushed, true);
+  assert.deepEqual(r.cleanup, { done: false, reason: '里面有没合并进去的提交' });
+  assert.equal(fs.existsSync(path.join(s.wt, 'late.txt')), true);
+  // mayClean 抛错：不清理，合并结果照常
+  s = mkTask();
+  r = await mergeBranch({ repo: s.repo, branch: s.branch, push: true, worktree: s.wt, cleanWorktree: true, mayClean: () => { throw new Error('boom'); } });
+  assert.equal(r.status, 'merged');
+  assert.equal(r.pushed, true);
+  assert.deepEqual(r.cleanup, { done: false, reason: '清理出错：boom' });
+  assert.equal(fs.existsSync(s.wt), true);
+});
+
+test('清理 worktree：git worktree remove 失败只记日志，合并和推送结果照常', async () => {
+  const { repo, bare, wt, tip, branch } = mkTask();
+  git(repo, 'worktree', 'lock', wt);
+  const logs = [];
+  const r = await mergeBranch({ repo, branch, push: true, worktree: wt, cleanWorktree: true, log: (s) => logs.push(s) });
+  assert.equal(r.status, 'merged');
+  assert.equal(r.pushed, true);
+  assert.equal(head(bare, 'main'), tip);
+  assert.equal(r.cleanup.done, false);
+  assert.match(r.cleanup.reason, /^git worktree remove 失败：/);
+  assert.equal(fs.existsSync(wt), true);
+  assert.ok(logs.some((l) => /worktree cleanup failed/.test(l)));
+  assert.match(r.text, /已推送到 origin\/main[\s\S]*没有清理：git worktree remove 失败/);
+});
+
 test('同一个仓库并发两次调用：串行执行，两个都合进去', async () => {
   const { repo } = mk();
   branchWith(repo, 'botproxy/one', 'one.txt', '1\n');
