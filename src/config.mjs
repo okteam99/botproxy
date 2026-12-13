@@ -56,6 +56,13 @@ export const DEFAULT_CONFIG = {
     // 项目群里主动发「任务概况」的最短间隔（分钟）；只在情况有变化时发。0 = 不主动发
     digestMin: 5, // 每隔几分钟让 digestModel 看一眼要不要发任务概况；0 关闭
     digestModel: 'haiku',
+    // 后台查询小兵（router 的 <lookup>）：只读的 claude -p，不开话题、不算任务。
+    lookup: {
+      timeoutSec: 300, // 单次查询最长跑多久，超时会中止并告诉 router
+      maxConcurrent: 4, // 同时最多跑几个查询（所有群合计），超出的不启动并告诉 router
+      maxChain: 3, // 查询结果不够时 router 可以接着再查，最多连续追查几次
+      model: '', // 空 = claude 默认模型
+    },
     // 飞书那头没人能点「允许」，权限只能在这里预先放行。
     claudeArgs: [
       '--permission-mode', 'acceptEdits',
@@ -103,7 +110,7 @@ export function loadConfig() {
 export class State {
   constructor(file = paths.state) {
     this.file = file;
-    this.data = { sessions: {}, tasks: {}, bindings: {}, anchors: {}, inbox: [], pendingStarts: [], digests: {}, seq: 0 };
+    this.data = { sessions: {}, tasks: {}, bindings: {}, anchors: {}, inbox: [], pendingStarts: [], lookups: {}, digests: {}, seq: 0 };
     if (fs.existsSync(file)) {
       try { this.data = { ...this.data, ...JSON.parse(fs.readFileSync(file, 'utf8')) }; } catch { /* 损坏则从空开始 */ }
     }

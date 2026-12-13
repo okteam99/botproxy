@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { parseRouterOutput, chunkText, slugify } from '../src/parse.mjs';
 
 test('plain text is a reply', () => {
-  assert.deepEqual(parseRouterOutput('你好'), { reply: '你好', tasks: [], cancels: [], decisions: [], bind: undefined, waits: [] });
+  assert.deepEqual(parseRouterOutput('你好'), { reply: '你好', tasks: [], lookups: [], cancels: [], decisions: [], bind: undefined, waits: [] });
 });
 
 test('reply + task + cancel', () => {

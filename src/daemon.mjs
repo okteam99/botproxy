@@ -47,7 +47,8 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   const workers = new Workers(cfg, state,
     (task, result) => { lastActivity = Date.now(); return router.taskDone(task, result); },
     (task, a) => router.approvalRequested(task, a),
-    (task, info) => router.progress(task, info));
+    (task, info) => router.progress(task, info),
+    (lookup, r) => { lastActivity = Date.now(); return router.lookupDone(lookup, r); });
   workers.listen();
   router = new Router(cfg, state, workers, send);
   const lobby = new Lobby(cfg, state, workers, transport);
@@ -453,7 +454,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
   // 交给一个独立的进程去更新并重启，这样重启后跑的是新代码。
   if (selfPath && cfg.autoUpdate.enabled) {
     setInterval(() => {
-      const idle = workers.running().length === 0 && workers.approvals.size === 0 && router.inflight === 0 && Date.now() - lastActivity > 120_000;
+      const idle = workers.running().length === 0 && workers.lookups.size === 0 && workers.approvals.size === 0 && router.inflight === 0 && Date.now() - lastActivity > 120_000;
       if (!idle) return;
       const child = spawn(process.execPath, [selfPath, 'update', '--quiet'], { detached: true, stdio: 'ignore' });
       child.on('error', (e) => log('auto-update spawn failed', e.message));
