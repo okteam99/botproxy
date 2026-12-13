@@ -71,19 +71,30 @@ test('reactionText：带上表情含义、被点消息的原文和作用范围',
   const s = reactionText('OK', { text: '要推送到 origin/main 吗？', reqs: ['r5'] });
   assert.match(s, /^（点了表情 OK，表示同意 \/ 可以）\n\[点在你发的这条消息上\]\n要推送到 origin\/main 吗？\n/);
   assert.match(s, /只答复这条消息问的确认请求 r5；【待确认】里的其他请求不算答复/);
-  assert.match(reactionText('ThumbsDown', { text: 'x', reqs: [] }), /^（点了表情 ThumbsDown，表示不同意 \/ 不要）[\s\S]*只答复这条消息里问的事/);
+  assert.match(reactionText('ThumbsDown', { text: 'x', reqs: [] }), /^（点了表情 ThumbsDown，表示不同意 \/ 不要）[\s\S]*只答复这条消息里说的事。这条不是确认请求的通知：它不能放行或拒绝/);
   assert.equal(reactionText('HEART', { text: '' }).split('\n')[0], '（点了表情 HEART）');
   assert.ok(!reactionText('HEART', { text: '' }).includes('点在你发的这条消息上'));
 });
 
-test('reactionCovers：标了请求只认那些；属于任务只认同一话题的；都没有交给 router', () => {
+test('reactionCovers：只认被点的消息标了的请求，且属于同一话题；没标的一个都不认', () => {
   const tasks = { t1: { anchor: 'a1' }, t2: { anchor: 'a1' }, t3: { anchor: 'a3' } };
   assert.equal(reactionCovers({ reqs: ['r5'], taskId: 't1' }, 'r5', 't1', tasks), true);
+  assert.equal(reactionCovers({ reqs: ['r5'], taskId: 't1' }, 'r5', 't2', tasks), true); // 同一话题里续接的任务
   assert.equal(reactionCovers({ reqs: ['r5'], taskId: 't1' }, 'r6', 't1', tasks), false);
-  assert.equal(reactionCovers({ reqs: [], taskId: 't1' }, 'r6', 't2', tasks), true); // 同一话题里续接的任务
-  assert.equal(reactionCovers({ reqs: [], taskId: 't1' }, 'r7', 't3', tasks), false);
-  assert.equal(reactionCovers({ reqs: [], taskId: 't1' }, 'r8', undefined, tasks), false);
-  assert.equal(reactionCovers({ reqs: [] }, 'r9', 't3', tasks), true);
+  assert.equal(reactionCovers({ reqs: ['r5'], taskId: 't1' }, 'r5', 't3', tasks), false); // 同号的请求属于别的任务
+  assert.equal(reactionCovers({ reqs: [], taskId: 't1' }, 'r6', 't1', tasks), false);
+  assert.equal(reactionCovers({ reqs: [] }, 'r9', 't3', tasks), false);
+});
+
+test('tagSent：重启前的标记不算数（请求号每次启动重新数）', () => {
+  const data = {};
+  recordSent(data, 'c1', [{ id: 'n1', text: '要推送吗？' }]);
+  tagSent(data, 'n1', 'r1');
+  assert.deepEqual(reactionTarget({ ...data, notices: {} }, 'n1').reqs, ['r1']);
+  data.botMsgs.n1.boot = 'earlier-run';
+  assert.deepEqual(reactionTarget({ ...data, notices: {} }, 'n1').reqs, []);
+  tagSent(data, 'n1', 'r2');
+  assert.deepEqual(data.botMsgs.n1.reqs, ['r2']);
 });
 
 function fakeLark() {
@@ -121,7 +132,7 @@ function setup(raws, tasks) {
     cancel: () => false, markAsked() {}, lookupsRunning: () => [], startLookup: (l) => l, start: (t) => t,
   };
   let seq = 0;
-  const send = async (chatId, text) => { const id = `m${++seq}`; recordSent(state.data, chatId, [{ id, text }]); return id; };
+  const send = async (chatId, text, opts = {}) => { const id = `m${++seq}`; recordSent(state.data, chatId, [{ id, text }], { thread: opts.replyTo && !opts.quote ? opts.replyTo : undefined }); return id; };
   const cfg = { router: { tools: [], ackAfterSec: 999, timeoutSec: 5 }, worker: { workspaceRoot: '/nonexistent-root', defaultEngine: 'claude' }, feishu: { allowedOpenIds: ['owner'] } };
   const router = new Router(cfg, state, workers, send);
   const queue = [].concat(raws);
@@ -135,17 +146,22 @@ test('router：确认请求的通知标上请求号；点 OK 那一轮只放行�
   await s.router.approvalRequested(tasks.t1, { req: 'r5', tool: 'Bash', input: { command: 'git push origin main' } });
   const [noticeId] = Object.keys(s.state.data.notices);
   assert.deepEqual(s.state.data.botMsgs[noticeId].reqs, ['r5']);
+  const copy = Object.keys(s.state.data.botMsgs).find((id) => id !== noticeId); // 抄到话题里的那份也标上
+  assert.match(s.state.data.botMsgs[copy].text, /同意吗/);
+  assert.deepEqual(reactionTarget(s.state.data, copy).reqs, ['r5']);
+  assert.equal(reactionTarget(s.state.data, copy).via, 'thread');
   const hit = reactionTarget(s.state.data, noticeId);
   await s.router.enqueue('c1', `[用户回复了任务 t1「任务」的通知]\n${reactionText('OK', hit)}`,
     { taskId: 't1', kind: 'notice', owner: true, senderId: 'owner', reaction: { emoji: 'OK', msgId: noticeId, reqs: hit.reqs, taskId: hit.taskId } });
   assert.deepEqual(s.decided, [{ req: 'r5', allow: true }]);
 });
 
-test('router：被点的消息没标请求号时，只认同一任务的请求；不是表情的轮次不受影响', async () => {
+test('router：被点的消息不是确认请求的通知时，表情放行 / 拒绝不了任何请求；不是表情的轮次不受影响', async () => {
   const tasks = { t1: { id: 't1', title: '任务', anchor: 'a1', chatId: 'c1', owner: 'owner', status: 'running' }, t2: { id: 't2', title: '另一个', anchor: 'a2', chatId: 'c1', owner: 'owner', status: 'running' } };
-  const a = setup(['<allow req="r6"/><deny req="r7">不要</deny>'], tasks);
+  const a = setup(['<allow req="r6"/><deny req="r7">不要</deny>', '<allow req="r5"/>'], tasks);
   await a.router.enqueue('c1', '[用户在任务 t1「任务」的话题里说]\n（点了表情 OK）', { taskId: 't1', kind: 'thread', owner: true, senderId: 'owner', reaction: { emoji: 'OK', msgId: 'th1', reqs: [], taskId: 't1' } });
-  assert.deepEqual(a.decided, [{ req: 'r6', allow: true }]);
+  await a.router.enqueue('c1', '[用户消息]\n（点了表情 OK）', { owner: true, senderId: 'owner', reaction: { emoji: 'OK', msgId: 'digest1', reqs: [] } });
+  assert.deepEqual(a.decided, []);
   const b = setup(['<allow req="r6"/><allow req="r7"/>'], tasks);
   await b.router.enqueue('c1', '[用户消息]\n都同意', { owner: true, senderId: 'owner', msgId: 'u1' });
   assert.deepEqual(b.decided, [{ req: 'r6', allow: true }, { req: 'r7', allow: true }]);

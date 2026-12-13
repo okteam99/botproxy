@@ -30,10 +30,9 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     list.push({ at: Date.now(), who, text: String(text).slice(0, 300) });
     if (list.length > 12) list.splice(0, list.length - 12);
   };
-  // bot 发出的每条消息都记下来（拆成几条的每一条、话题里的也算）：点在任何一条上的表情都能对回去
+  // bot 发出的每条消息都记下来（拆成几条的每一条、话题里的也算）：点在任何一条上的表情都能对回去。随下一次落盘一起保存
   const keep = (chatId, r, text, opts) => {
     recordSent(state.data, chatId, r?.parts || [{ id: r?.id, text }], { thread: opts?.replyTo && !opts.quote ? opts.replyTo : undefined });
-    state.save();
   };
   const lastSaid = {}; // 每个会话里 bot 最近一次说话的时间
   const send = async (chatId, text, opts) => {
@@ -387,10 +386,13 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
         // 点在 bot 发过的任何一条消息上都算：对回那条消息属于的任务 / 会话，等于对它回了一句话，并把那条消息的原文带上
         const hit = reactionTarget(state.data, parentId);
         const t = hit?.taskId && state.data.tasks[hit.taskId];
-        const groupChat = (id) => Boolean(state.data.bindings[id] || (state.data.groups || {})[id] || (state.data.consults || {})[id]);
+        // 表情事件里没有会话类型：项目群 / bot 建的群 / 咨询群算群，有私聊入口会话的算私聊，都不是就不猜
+        const kindOf = (id) => (state.data.bindings[id] || (state.data.groups || {})[id] || (state.data.consults || {})[id] ? 'group'
+          : state.data.sessions?.[`lobby:${id}`] ? 'p2p' : '');
         const why = !hit ? '不是我发的消息，或已经太久不记得了'
           : hit.via === 'ask' && !YES.has(reaction) && !NO.has(reaction) ? '「是否同意」那条只认同意 / 不同意的表情'
-            : hit.via === 'chat' && !trusted && !isBoss(senderId) ? '不是 owner / 副 owner 点的' : '';
+            : hit.via === 'chat' && !trusted && !isBoss(senderId) ? '不是 owner / 副 owner 点的'
+              : hit.via === 'chat' && !kindOf(hit.chatId) ? `分不清会话 ${hit.chatId} 是群还是私聊` : '';
         if (why) { log(`dropped reaction ${reaction} on ${parentId} by ${senderId}: ${why}`); return; }
         mentioned = true;
         if (hit.via === 'ask') {
@@ -398,7 +400,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
           chatId = hit.chatId; chatType = 'group'; text = YES.has(reaction) ? '可以' : '不行';
         } else {
           chatId = t ? t.chatId : hit.chatId;
-          chatType = t || groupChat(chatId) ? 'group' : 'p2p';
+          chatType = t ? 'group' : kindOf(chatId);
           if (hit.via === 'notice') replyToNotice = hit.notice;
           else if (hit.anchor || hit.thread) { rootId = hit.anchor || hit.thread; inThread = Boolean(hit.thread) || hit.via === 'thread'; }
           text = reactionText(reaction, hit);

@@ -767,13 +767,14 @@ export class Router {
     const threadLines = new Map(); // 话题锚点 -> 只进话题的几行
     const toThread = (anchor, line) => { if (anchor) threadLines.set(anchor, [...(threadLines.get(anchor) || []), line]); };
     const homeLines = [];
-    const notice = async (task, text) => {
+    // 确认请求触发的这一轮里问用户的那条通知（和它在话题里的那份）就是在问这个请求：点在上面的表情只算对它的答复
+    const askReq = ctx.kind === 'approval' ? ctx.approvalReq : undefined;
+    const notice = async (task, text, req) => {
       // 主聊天流 @ 用户；记下这条通知属于哪个任务，用户回复它时能对上
       // 咨询群里要拍板的确认 @ 主人，其余 @ 发起这个任务的人
       const mention = consult && ctx.kind === 'approval' ? this.cfg.feishu.allowedOpenIds[0] : (task.owner || ctx.mention);
       const id = await send(`【${task.id} ${task.title}】\n${text}`, { mention });
-      // 确认请求触发的这条通知就是在问这个请求：点在它上面的表情只算对它的答复
-      if (id) { (this.state.data.notices ||= {})[id] = task.id; if (ctx.approvalReq) tagSent(this.state.data, id, ctx.approvalReq); this.state.save(); }
+      if (id) { (this.state.data.notices ||= {})[id] = task.id; if (req) tagSent(this.state.data, id, req); this.state.save(); }
       toThread(task.anchor, text);
     };
     // 一条回复按这一轮的去向发出去。now = 流式提前发（一写完就发）；否则攒到轮次结束和别的内容一起发。
@@ -788,7 +789,7 @@ export class Router {
         const id = await send(text, { replyTo: ctx.userMsgId, quote: !ctx.userInThread });
         if (id) { (this.state.data.notices ||= {})[id] = ctxTask.id; this.state.save(); }
         toThread(ctxTask.anchor, text);
-      } else await notice(ctxTask, text); // 任务结束、要用户决定的确认
+      } else await notice(ctxTask, text, askReq); // 任务结束、要用户决定的确认
     };
     // 流式：一个 <reply> 写完就立刻发，不等整轮结束；其余标签照旧在轮次结束后执行
     const streamer = this.cfg.router?.streamReplies !== false ? replyStreamer() : null;
@@ -939,7 +940,10 @@ export class Router {
         t.firstSendAt ||= Date.now();
       } catch (e) { await send(`图片没发出去（${m[1]}）：${e.message}`, ctxTask ? {} : homeOpts()); }
     }
-    for (const [anchor, lines] of threadLines) await send(lines.join('\n\n'), { replyTo: anchor });
+    for (const [anchor, lines] of threadLines) {
+      const id = await send(lines.join('\n\n'), { replyTo: anchor });
+      if (id && askReq && anchor === ctxTask?.anchor) tagSent(this.state.data, id, askReq);
+    }
 
     if (ctx.kind === 'digest') {
       if (reply) this.onDigest?.(chatId);

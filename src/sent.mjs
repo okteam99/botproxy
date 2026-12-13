@@ -35,11 +35,16 @@ export function recordSent(data, chatId, parts, { thread } = {}) {
   for (const id of ids.slice(0, Math.max(0, ids.length - MAX_MSGS))) delete box[id];
 }
 
+// 确认请求只活在当前进程里，请求号每次启动从 r1 重新数：标记带上这次启动的编号，重启前的标记不再算数
+const BOOT = `${process.pid}-${Date.now()}`;
+
 /** 这条消息是在问某个确认请求：点在它（或它拆出来的后几条）上的表情只算对这个请求的答复。 */
 export function tagSent(data, id, req) {
   const m = ((data.botMsgs ||= {})[id] ||= { at: Date.now() });
-  m.reqs = [...new Set([...(m.reqs || []), req])];
+  m.reqs = [...new Set([...(m.boot === BOOT ? m.reqs || [] : []), req])];
+  m.boot = BOOT;
 }
+const reqsOf = (m) => (m?.boot === BOOT && m.reqs) || null;
 
 /**
  * 表情点在哪条消息上、该交给谁。对不上任何东西时返回 null。
@@ -50,7 +55,7 @@ export function reactionTarget(data, msgId) {
   const msgs = data.botMsgs || {};
   const m = msgs[msgId];
   const head = m?.head || msgId;
-  const base = { msgId, head, text: m?.text || '', reqs: m?.reqs || msgs[head]?.reqs || [], chatId: m?.chat || msgs[head]?.chat };
+  const base = { msgId, head, text: m?.text || '', reqs: reqsOf(m) || reqsOf(msgs[head]) || [], chatId: m?.chat || msgs[head]?.chat };
   const tasks = data.tasks || {};
   const notices = data.notices || {};
   const anchors = data.anchors || {};
@@ -70,18 +75,19 @@ export function reactionText(emoji, target) {
   const mean = YES.has(emoji) ? '，表示同意 / 可以' : NO.has(emoji) ? '，表示不同意 / 不要' : '';
   const lines = [`（点了表情 ${emoji}${mean}）`];
   if (target?.text) lines.push(`[点在你发的这条消息上]\n${target.text}`);
-  const scope = target?.reqs?.length ? `只答复这条消息问的确认请求 ${target.reqs.join('、')}` : '只答复这条消息里问的事';
-  lines.push(`[这个表情${scope}；【待确认】里的其他请求不算答复，不要因为它放行或拒绝，仍要等用户答复]`);
+  lines.push(target?.reqs?.length
+    ? `[这个表情只答复这条消息问的确认请求 ${target.reqs.join('、')}；【待确认】里的其他请求不算答复，不要因为它放行或拒绝，仍要等用户答复]`
+    : '[这个表情只答复这条消息里说的事。这条不是确认请求的通知：它不能放行或拒绝【待确认】里的任何请求（输出了也会被丢弃）；要他决定的请求，请他直接回复]');
   return lines.join('\n');
 }
 
 /**
- * 表情触发的一轮里，router 对确认请求 req 的决定算不算数：
- * 被点的消息标了它问的请求 → 只认这些；没标但属于某个任务 → 只认同一任务（同一话题）的请求；都没有 → 交给 router 按原文判断。
+ * 表情触发的一轮里，router 对确认请求 req 的决定算不算数：只认被点的消息标了的请求（确认请求的通知和它在话题里的那份），
+ * 并且请求要属于同一个任务（同一话题）。点在别的消息上的表情不能放行或拒绝任何请求。
  */
 export function reactionCovers(reaction, req, reqTaskId, tasks = {}) {
-  if (reaction.reqs?.length) return reaction.reqs.includes(req);
-  if (!reaction.taskId) return true;
+  if (!reaction.reqs?.includes(req)) return false;
+  if (!reaction.taskId || !reqTaskId) return true;
   const anchorOf = (id) => tasks[id]?.anchor || id;
-  return Boolean(reqTaskId) && anchorOf(reqTaskId) === anchorOf(reaction.taskId);
+  return anchorOf(reqTaskId) === anchorOf(reaction.taskId);
 }
