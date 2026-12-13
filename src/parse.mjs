@@ -3,6 +3,7 @@
 //   <task cwd="/abs/path" engine="claude|codex" title="短标题" resume="fix-login">交给子代理的完整指令</task>
 //   <cancel id="fix-login"/>
 //   <allow req="r5"/>   <deny req="r5">原因</deny>
+//   <close task="fix-login"/>   <close task="fix-login" force="true"/>
 //   <lookup cwd="/abs/path">交给后台查询小兵的完整指令</lookup>
 // 没有任何标签时，整段文字当作回复。
 
@@ -84,10 +85,17 @@ export function parseRouterOutput(text) {
     const task = attrs(m[1]).task;
     if (task && m[2].trim()) waits.push({ task, what: m[2].trim().slice(0, 120) });
   }
+  const closes = []; // 用户同意后关闭任务；force = 有未了结的事也关
+  for (const m of src.matchAll(/<close\b([^>]*?)\/?>(?:\s*<\/close>)?/g)) {
+    sawTag = true;
+    const a = attrs(m[1]);
+    const task = a.task || a.id;
+    if (task) closes.push({ task, force: a.force === 'true' });
+  }
   if (/<silent\s*\/?>/.test(src)) sawTag = true; // 明确表示这一轮不需要说话
 
   if (!sawTag && src.trim()) replies.push(src.trim());
-  return { reply: replies.join('\n\n'), tasks, lookups, cancels, decisions, bind, waits };
+  return { reply: replies.join('\n\n'), tasks, lookups, cancels, decisions, bind, waits, closes };
 }
 
 /** 按长度切分消息，尽量在换行处断开。 */

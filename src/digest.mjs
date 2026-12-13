@@ -1,4 +1,4 @@
-// 项目群的任务概况：进行中几个、等用户回复几个、最近完成几个。
+// 项目群的任务概况：进行中几个、等用户回复几个、待关闭几个、最近完成几个。
 // 纯函数，由守护进程定时或按需调用；不经过 router，数字直接来自任务状态。
 
 const mins = (ms) => {
@@ -10,9 +10,10 @@ const MARK = { done: '✓', failed: '✗ 失败', cancelled: '⊘ 已取消', ti
 /**
  * tasks: 这个会话的任务记录；approvals: 还没答复的确认请求（{ taskId, asked, text }）；
  * since: 上次汇报的时间，「最近完成」从它算起。
- * 返回 { text, hash, running, waiting, finished }。
+ * remindAfterMs: 待关闭超过这么久算「一直没关」（0 = 不算）。
+ * 返回 { text, hash, running, waiting, pending, finished, remind }；remind 是待关闭太久、还没提醒过的任务号。
  */
-export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now(), linkOf = () => '' }) {
+export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now(), linkOf = () => '', remindAfterMs = 0 }) {
   const running = tasks.filter((t) => t.status === 'running');
   const waiting = [];
   for (const a of approvals) {
@@ -23,6 +24,12 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
   for (const t of tasks) {
     if (t.waiting && t.status !== 'running') waiting.push({ id: t.id, title: t.title, what: t.waiting });
   }
+  // 待关闭：跑完了但用户还没确认关闭（还有事等他回复的已经列在上面，不重复）。
+  // 待关闭太久（remindAfterMs）且还没提醒过的记在 remind 里，守护进程据此提醒一次。
+  const waitingIds = new Set(waiting.map((w) => w.id));
+  const pending = tasks.filter((t) => t.status !== 'running' && !t.closedAt && !waitingIds.has(t.id));
+  const overdue = (t) => Boolean(remindAfterMs) && now - (t.endedAt || now) >= remindAfterMs;
+  const remind = tasks.filter((t) => t.status !== 'running' && !t.closedAt && overdue(t) && !t.closeRemindedAt).map((t) => t.id);
   // 同一个话题里接着做的几次（x、x-2、x-3）算一件事：只列最新的那次，话题里还有在跑的就不算完成
   const latest = new Map();
   for (const t of tasks) latest.set(t.anchor || t.id, t);
@@ -30,7 +37,7 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
 
   // 每行是若干段文字，带 href 的段在飞书里是可点的链接（点任务号进它的话题）
   const idSeg = (id) => { const href = linkOf(id); return href ? { text: id, href } : { text: id }; };
-  const rows = [[{ text: `进行中 ${running.length} · 等你回复 ${waiting.length} · 最近完成 ${finished.length}` }]];
+  const rows = [[{ text: `进行中 ${running.length} · 等你回复 ${waiting.length} · 待关闭 ${pending.length} · 最近完成 ${finished.length}` }]];
   if (running.length) {
     rows.push([{ text: '' }], [{ text: '进行中' }]);
     for (const t of running) rows.push([{ text: '· ' }, idSeg(t.id), { text: `  ${t.title}（${mins(now - t.startedAt)}）` }]);
@@ -39,16 +46,20 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
     rows.push([{ text: '' }], [{ text: '等你回复（点任务号进话题）' }]);
     for (const w of waiting) rows.push([{ text: '· ' }, idSeg(w.id), { text: `  ${w.title}：${String(w.what).slice(0, 80)}` }]);
   }
+  if (pending.length) {
+    rows.push([{ text: '' }], [{ text: '待关闭（在话题里回复「关闭」，或发 /close 任务号）' }]);
+    for (const t of pending) rows.push([{ text: '· ' }, idSeg(t.id), { text: `  ${t.title}（${MARK[t.status] || t.status}，已结束 ${mins(now - (t.endedAt || now))}${overdue(t) ? '，一直没关' : ''}）` }]);
+  }
   if (finished.length) {
     rows.push([{ text: '' }], [{ text: '最近完成' }]);
     for (const t of finished.slice(-10)) rows.push([{ text: `· ${MARK[t.status] || t.status}  ` }, idSeg(t.id), { text: `  ${t.title}` }]);
   }
-  if (!running.length && !waiting.length && !finished.length) rows.push([{ text: '' }], [{ text: '现在没有任务。' }]);
+  if (!running.length && !waiting.length && !pending.length && !finished.length) rows.push([{ text: '' }], [{ text: '现在没有任务。' }]);
   const title = '📋 任务概况';
   const lines = [title, ...rows.map((r) => r.map((x) => x.text).join(''))];
 
-  const hash = JSON.stringify([running.map((t) => t.id), waiting.map((w) => `${w.id}:${w.what}`), finished.map((t) => t.id)]);
-  return { title, rows, text: lines.join('\n'), hash, running: running.length, waiting: waiting.length, finished: finished.length };
+  const hash = JSON.stringify([running.map((t) => t.id), waiting.map((w) => `${w.id}:${w.what}`), finished.map((t) => t.id), pending.map((t) => t.id), remind]);
+  return { title, rows, text: lines.join('\n'), hash, running: running.length, waiting: waiting.length, finished: finished.length, pending: pending.length, remind };
 }
 
 /**

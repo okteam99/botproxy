@@ -8,12 +8,12 @@ const T = (id, status, extra = {}) => ({ id, title: `标题${id}`, status, start
 test('counts running, waiting and recently finished', () => {
   const d = buildDigest({
     now, since: now - 300_000,
-    tasks: [T('a', 'running'), T('b', 'running'), T('c', 'done', { waiting: '是否合并分支' }), T('d', 'failed'), T('old', 'done', { endedAt: now - 900_000 })],
+    tasks: [T('a', 'running'), T('b', 'running'), T('c', 'done', { waiting: '是否合并分支' }), T('d', 'failed'), T('old', 'done', { endedAt: now - 900_000, closedAt: now - 800_000 })],
     linkOf: (id) => (id === 'c' ? 'https://x/c' : ''),
     approvals: [{ taskId: 'a', asked: true, text: 'Bash: git push' }, { taskId: 'b', asked: false, text: 'Bash: ls' }],
   });
   assert.deepEqual([d.running, d.waiting, d.finished], [2, 2, 2]);
-  assert.match(d.text, /进行中 2 · 等你回复 2 · 最近完成 2/);
+  assert.match(d.text, /进行中 2 · 等你回复 2 · 待关闭 1 · 最近完成 2/);
   assert.match(d.text, /a {2}标题a：要执行 Bash: git push/);
   assert.match(d.text, /c {2}标题c：是否合并分支/);
   assert.match(d.text, /✗ 失败 {2}d/);

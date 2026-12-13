@@ -112,6 +112,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       approvals: workers.pendingApprovals(chatId).map((a) => ({ taskId: a.taskId, asked: a.asked, text: describeApproval(a).slice(0, 80) })),
       since: last?.at || Date.now() - 30 * 60_000,
       linkOf,
+      remindAfterMs: (cfg.worker.closeRemindHours ?? 24) * 3600_000,
     });
   };
   const postDigest = async (chatId, d, opts) => {
@@ -125,7 +126,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   const JUDGE_PROMPT = `你替一个飞书项目群里的 bot 判断：现在要不要主动给用户发一条「任务概况」。
 你会看到当前的任务情况，以及群主聊天流里最近的消息（bot 发的通知、用户说的话，带距今多久）。
 该发的情况：有事在等用户回复、而最近的消息没提到或已经过了一阵没人理；一批任务都结束了、用户还没看到合起来的结论；有任务跑了很久、期间群里一直没有消息。
-不该发的情况：最近的消息已经把这些情况告诉用户了——每个任务结束时 bot 都会单独 @ 用户说结果和要他决定的事，所以「某个任务完成了」「某件事在等他」如果最近的消息里已经有，就不要再说一遍；只有一件事而且刚通知过；用户正在和 bot 对话；和上一次概况相比没有值得说的变化。
+不该发的情况：最近的消息已经把这些情况告诉用户了——每个任务结束时 bot 都会单独 @ 用户说结果和要他决定的事，所以「某个任务完成了」「某件事在等他」如果最近的消息里已经有，就不要再说一遍；只有一件事而且刚通知过；用户正在和 bot 对话；任务只是「待关闭」（跑完了、等用户确认关闭）而没有别的变化——关闭的事任务结束时已经问过，拖得太久系统会另外提醒，不用你提；和上一次概况相比没有值得说的变化。
 拿不准就不发，宁可少打扰。
 你只是提出来，最后发不发由总管决定。只输出一行：觉得该说就输出 <post>一句话，说明为什么现在该说、最该让用户知道什么</post>；不该就输出 <skip/>。`;
   const judge = async (chatId, d) => {
@@ -147,8 +148,8 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
         try {
           const d = digestOf(chatId);
           const last = (state.data.digests[chatId] ||= {});
-          if (d.running + d.waiting + d.finished === 0) continue; // 没有任何事
-          if (d.hash === last.hash && !(d.waiting && Date.now() - (last.posted || last.judged || 0) > 30 * 60_000)) continue; // 和上次看时一样（有事等了半小时以上除外）
+          if (d.running + d.waiting + d.finished + d.pending === 0) continue; // 没有任何事
+          if (d.hash === last.hash && !d.remind.length && !(d.waiting && Date.now() - (last.posted || last.judged || 0) > 30 * 60_000)) continue; // 和上次看时一样（有事等了半小时以上除外）
           if (Date.now() - (last.judged || 0) < cfg.worker.digestMin * 60_000) continue;
           if (router.inflight > 0) continue; // router 还在处理事件，状态马上会变
           // 群里刚说过话（通知刚发、用户刚开口）就先等等，等安静下来再看
@@ -159,7 +160,12 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
           last.hash = d.hash;
           state.save();
           let lead;
-          try { lead = await judge(chatId, d); } catch (e) {
+          if (d.remind.length) {
+            // 待关闭太久的任务：不用观察员判断，直接提给 router 提醒一次；记下已提醒，之后不再为它们提
+            lead = `有任务结束超过 ${cfg.worker.closeRemindHours ?? 24} 小时还没关闭：${d.remind.join('、')}。提醒用户一次：是关闭，还是还有事要接着做。`;
+            for (const id of d.remind) state.data.tasks[id].closeRemindedAt = Date.now();
+            state.save();
+          } else try { lead = await judge(chatId, d); } catch (e) {
             log('digest judge failed, falling back to the fixed rule:', e.message);
             lead = shouldPost(d, { hash: '', at: last.posted, running: last.running }, { everyMin: 15 }) ? '' : null;
           }
@@ -172,9 +178,10 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     }, 30_000).unref();
   }
 
-  const builtin = async (chatId, text, opts) => {
+  const builtin = async (chatId, text, opts, threadTask) => {
     const say = (t) => send(chatId, t, opts);
-    const [cmd, arg] = text.split(/\s+/);
+    const [cmd, arg, arg2] = text.split(/\s+/);
+    const forced = /^(force|-f|--force|强制)$/i.test(arg2 || '');
     if (cmd === '/status') {
       await say(`项目：${state.data.bindings[chatId] || '（未绑定）'}`);
       await postDigest(chatId, digestOf(chatId), opts);
@@ -198,7 +205,22 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     }
     if (cmd === '/disband') { await disband(chatId); return true; }
     if (cmd === '/unbind') { await say(router.bind(chatId, '')); return true; }
-    if (cmd === '/clean') { await say(workers.cleanWorktree(arg, chatId)); return true; }
+    if (cmd === '/clean') { await say(workers.cleanWorktree(arg, chatId, { force: forced })); return true; }
+    if (cmd === '/close') {
+      // /close 任务号 [force]；在任务的话题里可以不写任务号。这是 owner / 副 owner 自己发的指令，等于他确认关闭
+      const inThreadForce = /^(force|-f|--force|强制)$/i.test(arg || '');
+      const id = arg && !inThreadForce ? arg : threadTask?.id;
+      if (!id) {
+        const open = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && t.status !== 'running' && !t.closedAt);
+        await say(open.length ? `待关闭的任务：\n${open.map((t) => `· ${t.id}  ${t.title}`).join('\n')}\n用法：/close 任务号（有没了结的事时会先列出来；仍要关闭用 /close 任务号 force）` : '没有待关闭的任务。用法：/close 任务号');
+        return true;
+      }
+      const r = workers.closeTask(id, chatId, { force: forced || inThreadForce, by: 'user' });
+      const mid = await say(r.message);
+      // 记下这条结果属于哪个任务：用户回复它（或在上面点表情）时能对上
+      if (mid && r.task && !opts?.replyTo) { (state.data.notices ||= {})[mid] = r.task.id; state.save(); }
+      return true;
+    }
     if (cmd === '/approvals') {
       const t = state.data.tasks[arg];
       const list = t && t.chatId === chatId ? (t.approved || []) : null;
@@ -389,7 +411,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
       if (chatType === 'group' && state.data.consults[chatId]?.adhoc && text.startsWith('/bind')) { delete state.data.consults[chatId]; state.save(); }
       const consult = chatType === 'group' ? (state.data.consults || {})[chatId] : null;
       if (consult && !consult.approved) { await ownerDecides(chatId, consult, text); return; }
-      if (consult && text.startsWith('/') && !text.startsWith('/status') && !text.startsWith('/cancel') && !text.startsWith('/approvals') && !text.startsWith('/disband') && !text.startsWith('/deputy') && !text.startsWith('/rules')) {
+      if (consult && text.startsWith('/') && !text.startsWith('/status') && !text.startsWith('/cancel') && !text.startsWith('/close') && !text.startsWith('/approvals') && !text.startsWith('/disband') && !text.startsWith('/deputy') && !text.startsWith('/rules')) {
         await send(chatId, '咨询群里只做只读的排查和调研，这个指令请到项目的干活群里用。');
         return;
       }
@@ -420,7 +442,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
       }
       if (!inThread) remember(chatId, '用户', text);
       const replyTo = (via === 'thread' ? task?.anchor : null) || (inThread ? rootId : undefined) || undefined;
-      if (text.startsWith('/') && await builtin(chatId, text, { replyTo })) return;
+      if (text.startsWith('/') && await builtin(chatId, text, { replyTo }, task)) return;
       if (task && via === 'notice') {
         // 在话题里留一句，记录保持完整
         const name = (transport.userName && await transport.userName(chatId, senderId).catch(() => '')) || '用户';
@@ -493,4 +515,6 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
   })();
   await router.recover();
   log(`botproxy running (${transport.name})`);
+  // 给测试用：拿到内部对象，以及不退出进程的收尾
+  return { state, router, workers, shutdown: async () => { await router.drain(); workers.killAll(); } };
 }

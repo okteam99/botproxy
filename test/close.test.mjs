@@ -1,0 +1,500 @@
+// 任务的「跑完」与「关闭」：跑完后待关闭、Pin 保留；关闭要 owner 确认，有未了结的事先列清单，force 才强制关闭。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'botproxy-close-')));
+process.env.BOTPROXY_HOME = path.join(tmp, 'home');
+Object.assign(process.env, { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' });
+// 假的 claude。
+//   任务（stream-json）：按指令里的关键字在自己的工作目录里提交 / 留下未提交改动 / 挂住，然后给出结果。
+//   router（json，只有守护进程的测试用到）：每次从队列文件里取一行作为输出，并把收到的输入记下来。
+const bin = path.join(tmp, 'bin');
+const routerQueue = path.join(tmp, 'router.queue');
+const routerLog = path.join(tmp, 'router.log');
+fs.mkdirSync(bin);
+fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const args = process.argv.slice(2);
+let input = '';
+process.stdin.on('data', (d) => { input += d; });
+process.stdin.on('end', () => {
+  if (!args.includes('stream-json')) {
+    fs.appendFileSync(${JSON.stringify(routerLog)}, JSON.stringify(input) + '\\n');
+    let lines = [];
+    try { lines = fs.readFileSync(${JSON.stringify(routerQueue)}, 'utf8').split('\\n').filter(Boolean); } catch {}
+    const next = lines.shift();
+    fs.writeFileSync(${JSON.stringify(routerQueue)}, lines.join('\\n') + (lines.length ? '\\n' : ''));
+    process.stdout.write(JSON.stringify({ is_error: false, result: next ? JSON.parse(next) : '<silent/>' }));
+    return;
+  }
+  if (input.includes('HANG')) return setInterval(() => {}, 1000);
+  const git = (...a) => execFileSync('git', a, { stdio: 'ignore' });
+  if (input.includes('DO_COMMIT')) { fs.writeFileSync('made-' + Date.now() + '.txt', 'x'); git('add', '.'); git('commit', '-qm', 'work'); }
+  if (input.includes('DO_DIRTY')) fs.writeFileSync('dirty.txt', 'x');
+  const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+  setTimeout(() => {
+    out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'a.txt' } }] } });
+    out({ type: 'result', is_error: false, result: '做完了', session_id: 's-' + Date.now() });
+  }, input.includes('SLOW') ? 500 : 0);
+});
+`, { mode: 0o755 });
+process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+const root = path.join(tmp, 'ws');
+const wtRoot = path.join(tmp, 'wts');
+fs.mkdirSync(root, { recursive: true });
+
+const { parseRouterOutput } = await import('../src/parse.mjs');
+const { Router, lastQuestion } = await import('../src/router.mjs');
+const { Workers } = await import('../src/workers.mjs');
+const { git, createWorktree } = await import('../src/worktree.mjs');
+const { closeBlockers, migrateClosed, isOpen, isCloseQuestion } = await import('../src/close.mjs');
+const { buildDigest } = await import('../src/digest.mjs');
+const { paths, ensureHome } = await import('../src/config.mjs');
+ensureHome();
+
+let repoSeq = 0;
+function makeRepo() {
+  const repo = path.join(root, `proj${++repoSeq}`);
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '1');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'init');
+  return repo;
+}
+const until = async (cond, what = '条件', ms = 15_000) => {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error(`等待超时：${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+};
+
+const workerCfg = () => ({
+  workspaceRoot: root, defaultCwd: root, worktreeRoot: wtRoot, defaultEngine: 'claude', maxConcurrent: 6, maxPerProject: 3,
+  timeoutMin: 5, approvalTimeoutMin: 1, resultMaxChars: 6000, claudeArgs: [], codexArgs: [], progressMin: [], digestMin: 0, closeRemindHours: 24,
+});
+const cfg = () => ({ router: { tools: [], ackAfterSec: 999, timeoutSec: 30 }, worker: workerCfg(), feishu: { allowedOpenIds: ['owner'] }, autoUpdate: { enabled: false } });
+
+/** 真的 Workers（假 claude 进程）+ Router（router 的输出按顺序从 raws 里取）。 */
+function rig(raws, { tasks = {}, extra = {} } = {}) {
+  const repo = makeRepo();
+  const state = { data: { sessions: {}, tasks, bindings: { c1: repo }, anchors: {}, inbox: [], pendingStarts: [], lookups: {}, seq: 0, closeSince: 1, ...extra }, save() {} };
+  const c = cfg();
+  let router;
+  const workers = new Workers(c, state, (t, r) => router.taskDone(t, r), () => {}, () => {}, () => {});
+  const sent = [];
+  let seq = 0;
+  const send = async (chatId, text, opts = {}) => { sent.push({ text, ...opts }); return `m${++seq}`; };
+  router = new Router(c, state, workers, send);
+  const pins = [];
+  router.pinner = async (chatId, id, on) => { pins.push(`${on ? '+' : '-'}${id}`); };
+  const asked = [];
+  const queue = [].concat(raws);
+  router.ask = async (chatId, input) => { asked.push(input); return queue.shift() ?? '<silent/>'; };
+  const idle = () => until(() => workers.running().length === 0 && router.inflight === 0, '任务跑完、router 空闲');
+  const user = (text, ctx = {}) => router.enqueue('c1', `[用户消息]\n${text}`, { msgId: `u${++seq}`, senderId: 'owner', owner: true, ...ctx });
+  const inThread = (id, text) => router.enqueue('c1', `[用户在任务 ${id} 的话题里说]\n${text}`, { taskId: id, kind: 'thread', msgId: `u${++seq}`, senderId: 'owner', owner: true });
+  return { repo, state, workers, router, sent, pins, asked, idle, user, inThread, T: (id) => state.data.tasks[id] };
+}
+const TASK = (slug, body = '做事', mode = 'write') => `<reply>派了</reply><task slug="${slug}" mode="${mode}" title="标题${slug}">${body}</task>`;
+
+// ---------- 解析 ----------
+test('解析 <close>：task 必填，force 可选；只有它时不把原文当回复', () => {
+  const r = parseRouterOutput('<close task="fix-a"/><close task="fix-b" force="true"/><close/>');
+  assert.deepEqual(r.closes, [{ task: 'fix-a', force: false }, { task: 'fix-b', force: true }]);
+  assert.equal(r.reply, '');
+  assert.deepEqual(parseRouterOutput('<reply>好</reply>').closes, []);
+});
+
+test('「是否关闭」这一问不算等用户决定的事', () => {
+  assert.equal(isCloseQuestion('是否关闭这个任务？'), true);
+  assert.equal(isCloseQuestion('要不要关闭'), true);
+  assert.equal(isCloseQuestion('这个任务可以关闭了吗？'), true);
+  assert.equal(isCloseQuestion('要不要合并分支后关闭任务'), false);
+  assert.equal(isCloseQuestion('要不要合并分支'), false);
+  const skip = (x) => /关闭/.test(x);
+  assert.equal(lastQuestion('改好了，已合并。是否关闭这个任务？', skip), '');
+  assert.equal(lastQuestion('改好了。要不要合并进主目录？是否关闭这个任务？', skip), '要不要合并进主目录？');
+});
+
+// ---------- 未了结的事 ----------
+test('检查项：未提交改动、未合并、已合并未推送（没有上游跳过）、waiting；查不了的跳过', () => {
+  const repo = makeRepo();
+  const mk = (id) => { const w = createWorktree({ repo, rel: '', worktreeRoot: wtRoot, id }); return { id, mode: 'write', status: 'done', worktree: { repo: w.repo, path: w.path, branch: w.branch, base: w.base } }; };
+  const t = mk('chk');
+  assert.deepEqual(closeBlockers(t), []); // 没有任何改动
+  fs.writeFileSync(path.join(t.worktree.path, 'new.txt'), 'x');
+  assert.match(closeBlockers(t).join('\n'), /^worktree 里有 1 个文件的改动没提交/);
+  git(t.worktree.path, 'add', '.');
+  git(t.worktree.path, 'commit', '-qm', 'work');
+  assert.deepEqual(closeBlockers(t), ['分支 botproxy/chk 有 1 个提交还没合并进主目录当前分支 main']);
+  t.waiting = '选哪个方案';
+  assert.deepEqual(closeBlockers(t), ['分支 botproxy/chk 有 1 个提交还没合并进主目录当前分支 main', '还有等你决定的事：选哪个方案']);
+  delete t.waiting;
+  // 合并进主目录当前分支；没有上游：不查推送
+  git(repo, 'merge', '-q', '--no-ff', '-m', 'merge', 'botproxy/chk');
+  assert.deepEqual(closeBlockers(t), []);
+  // 有上游：合并了但没推送
+  const bare = path.join(tmp, `remote-${repoSeq}.git`);
+  git(tmp, 'init', '-q', '--bare', bare);
+  git(repo, 'remote', 'add', 'origin', bare);
+  git(repo, 'push', '-q', 'origin', 'main~1:refs/heads/main');
+  git(repo, 'branch', '-q', '--set-upstream-to=origin/main');
+  assert.deepEqual(closeBlockers(t), ['分支已合并，但主目录当前分支 main 有 2 个提交还没推送到 origin/main']);
+  git(repo, 'push', '-q', 'origin', 'main');
+  assert.deepEqual(closeBlockers(t), []);
+  // 推送之后主目录又有了别的没推送的提交：与这个任务无关，不算
+  fs.writeFileSync(path.join(repo, 'other.txt'), 'x');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'other');
+  assert.deepEqual(closeBlockers(t), []);
+
+  // 只读任务不查 git；worktree 和分支都没了、仓库目录不存在：跳过，不报错
+  assert.deepEqual(closeBlockers({ ...mk('ro'), mode: 'read' }), []);
+  const gone = mk('gone');
+  fs.writeFileSync(path.join(gone.worktree.path, 'x.txt'), 'x');
+  fs.rmSync(gone.worktree.path, { recursive: true, force: true });
+  git(repo, 'worktree', 'prune');
+  git(repo, 'branch', '-D', 'botproxy/gone');
+  assert.deepEqual(closeBlockers(gone), []);
+  assert.deepEqual(closeBlockers({ mode: 'write', worktree: { repo: '/nonexistent/repo', path: '/nonexistent/wt', branch: 'botproxy/x', base: 'abc' }, waiting: '问题' }), ['还有等你决定的事：问题']);
+  assert.deepEqual(closeBlockers({ mode: 'write' }), []); // 不在 git 仓库里的任务
+});
+
+// ---------- 跑完 ≠ 关闭 ----------
+test('任务跑完后 Pin 不取消、进入待关闭；<close> 只在 owner 用户消息的轮次生效；关闭后才取消 Pin', async () => {
+  const { router, state, sent, pins, asked, idle, inThread, T } = rig([
+    TASK('t-a'),
+    '<reply>做完了，没有遗留。是否关闭这个任务？</reply><close task="t-a"/>', // 任务事件的轮次里自己关：丢弃
+    '<close task="t-a"/>', // 提问人
+    '<close task="t-a"/>', // 查询结果
+    '<close task="t-a"/>', // 概况检查
+    '<close task="t-a"/>', // 没有 owner 标记的输入（比如从别处转进来的需求）
+    '<close task="t-a"/>', // owner 在话题里说「关闭」
+  ]);
+  await router.enqueue('c1', '[用户消息]\n做 A', { msgId: 'u1', senderId: 'owner', owner: true });
+  await idle();
+  const t = T('t-a');
+  const anchor = t.anchor;
+  assert.equal(t.status, 'done');
+  assert.equal(isOpen(t), true);
+  assert.equal(t.waiting, undefined); // 「是否关闭」不记成等用户决定的事
+  assert.deepEqual(pins, [`+${anchor}`]); // 跑完了，Pin 还在
+  assert.match(asked[1], /^\[任务结束 id=t-a 状态=done/);
+  assert.match(asked[1], /\[待关闭\] 这个任务还没有关闭[\s\S]*未了结的事：没有。[\s\S]*问是否关闭这个任务/);
+
+  await router.enqueue('c1', '[提问人 小王说]\n关了吧', { msgId: 'u2', senderId: 'g1', guest: true });
+  assert.match(asked[2], /- t-a \[done·待关闭（未了结：没有）\]/); // 【任务状态】里标明待关闭
+  await router.enqueue('c1', '[查询结果 id=Q1 状态=done]\n…', { kind: 'lookup', msgId: 'u1', senderId: 'owner' });
+  await router.enqueue('c1', '[概况检查]', { kind: 'digest' });
+  await router.enqueue('c1', '[用户消息]\n转来的需求', { senderId: 'owner' });
+  assert.equal(isOpen(T('t-a')), true);
+  assert.deepEqual(pins, [`+${anchor}`]);
+
+  await inThread('t-a', '关闭');
+  assert.ok(t.closedAt);
+  assert.equal(t.closedBy, 'user');
+  assert.deepEqual(pins, [`+${anchor}`, `-${anchor}`]);
+  assert.deepEqual(sent.at(-1), { text: '✓ 已关闭 t-a「标题t-a」。', replyTo: anchor });
+  // 关闭之后【任务状态】里标成已关闭
+  await router.enqueue('c1', '[用户消息]\n在吗', { senderId: 'owner', owner: true });
+  assert.match(asked.at(-1), /- t-a \[done·已关闭\]/);
+  assert.deepEqual(state.data.inbox, []);
+});
+
+test('有未合并分支 / 未提交改动 / waiting 时拒绝关闭并列出清单；用户再次确认（force）后关闭', async () => {
+  const { sent, pins, asked, idle, user, T, state } = rig([
+    TASK('t-b', 'DO_COMMIT DO_DIRTY'),
+    '<reply>改好了，在分支上。</reply><waiting task="t-b">要不要合并分支</waiting><waiting task="t-b">是否关闭这个任务？</waiting>',
+    '<close task="t-b"/>',
+    '<reply>还是先别关</reply>',
+    '<close task="t-b" force="true"/>',
+  ]);
+  await user('做 B');
+  await idle();
+  const t = T('t-b');
+  assert.equal(t.waiting, '要不要合并分支');
+  assert.match(asked[1], /未了结的事：worktree 里有 1 个文件的改动没提交[^\n]*；分支 botproxy\/t-b 有 1 个提交还没合并进主目录当前分支 main。/);
+  await user('把 t-b 关了');
+  assert.equal(isOpen(t), true);
+  assert.ok(t.closeRefusedAt);
+  const refusal = sent.find((m) => /先不关闭/.test(m.text) && m.quote);
+  assert.match(refusal.text, /^t-b「标题t-b」 还有没了结的事，先不关闭：\n· worktree 里有 1 个文件的改动没提交[^\n]*\n· 分支 botproxy\/t-b 有 1 个提交还没合并进主目录当前分支 main\n· 还有等你决定的事：要不要合并分支\n仍要关闭吗？回复「仍然关闭」，或发 \/close t-b force。$/);
+  // 清单也抄到话题里；主聊天流那条记成这个任务的通知，用户回复它或点表情能对上
+  assert.ok(sent.some((m) => m.replyTo === t.anchor && /先不关闭/.test(m.text)));
+  assert.ok(Object.values(state.data.notices).includes('t-b'));
+  assert.deepEqual(pins, [`+${t.anchor}`]);
+  await user('那先不关');
+  assert.match(asked.at(-1), /- t-b \[done·待关闭（未了结：[^\n]*上次关闭被拦下[^\n]*force="true"）\]/);
+  await user('仍然关闭');
+  assert.ok(t.closedAt);
+  assert.equal(t.closedWith.length, 3);
+  assert.equal(t.waiting, undefined);
+  assert.match(sent.find((m) => /已关闭/.test(m.text)).text, /^✓ 已关闭 t-b「标题t-b」。\n（按你的要求强制关闭，留下：[\s\S]*\nworktree 还在，不需要了可以发 \/clean t-b。$/);
+  assert.deepEqual(pins, [`+${t.anchor}`, `-${t.anchor}`]);
+  assert.ok(fs.existsSync(t.worktree.path)); // 关闭不动 worktree
+});
+
+test('router 第一次就带 force：不算数，照样先给清单', async () => {
+  const { idle, user, T, sent } = rig([TASK('t-c', 'DO_COMMIT'), '<reply>改好了</reply>', '<close task="t-c" force="true"/>', '<close task="t-c" force="true"/>']);
+  await user('做 C');
+  await idle();
+  await user('关掉 t-c');
+  assert.equal(isOpen(T('t-c')), true);
+  assert.ok(sent.some((m) => /先不关闭/.test(m.text)));
+  await user('仍然关闭');
+  assert.ok(T('t-c').closedAt);
+});
+
+// ---------- 自动关闭 ----------
+test('只读任务：转述后自动关闭；还有事等用户决定时，等他回复后关闭', async () => {
+  const a = rig([TASK('r-a', '看看', 'read'), '<reply>查到了：是 X。</reply>']);
+  await a.user('查 A');
+  await a.idle();
+  assert.match(a.asked[1], /\[关闭\] 只读任务，你转述完会自动关闭/);
+  assert.equal(a.T('r-a').closedBy, 'auto');
+  assert.deepEqual(a.pins, [`+${a.T('r-a').anchor}`, `-${a.T('r-a').anchor}`]);
+
+  const b = rig([TASK('r-b', '看看', 'read'), '<reply>查到了两种做法。选哪一种？</reply>', '<reply>好，那就第一种。</reply>']);
+  await b.user('查 B');
+  await b.idle();
+  const t = b.T('r-b');
+  assert.equal(t.waiting, '选哪一种？');
+  assert.equal(isOpen(t), true);
+  assert.deepEqual(b.pins, [`+${t.anchor}`]);
+  delete t.waiting; // 用户在话题里回复时，守护进程先清掉 waiting
+  await b.inThread('r-b', '第一种');
+  assert.equal(t.closedBy, 'auto');
+  assert.deepEqual(b.pins, [`+${t.anchor}`, `-${t.anchor}`]);
+});
+
+test('用户取消的任务直接关闭，不用确认', async () => {
+  const { workers, pins, asked, idle, user, T } = rig([TASK('c-a', 'HANG'), '<reply>已取消</reply>']);
+  await user('做 A');
+  const t = T('c-a');
+  assert.equal(t.status, 'running');
+  assert.equal(workers.cancel('c-a', 'c1'), true);
+  await idle();
+  assert.equal(t.status, 'cancelled');
+  assert.equal(t.closedBy, 'auto');
+  assert.match(asked[1], /状态=cancelled[\s\S]*\[关闭\] 这个任务是用户取消的，已经自动关闭/);
+  assert.deepEqual(pins, [`+${t.anchor}`, `-${t.anchor}`]);
+});
+
+// ---------- 续接 ----------
+test('续接待关闭 / 已关闭的任务：回到进行中，照常 Pin；关闭以最新的一次为准', async () => {
+  const { workers, pins, sent, idle, user, inThread, T } = rig([
+    TASK('s-a', 'DO_COMMIT'), '<reply>改好了</reply>',
+    '<reply>接着改</reply><task resume="s-a" title="继续">SLOW</task>',
+  ]);
+  await user('做 A');
+  await idle();
+  const first = T('s-a');
+  const anchor = first.anchor;
+  assert.equal(isOpen(first), true);
+  await inThread('s-a', '再改一下');
+  const second = T('s-a-2');
+  assert.equal(second.status, 'running');
+  assert.equal(second.anchor, anchor);
+  assert.equal(second.closedAt, undefined);
+  assert.equal(first.closedBy, 'resumed'); // 原来那次由续接接手，不再单独等关闭
+  assert.deepEqual(pins, [`+${anchor}`, `+${anchor}`]); // 没有取消过，续接时照常 Pin
+  // 还在跑：不能关
+  assert.match(workers.closeTask('s-a', 'c1').message, /s-a-2 还在运行/);
+  await idle();
+  assert.equal(second.status, 'done');
+  assert.equal(isOpen(second), true);
+  assert.deepEqual(pins, [`+${anchor}`, `+${anchor}`]);
+  // 关 s-a 实际关的是 s-a-2；有没合并的提交要 force
+  assert.match(workers.closeTask('s-a', 'c1').message, /^s-a-2「继续」 还有没了结的事/);
+  assert.equal(workers.closeTask('s-a', 'c1', { force: true }).closed, true);
+  assert.deepEqual(pins, [`+${anchor}`, `+${anchor}`, `-${anchor}`]);
+  assert.match(workers.closeTask('s-a-2', 'c1').message, /已经关闭/);
+
+  // 已关闭的任务再续接：新的一次回到进行中，重新 Pin
+  const third = workers.start({ chatId: 'c1', prompt: '做事', resume: 's-a-2', title: '再继续' });
+  assert.equal(third.id, 's-a-3');
+  assert.equal(third.status, 'running');
+  await idle();
+  assert.equal(isOpen(third), true);
+  assert.equal(T('s-a-2').closedBy, 'user'); // 已经关闭的记录不改
+  assert.ok(sent.length > 0);
+});
+
+// ---------- 旧数据 ----------
+test('升级前已经结束的任务一律视为已关闭；升级时还在跑的记为 lost：write 待关闭，只读直接关闭', () => {
+  const tasks = {
+    old1: { id: 'old1', chatId: 'c1', status: 'done', mode: 'write', endedAt: 111 },
+    old2: { id: 'old2', chatId: 'c1', status: 'failed', mode: 'write', endedAt: 222, waiting: '要不要合并' },
+    old3: { id: 'old3', chatId: 'c1', status: 'lost', mode: 'write' },
+    run1: { id: 'run1', chatId: 'c1', status: 'running', mode: 'write', anchor: 'a1' },
+    run2: { id: 'run2', chatId: 'c1', status: 'running', mode: 'read', anchor: 'a2' },
+  };
+  const state = { data: { tasks, bindings: {}, seq: 0 }, save() {} };
+  const w = new Workers(cfg(), state, () => {}, () => {}, () => {}, () => {});
+  assert.ok(state.data.closeSince);
+  assert.deepEqual([tasks.old1.closedAt, tasks.old1.closedBy], [111, 'legacy']);
+  assert.deepEqual([tasks.old2.closedAt, tasks.old2.closedBy], [222, 'legacy']);
+  assert.equal(tasks.old3.closedBy, 'legacy');
+  assert.deepEqual([tasks.run1.status, isOpen(tasks.run1)], ['lost', true]);
+  assert.deepEqual([tasks.run2.status, tasks.run2.closedBy], ['lost', 'auto']);
+  assert.deepEqual(w.closedAtStart.map((t) => t.id), ['run2']);
+  assert.deepEqual(w.recent('c1').filter(isOpen).map((t) => t.id), ['run1']);
+  // 只迁移一次：之后结束的任务不会被当成旧数据
+  tasks.new1 = { id: 'new1', chatId: 'c1', status: 'done', mode: 'write', endedAt: Date.now() };
+  new Workers(cfg(), state, () => {}, () => {}, () => {}, () => {});
+  assert.equal(isOpen(tasks.new1), true);
+  assert.equal(migrateClosed(state), 0);
+  // 很早以前跑完但还没关闭的任务不会被最近的任务挤出【任务状态】
+  for (let i = 0; i < 12; i++) tasks[`z${i}`] = { id: `z${i}`, chatId: 'c1', status: 'done', closedAt: 1 };
+  const ids = w.recent('c1').map((t) => t.id);
+  assert.ok(ids.includes('run1') && ids.includes('new1') && !ids.includes('old1'));
+});
+
+// ---------- 概况与提醒 ----------
+test('任务概况统计待关闭；待关闭超过设定时间的记进 remind，提醒过就不再提', () => {
+  const now = 1_000_000_000;
+  const H = 3600_000;
+  const T = (id, extra = {}) => ({ id, title: `标题${id}`, status: 'done', startedAt: now - 30 * H, endedAt: now - 2 * H, ...extra });
+  const tasks = [
+    T('fresh'), T('stale', { endedAt: now - 25 * H }), T('asked', { endedAt: now - 30 * H, closeRemindedAt: now - H }),
+    T('wait', { waiting: '要不要合并' }), T('closed', { closedAt: now - H }), { id: 'run', title: '跑', status: 'running', startedAt: now - H },
+  ];
+  const d = buildDigest({ tasks, now, since: now - 600_000, remindAfterMs: 24 * H });
+  assert.deepEqual([d.running, d.waiting, d.pending, d.finished], [1, 1, 3, 0]);
+  assert.match(d.text, /进行中 1 · 等你回复 1 · 待关闭 3 · 最近完成 0/);
+  assert.match(d.text, /待关闭（在话题里回复「关闭」，或发 \/close 任务号）\n· fresh {2}标题fresh（✓，已结束 2 小时 0 分钟）\n· stale {2}标题stale（✓，已结束 25 小时 0 分钟，一直没关）/);
+  assert.doesNotMatch(d.text, /· closed/);
+  assert.deepEqual(d.remind, ['stale']);
+  // 提醒过之后 remind 清空，hash 随之变化一次，之后保持不变
+  tasks[1].closeRemindedAt = now;
+  const d2 = buildDigest({ tasks, now, since: now - 600_000, remindAfterMs: 24 * H });
+  assert.deepEqual(d2.remind, []);
+  assert.notEqual(d2.hash, d.hash);
+  assert.equal(buildDigest({ tasks, now: now + H, since: now - 600_000, remindAfterMs: 24 * H }).hash, d2.hash);
+  assert.deepEqual(buildDigest({ tasks: [T('stale', { endedAt: now - 99 * H })], now, remindAfterMs: 0 }).remind, []); // 0 = 不提醒
+});
+
+// ---------- 守护进程：/close、/clean、旧数据 ----------
+test('守护进程：/close 指令、/clean 不绕过确认、state.json 里的旧任务视为已关闭', async () => {
+  const repo = makeRepo();
+  fs.writeFileSync(paths.state, JSON.stringify({
+    sessions: {}, bindings: { g1: repo }, groups: { g1: { name: 'x 干活群', project: repo } }, anchors: { old: 'old-task' }, seq: 0,
+    tasks: { 'old-task': { id: 'old-task', chatId: 'g1', title: '旧任务', status: 'done', mode: 'write', engine: 'claude', startedAt: 1, endedAt: 2, anchor: 'old' } },
+  }));
+  const { runDaemon } = await import('../src/daemon.mjs');
+  const sent = [];
+  const pins = [];
+  let seq = 0;
+  let onMessage;
+  const transport = {
+    name: 'fake',
+    async start(fn) { onMessage = fn; },
+    async send(chatId, text, opts = {}) { const id = `m${++seq}`; sent.push({ id, chatId, text, ...opts }); return { id }; },
+    async sendPost(chatId, title, rows, opts = {}) { const id = `m${++seq}`; sent.push({ id, chatId, text: [title, ...rows.map((r) => r.map((x) => x.text).join(''))].join('\n'), ...opts }); return { id }; },
+    async pin(messageId, on) { pins.push(`${on ? '+' : '-'}${messageId}`); },
+  };
+  const d = await runDaemon(transport, cfg());
+  const { state, router, workers } = d;
+  try {
+    const say = (text, extra = {}) => onMessage({ chatId: 'g1', senderId: 'owner', text, chatType: 'group', mentioned: true, messageId: `u${++seq}`, ...extra });
+    const idle = () => until(() => workers.running().length === 0 && router.inflight === 0, '守护进程空闲');
+    const routerSays = (...outs) => fs.writeFileSync(routerQueue, outs.map((o) => JSON.stringify(o)).join('\n') + '\n');
+    const last = () => sent.at(-1).text;
+    const T = (id) => state.data.tasks[id];
+
+    // 旧数据：升级前结束的任务已关闭，概况里没有待关闭
+    assert.equal(T('old-task').closedBy, 'legacy');
+    await say('/status');
+    assert.match(last(), /待关闭 0/);
+    await say('/close');
+    assert.equal(last(), '没有待关闭的任务。用法：/close 任务号');
+    await say('/close old-task');
+    assert.equal(last(), 'old-task 已经关闭。');
+    await say('/close nope');
+    assert.equal(last(), '找不到任务 nope。');
+
+    // 派一个会提交的任务：跑完后待关闭，Pin 还在
+    routerSays(TASK('fix-a', 'DO_COMMIT'), '<reply>改好了，分支还没合并。是否关闭这个任务？</reply>');
+    await say('修 A');
+    await until(() => T('fix-a')?.status === 'done' && router.inflight === 0, 'fix-a 跑完并转述');
+    const a = T('fix-a');
+    assert.deepEqual(pins, [`+${a.anchor}`]);
+    assert.equal(isOpen(a), true);
+    await say('/status');
+    assert.match(last(), /待关闭 1[\s\S]*待关闭（在话题里回复「关闭」，或发 \/close 任务号）\n· fix-a/);
+    await say('/close');
+    assert.match(last(), /^待关闭的任务：\n· fix-a {2}标题fix-a\n/);
+    // 提问人发 /close：不处理（干活群里别人说话一律不理）
+    await onMessage({ chatId: 'g1', senderId: 'stranger', text: '/close fix-a', chatType: 'group', mentioned: true, messageId: 'ux' });
+    assert.equal(isOpen(a), true);
+
+    // 有没合并的分支：/close 先列清单，不关闭
+    await say('/close fix-a');
+    assert.match(last(), /^fix-a「标题fix-a」 还有没了结的事，先不关闭：\n· 分支 botproxy\/fix-a 有 1 个提交还没合并进主目录当前分支 main\n仍要关闭吗？/);
+    assert.equal(state.data.notices[sent.at(-1).id], 'fix-a');
+    assert.equal(isOpen(a), true);
+    assert.deepEqual(pins, [`+${a.anchor}`]);
+    // 合并之后（没有上游，不查推送）：/close 直接关闭，取消 Pin
+    git(repo, 'merge', '-q', '--no-ff', '-m', 'merge', 'botproxy/fix-a');
+    await say('/close fix-a');
+    assert.match(last(), /^✓ 已关闭 fix-a「标题fix-a」。/);
+    assert.equal(a.closedBy, 'user');
+    assert.deepEqual(pins, [`+${a.anchor}`, `-${a.anchor}`]);
+    // 落盘了
+    assert.ok(JSON.parse(fs.readFileSync(paths.state, 'utf8')).tasks['fix-a'].closedAt);
+
+    // /close 任务号 force：直接强制关闭，并说明留下了什么
+    routerSays(TASK('fix-b', 'DO_COMMIT'), '<reply>改好了。</reply>');
+    await say('修 B');
+    await until(() => T('fix-b')?.status === 'done' && router.inflight === 0, 'fix-b 跑完并转述');
+    await say('/close fix-b force');
+    assert.match(last(), /^✓ 已关闭 fix-b「标题fix-b」。\n（按你的要求强制关闭，留下：分支 botproxy\/fix-b 有 1 个提交还没合并/);
+
+    // 在任务的话题里发 /close：不用写任务号；router 根据用户的话输出 <close> 也行
+    routerSays(TASK('fix-c'), '<reply>做完了，没有改动。是否关闭这个任务？</reply>');
+    await say('修 C');
+    await until(() => T('fix-c')?.status === 'done' && router.inflight === 0, 'fix-c 跑完并转述');
+    const c = T('fix-c');
+    await say('/close', { rootId: c.anchor, inThread: true });
+    assert.deepEqual({ text: last(), replyTo: sent.at(-1).replyTo }, { text: '✓ 已关闭 fix-c「标题fix-c」。', replyTo: c.anchor });
+    routerSays(TASK('fix-d'), '<reply>做完了。是否关闭这个任务？</reply>', '<close task="fix-d"/>');
+    await say('修 D');
+    await until(() => T('fix-d')?.status === 'done' && router.inflight === 0, 'fix-d 跑完并转述');
+    // 在任务通知上点 OK：等于回复「可以」，由 router 判断后输出 <close>
+    const noticeId = Object.entries(state.data.notices).find(([, id]) => id === 'fix-d')[0];
+    await onMessage({ reaction: 'OK', parentId: noticeId, senderId: 'owner' });
+    await idle();
+    assert.equal(T('fix-d').closedBy, 'user');
+    assert.match(JSON.parse(fs.readFileSync(routerLog, 'utf8').trim().split('\n').pop()), /^\[用户回复了任务 fix-d「标题fix-d」的通知\]\n（点了表情 OK/);
+
+    // /clean 不绕过确认：没关闭且有未了结的事 → 不关也不清理；force 才继续（未合并的分支仍然保留）
+    routerSays(TASK('fix-e', 'DO_COMMIT'), '<reply>改好了。</reply>');
+    await say('修 E');
+    await until(() => T('fix-e')?.status === 'done' && router.inflight === 0, 'fix-e 跑完并转述');
+    const e = T('fix-e');
+    await say('/clean fix-e');
+    assert.match(last(), /^fix-e 还没有关闭，而且有没了结的事，worktree 没有清理：\n· 分支 botproxy\/fix-e 有 1 个提交还没合并[^\n]*\n仍要关闭并清理，发 \/clean fix-e force。$/);
+    assert.equal(isOpen(e), true);
+    assert.ok(fs.existsSync(e.worktree.path));
+    await say('/clean fix-e force');
+    assert.match(last(), /^fix-e：任务已关闭（强制）；worktree 已移除，分支 botproxy\/fix-e 保留（分支 botproxy\/fix-e 有还没合并的提交，保留）。$/);
+    assert.ok(e.closedAt);
+    assert.ok(!fs.existsSync(e.worktree.path));
+    // 没有未了结的事时，/clean 等于确认关闭：关闭并清理
+    routerSays(TASK('fix-f', 'DO_COMMIT'), '<reply>改好了。</reply>');
+    await say('修 F');
+    await until(() => T('fix-f')?.status === 'done' && router.inflight === 0, 'fix-f 跑完并转述');
+    git(repo, 'merge', '-q', '--no-ff', '-m', 'merge', 'botproxy/fix-f');
+    await say('/clean fix-f');
+    assert.equal(last(), 'fix-f：任务已关闭；worktree 已移除，分支 botproxy/fix-f 已删除。');
+    assert.equal(T('fix-f').closedBy, 'user');
+  } finally {
+    await d.shutdown();
+  }
+});

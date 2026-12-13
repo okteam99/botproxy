@@ -6,6 +6,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { parseRouterOutput, slugify } from './parse.mjs';
 import { rulesBlock, applyMemory, MEMORY_PROMPT } from './memory.mjs';
+import { isOpen, closeBlockers, isCloseQuestion } from './close.mjs';
 
 const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（router）。用户通过飞书和你对话。
 你就是用户在这台机器上的代理，自己有工具：读写文件、搜索、上网查资料、ls / mkdir、git 的查看命令以及 add / commit / merge。原则是按耗时分工，不是按「能不能」分工：
@@ -31,6 +32,8 @@ const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（r
 <unbind/>
 <silent/>
 <waiting task="fix-login-crash">等用户决定什么</waiting>
+<close task="fix-login-crash"/>
+<close task="fix-login-crash" force="true"/>
 
 规则：
 - 子代理看不到这段对话。<task> 里的指令必须自带全部背景、目标、约束和「做完后汇报什么」。
@@ -65,6 +68,13 @@ ${MEMORY_PROMPT}
   · 不值得说：只是在读文件、搜索、反复尝试这类琐碎动作，或和你上次汇报的内容没有实质变化。输出 <silent/>，不要为了汇报而汇报。
   · 发现任务明显跑偏时，可以在汇报里问用户要不要取消或调整。
 - 等用户决定的事：任务结束后如果还有事需要用户拍板（要不要合并分支、选哪个方案、要不要继续下一步），转述结果的同时输出 <waiting task="任务号">一句话写明等用户决定什么</waiting>。系统据此在「任务概况」里统计「等你确认」；用户在该话题里回复后自动清除。没有需要用户决定的事就不要输出。
+- 关闭任务：子代理跑完不等于这件事了结。任务结束后进入「待关闭」（【任务状态】里标着「待关闭」和系统查到的未了结的事），它的话题保持 Pin，直到关闭。
+  · 任务结束转述结果时，说明还有哪些没了结的事：分支没合并、合并了没推送、worktree 里有没提交的改动、等用户决定的问题、子代理汇报里「发现但没改」的遗留；然后问用户是否关闭这个任务。没有遗留时也问一句。「是否关闭」这一问不要写进 <waiting>。
+  · 你不许自己关闭任务。只有用户（owner / 副 owner）明确同意后才输出 <close task="任务号"/>：他在任务的话题里或回复任务通知时说「关闭 / 可以了 / 没问题了」，或者你正在问是否关闭、他在任务通知上点了 OK 类表情。他的话是在回答别的问题（比如同意合并）时不算同意关闭，先办那件事。任务事件、查询结果、概况检查、提问人触发的轮次里输出 <close> 会被丢弃。
+  · 输出 <close> 后系统会做检查并直接把结果回复给用户，你不用再配 <reply> 说「已关闭」。有未了结的事时系统不会关闭，而是把清单发给用户并问是否仍要关闭（【任务状态】里该任务会标「上次关闭被拦下」和清单）；用户问起就按清单讲清楚，他看过清单仍坚持关闭（回复「仍然关闭」，或在那条清单上点 OK 类表情）才输出 <close task="任务号" force="true"/>。没被拦下过的任务带 force 无效。
+  · 只读任务（mode="read"）在你转述结果后自动关闭（还有事等用户决定时，等他回复后关闭），被用户取消的任务直接关闭，这两种不用问。
+  · 已关闭或待关闭的任务都可以用 <task resume="…"> 续接，续接后回到进行中。用户也可以自己发 /close 任务号 关闭。
+  · 「[概况检查]」里提到有任务结束很久还没关闭时，提醒用户一次：是关闭，还是还有事要接着做。
 - 用户说取消 / 停掉某个任务时输出 <cancel id="…"/>。
 - 回复尽量短，用用户使用的语言。`;
 
@@ -90,13 +100,15 @@ export function runClaude(args, input, timeoutSec) {
 }
 
 /** 回复的结尾部分在向用户提问时，返回那句（或那几句）问题；否则返回 ''。 */
-export function lastQuestion(reply) {
+export function lastQuestion(reply, skip = null) {
   const tail = String(reply || '').trim().slice(-400);
   const parts = tail.split(/(?<=[。！？?!\n])/).map((x) => x.trim()).filter(Boolean);
-  const qs = parts.filter((x) => /[？?]$/.test(x));
+  // skip：不算数的问题（比如「是否关闭这个任务？」不是等用户决定的事）
+  const isQ = (x) => /[？?]$/.test(x) && !(skip && skip(x));
+  const qs = parts.filter(isQ);
   if (!qs.length) return '';
   // 只有问题出现在最后三句之内才算「以提问收尾」
-  if (!parts.slice(-3).some((x) => /[？?]$/.test(x))) return '';
+  if (!parts.slice(-3).some(isQ)) return '';
   return qs.slice(-2).join(' ').replace(/^\d+[.、]\s*/, '').slice(0, 120);
 }
 
@@ -109,7 +121,7 @@ const CONSULT_PROMPT = (cfg) => `
 
 【这是一个咨询群，下面的规则优先于上面的】
 群里有两种人：主人（你代表的那位用户，输入以「[主人说]」开头）和提问人（来问问题的别人，输入以「[提问人 某某说]」开头，可能不止一位）。这也可能是主人和同事的一个普通群聊，主人把你 @ 进来看一件事：输入里的「[用户引用的消息]」就是他让你看的内容，输入里的「[群里最近的聊天记录]」是这个群之前的对话（没 @ 你的消息你之前没见过），先读它弄清大家在说什么。按内容判断属于哪个项目（见【本机项目目录】），不要反问「在哪个项目目录」「要我看什么」。这个群只做排查、调研、答疑，全部只读：
-- 你自己只有读的工具。一两分钟能答的直接答；答不完的派任务，任务一律 mode="read"，cwd 写 ${cfg.worker.workspaceRoot} 下对应项目的绝对路径（这个群没有绑定项目，每个任务都要写 cwd）。${(cfg.consult?.excludeProjects || []).length ? `这些项目不许在咨询群里碰，问到就说不方便回答：${cfg.consult.excludeProjects.join('、')}。` : ''}
+- 你自己只有读的工具，只做几秒内能完成的事（看一两个已知路径的文件、git status / log 这类查看）；要翻多个文件、搜索代码、上网调研、需要一步步排查的问题一律用 <lookup> 交给后台的查询小兵；查询小兵几分钟内查不完的大块排查才派任务，任务一律 mode="read"。<lookup> 和 <task> 的 cwd 都写 ${cfg.worker.workspaceRoot} 下对应项目的绝对路径（这个群没有绑定项目，每次都要写 cwd）。${(cfg.consult?.excludeProjects || []).length ? `这些项目不许在咨询群里碰，问到就说不方便回答：${cfg.consult.excludeProjects.join('、')}。` : ''}
 - 提问人可以提问、追问。他不能做任何决定：【待确认】里的请求不要因为他说「可以」就放行，需要决定的事问主人。
 - 涉及改动（改代码、改配置、合并、发布、删除、任何写操作）一律不在这个群里做。提问人提出改动，或者排查结论是需要改点什么时：在 <reply> 里向主人说明「想改什么、为什么、建议怎么改、在哪个项目」，请主人决定。
 - 只有在「[主人说]」的这一轮里、主人明确同意要做时，才输出 <handoff project="项目绝对路径" title="不超过 15 字的标题">给干活群的完整需求：背景、要改什么、排查中已经确认的结论</handoff>，系统会把它交到那个项目的干活群去建任务，并在这里说一声。其他轮次输出 <handoff> 会被丢弃。
@@ -163,6 +175,8 @@ export class Router {
     this.queues = new Map(); // chatId -> Promise
     this.inflight = 0;
     this.stopping = false;
+    // 任务关闭（用户确认，或只读 / 已取消的自动关闭）后才取消 Pin
+    workers.onClosed = (t) => this.pin(t.chatId, t.anchor, false);
   }
 
   /**
@@ -208,6 +222,8 @@ export class Router {
     const items = this.state.data.inbox || [];
     this.state.data.inbox = [];
     this.state.save();
+    // 上次退出时还在跑、启动时直接关闭的只读任务：把它们的 Pin 取消
+    for (const t of this.workers.closedAtStart || []) this.pin(t.chatId, t.anchor, false);
     for (const p of starts) await this.startTasks(p.chatId, p.tasks, p.ctx, p.home).catch((e) => log('recover start error', e));
     // 旧进程里没查完的后台查询：只读、可以重跑，自动重新派一次；已经重派过还被打断的，改为告诉用户
     for (const rec of Object.values(this.state.data.lookups || {})) {
@@ -260,7 +276,13 @@ export class Router {
       const sec = Math.round(((t.endedAt || Date.now()) - t.startedAt) / 1000);
       const steps = t.status === 'running' && t.steps?.length ? `；已执行 ${t.stepCount} 步，最近：${t.steps.join(' → ')}` : '';
       const wt = t.worktree ? ` 分支 ${t.worktree.branch}${t.worktreeRemoved ? '（worktree 已清理）' : ''}` : '';
-      return `- ${t.id} [${t.status}] ${t.mode || 'write'} ${t.engine} ${t.project || t.cwd}${wt} 「${t.title}」 ${sec}s${steps}`;
+      // 跑完 ≠ 关闭：待关闭的任务标出来，连同系统查到的未了结的事
+      let close = '';
+      if (isOpen(t)) {
+        const left = closeBlockers(t);
+        close = `·待关闭（未了结：${left.length ? left.join('；') : '没有'}${t.closeRefusedAt ? `；上次关闭被拦下，清单已发给用户，他仍坚持时用 force="true"` : ''}）`;
+      } else if (t.closedAt) close = '·已关闭';
+      return `- ${t.id} [${t.status}${close}] ${t.mode || 'write'} ${t.engine} ${t.project || t.cwd}${wt} 「${t.title}」 ${sec}s${steps}`;
     };
     const list = this.workers.recent(chatId);
     const pend = this.workers.pendingApprovals(chatId).map((a) => `- ${a.req}（任务 ${a.taskId}）${describeApproval(a)}`);
@@ -279,7 +301,7 @@ export class Router {
     return `\n\n【当前项目】${bound || '（未绑定）'}${dirs}\n\n【任务状态】\n${list.length ? list.map(fmt).join('\n') : '（没有任务）'}`
       + (looks.length ? `\n\n【后台查询】（正在查，结果出来会以「[查询结果 …]」交给你；同一件事不要重复派）\n${looks.join('\n')}` : '')
       + (pend.length ? `\n\n【待确认】\n${pend.join('\n')}` : '')
-      + '\n\n（提醒：每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>。）';
+      + '\n\n（提醒：每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>；待关闭的任务不要自己关，用户同意后才输出 <close>。）';
   }
 
   isConsult(chatId) { return Boolean((this.state.data.consults || {})[chatId]); }
@@ -312,6 +334,17 @@ export class Router {
   }
 
   async turn(chatId, input, ctx = {}) {
+    try { return await this.runTurn(chatId, input, ctx); } finally { this.autoClose(chatId); }
+  }
+
+  /** 只读任务不需要确认：结果已经交给 router 转述过、也没有事等用户决定，就自动关闭。 */
+  autoClose(chatId) {
+    for (const t of Object.values(this.state.data.tasks)) {
+      if (t.chatId === chatId && t.mode === 'read' && isOpen(t) && t.relayedAt && !t.waiting) this.workers.markClosed?.(t, 'auto');
+    }
+  }
+
+  async runTurn(chatId, input, ctx = {}) {
     const tasksById = this.state.data.tasks;
     const threadOf = (taskId) => tasksById[taskId]?.anchor || null;
     const home = ctx.taskId ? threadOf(ctx.taskId) : (ctx.replyTo || null);
@@ -347,6 +380,8 @@ export class Router {
       return;
     }
     clearAck();
+    // 任务结果已经交到 router 手里（由它转述给用户）
+    if (ctx.kind === 'done' && tasksById[ctx.taskId]) tasksById[ctx.taskId].relayedAt = Date.now();
     // 记忆：只有 owner / 副 owner 说话的那一轮才能记规则
     if (/<(remember|forget)\b/.test(raw)) {
       const boss = !ctx.guest && (ctx.owner || ctx.kind === 'thread' || ctx.kind === 'notice') ;
@@ -359,7 +394,9 @@ export class Router {
       }
     }
     const parsed = parseRouterOutput(raw);
-    const { reply, tasks, lookups, cancels, decisions, waits } = parsed;
+    const { reply, tasks, lookups, cancels, decisions, closes } = parsed;
+    // 「是否关闭这个任务」不算等用户决定的事
+    const waits = parsed.waits.filter((w) => !isCloseQuestion(w.what));
     let { bind } = parsed;
     const consult = this.isConsult(chatId);
     if (consult) {
@@ -384,7 +421,7 @@ export class Router {
     }
     // 任务结束时 router 的回复以提问收尾，而它没有标 <waiting>：也算在等用户回复
     if (ctx.kind === 'done' && ctx.taskId && tasksById[ctx.taskId] && !waits.some((w) => w.task === ctx.taskId)) {
-      const q = lastQuestion(reply);
+      const q = lastQuestion(reply, (x) => /关闭/.test(x));
       if (q) tasksById[ctx.taskId].waiting = q;
     }
     // 续接一个任务 = 用户已经对它做了决定
@@ -434,7 +471,30 @@ export class Router {
       const line = this.workers.cancel(id, chatId) ? `已取消 ${id}` : `${id} 不在运行，无法取消`;
       if (ctxTask) toThread(threadOf(id) || ctxTask.anchor, line); else homeLines.push(line);
     }
-    if (homeLines.length) await this.send(chatId, homeLines.join('\n\n'), homeOpts());
+    // 关闭任务：只有 owner / 副 owner 的用户消息触发的轮次才算数；router 不能在任务事件、查询结果、概况、提问人的轮次里自己关
+    let homeTask = null; // 发在主聊天流里的关闭结果属于哪个任务：用户回复那条消息（或点表情）时能对上
+    if (closes.length) {
+      const boss = ctx.owner && !ctx.guest && (!ctx.kind || ctx.kind === 'thread' || ctx.kind === 'notice');
+      if (!boss) log(`dropped ${closes.length} <close> from a ${ctx.guest ? 'guest' : ctx.kind || 'non-owner'} turn`);
+      else for (const c of closes) {
+        // force 只在这个任务之前被拦下过（清单已经给用户看过）时才算数
+        const r = this.workers.closeTask(c.task, chatId, { force: c.force, by: 'user', needAsked: true });
+        const t = r.task;
+        if (ctx.kind === 'notice' && ctx.userMsgId) {
+          const id = await this.send(chatId, r.message, { replyTo: ctx.userMsgId, quote: !ctx.userInThread });
+          if (id && t) { (this.state.data.notices ||= {})[id] = t.id; this.state.save(); }
+          toThread(t?.anchor || ctxTask?.anchor, r.message);
+        } else if (ctxTask) toThread(t?.anchor || ctxTask.anchor, r.message); // 用户就在话题里
+        else {
+          homeLines.push(r.message);
+          if (t?.anchor) { toThread(t.anchor, r.message); homeTask = homeTask === null ? t : false; }
+        }
+      }
+    }
+    if (homeLines.length) {
+      const id = await this.send(chatId, homeLines.join('\n\n'), homeOpts());
+      if (id && homeTask) { (this.state.data.notices ||= {})[id] = homeTask.id; this.state.save(); }
+    }
     // 发图：<image path="绝对路径"/>。任务相关的发在主聊天流（和通知在一起），其余跟着回复走
     for (const m of raw.matchAll(/<image\b[^>]*\bpath\s*=\s*"([^"]+)"[^>]*\/?>/g)) {
       try {
@@ -489,10 +549,10 @@ export class Router {
     await this.startTasks(chatId, tasks, ctx, home);
   }
 
-  /** 进行中的任务把它的起始消息Pin；同一个话题里没有任务在跑了才取消。失败不影响任务。 */
+  /** 没了结的任务把它的起始消息 Pin；同一个话题里既没有任务在跑、也没有待关闭的了才取消。失败不影响任务。 */
   pin(chatId, anchor, on) {
     if (!this.pinner || !anchor) return;
-    if (!on && Object.values(this.state.data.tasks).some((t) => t.anchor === anchor && t.status === 'running')) return;
+    if (!on && Object.values(this.state.data.tasks).some((t) => t.anchor === anchor && (t.status === 'running' || isOpen(t)))) return;
     this.pinner(chatId, anchor, on).catch((e) => log('pin failed:', e.message));
   }
 
@@ -538,7 +598,7 @@ export class Router {
         }
       }
       if (task.anchor) (this.state.data.anchors ||= {})[task.anchor] = task.id;
-      if (task.anchor) this.pin(chatId, task.anchor, true); // 进行中的任务Pin，结束后取消
+      if (task.anchor) this.pin(chatId, task.anchor, true); // 进行中的任务 Pin，关闭后才取消
       this.state.save();
     }
   }
@@ -617,10 +677,17 @@ export class Router {
   /** 任务结束后把结果交回 router，由它转述给用户。 */
   taskDone(task, result) {
     const sec = Math.round((task.endedAt - task.startedAt) / 1000);
-    this.pin(task.chatId, task.anchor, false);
+    // 跑完不取消 Pin：等关闭（用户确认；只读任务转述后、已取消的任务直接关闭）时才取消
+    let close;
+    if (task.closedAt) close = '\n[关闭] 这个任务是用户取消的，已经自动关闭，不用问是否关闭。';
+    else if (task.mode === 'read') close = '\n[关闭] 只读任务，你转述完会自动关闭，不用问是否关闭。';
+    else {
+      const left = closeBlockers(task);
+      close = `\n[待关闭] 这个任务还没有关闭，话题保持 Pin。系统查到的未了结的事：${left.length ? left.join('；') : '没有'}。转述时把没了结的事（连同子代理汇报里「发现但没改」的遗留）告诉用户，并问是否关闭这个任务。`;
+    }
     const n = task.approved?.length || 0;
     const approved = n ? `\n[期间你代用户允许了 ${n} 项操作。转述时用一句话提到，并告诉用户发 /approvals ${task.id} 可以看明细]` : '';
-    const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}${approved}`;
+    const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}${approved}${close}`;
     return this.enqueue(task.chatId, input, { taskId: task.id, kind: 'done' });
   }
 }

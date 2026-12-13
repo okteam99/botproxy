@@ -8,6 +8,7 @@ import { paths, log, HOME } from './config.mjs';
 const PREVIEW_BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
 import { repoInfo, createWorktree, summarize, removeWorktree } from './worktree.mjs';
 import { LOOKUP_TOOLS, readOnlyViolation } from './readonly.mjs';
+import { isOpen, closeBlockers, migrateClosed } from './close.mjs';
 
 const APPROVE_MCP = fileURLToPath(new URL('./approve-mcp.mjs', import.meta.url));
 
@@ -48,9 +49,15 @@ export class Workers {
     this.approvals = new Map(); // reqId -> { taskId, chatId, tool, input, resolve }
     this.reqSeq = 0;
     this.procs = new Map(); // id -> child
-    // 上次进程退出时还在跑的任务已经丢了
+    // 升级到「关闭要确认」之前就结束的任务一律视为已关闭，不冒出一批「待关闭」
+    const legacy = migrateClosed(state);
+    if (legacy) log(`close: ${legacy} task(s) that ended before the upgrade are treated as closed`);
+    // 上次进程退出时还在跑的任务已经丢了：write 任务待关闭；只读任务没有可了结的东西，直接关闭（Pin 由 router 启动后取消）
+    this.closedAtStart = [];
     for (const t of Object.values(state.data.tasks)) {
-      if (t.status === 'running') { t.status = 'lost'; t.endedAt = Date.now(); }
+      if (t.status !== 'running') continue;
+      t.status = 'lost'; t.endedAt = Date.now();
+      if (t.mode === 'read') { t.closedAt = t.endedAt; t.closedBy = 'auto'; this.closedAtStart.push(t); }
     }
     state.save();
   }
@@ -110,8 +117,11 @@ export class Workers {
     return Object.values(this.state.data.tasks).filter((t) => t.status === 'running' && (!chatId || t.chatId === chatId));
   }
 
+  /** 给 router 看的任务：最近 n 个，加上更早但还没了结的（在跑的、待关闭的）。已关闭的随着新任务变多自然淡出。 */
   recent(chatId, n = 8) {
-    return Object.values(this.state.data.tasks).filter((t) => t.chatId === chatId).slice(-n);
+    const all = Object.values(this.state.data.tasks).filter((t) => t.chatId === chatId);
+    const tail = new Set(all.slice(-n));
+    return all.filter((t) => tail.has(t) || t.status === 'running' || isOpen(t)).slice(-(n + 20));
   }
 
   resolveCwd(cwd) {
@@ -179,6 +189,8 @@ export class Workers {
 
     const task = { id, slug: base, chatId, owner: owner || prev?.owner || '', title, engine: eng, mode: taskMode, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined };
     this.state.data.tasks[id] = task;
+    // 续接：这件事回到进行中，由新的这一次接手；原来那次不再单独等关闭
+    if (prev && !prev.closedAt) this.markClosed(prev, 'resumed', [], { quiet: true });
     this.state.save();
 
     const outFile = path.join(paths.tasks, `${id}.out`);
@@ -288,6 +300,8 @@ export class Workers {
       const max = this.cfg.resultMaxChars;
       if (result.length > max) result = result.slice(0, max) + `\n…（已截断，共 ${result.length} 字）`;
       if (worktree) result += this.worktreeNote(task);
+      // 用户自己取消的任务不需要再确认，直接关闭
+      if (task.status === 'cancelled') this.markClosed(task, 'auto');
       fs.writeFileSync(path.join(paths.tasks, `${id}.result.txt`), result);
       this.state.save();
       log(`task ${id} ${task.status} (${eng}, ${Math.round((task.endedAt - task.startedAt) / 1000)}s)`);
@@ -407,16 +421,74 @@ export class Workers {
     return `\n\n[工作区] 分支 ${sum.branch}：${sum.commits} 个新提交，${sum.dirty} 个文件有未提交的改动。worktree 保留在 ${wt.path}；主目录 ${wt.repo} 没有被改动，改动还没有合并。`;
   }
 
-  /** 用户确认不再需要某个任务的 worktree 时清理；有未提交改动或未合并提交时不删。 */
-  cleanWorktree(id, chatId) {
+  /** 续接链上最新的那一次（x → x-2 → x-3）：关闭、清理都以它为准。 */
+  latestOf(t) {
+    const all = Object.values(this.state.data.tasks);
+    for (let next; (next = all.find((o) => o.resumeOf === t.id && o.chatId === t.chatId)); ) t = next;
+    return t;
+  }
+
+  /** 记为已关闭。by: user（用户确认）| auto（只读 / 已取消，自动）| resumed（被续接接手）| legacy（升级前结束的）。left: 强制关闭时留下的未了结的事。 */
+  markClosed(t, by, left = [], { quiet = false } = {}) {
+    t.closedAt = Date.now();
+    t.closedBy = by;
+    if (left.length) t.closedWith = left;
+    delete t.waiting;
+    delete t.closeRefusedAt;
+    delete t.closeRefused;
+    this.state.save();
+    log(`task ${t.id} closed (${by}${left.length ? `, forced with ${left.length} open item(s)` : ''})`);
+    if (!quiet) this.onClosed?.(t);
+  }
+
+  /**
+   * 关闭一个已经跑完的任务。有未了结的事时不关闭，返回清单；force 才强制关闭。
+   * needAsked：force 只有在这个任务之前被拦下过（清单已经给用户看过）时才算数——router 的 <close force> 用它，免得第一次就带 force 绕过确认。
+   * 返回 { closed, task, blockers, message }，message 是给用户看的一句话。
+   */
+  closeTask(id, chatId, { force = false, by = 'user', needAsked = false } = {}) {
+    let t = this.state.data.tasks[id];
+    if (!t || t.chatId !== chatId) return { closed: false, message: `找不到任务 ${id || '（未指定）'}。` };
+    if (t.closedBy === 'resumed') t = this.latestOf(t); // 已经被续接接手：要关的是最新的那一次
+    const name = `${t.id}「${t.title}」`;
+    if (t.status === 'running') return { closed: false, task: t, message: `${t.id} 还在运行，跑完才能关闭；要停掉它发 /cancel ${t.id}。` };
+    if (t.closedAt) return { closed: false, task: t, message: `${t.id} 已经关闭。` };
+    const blockers = closeBlockers(t);
+    if (blockers.length && !(force && (!needAsked || t.closeRefusedAt))) {
+      t.closeRefusedAt = Date.now();
+      t.closeRefused = blockers;
+      this.state.save();
+      return { closed: false, task: t, blockers, message: `${name} 还有没了结的事，先不关闭：\n${blockers.map((b) => `· ${b}`).join('\n')}\n仍要关闭吗？回复「仍然关闭」，或发 /close ${t.id} force。` };
+    }
+    this.markClosed(t, by, blockers);
+    const keep = t.worktree && !t.worktreeRemoved && fs.existsSync(t.worktree.path) ? `worktree 还在，不需要了可以发 /clean ${t.id}。` : '';
+    return { closed: true, task: t, blockers, message: `✓ 已关闭 ${name}。${blockers.length ? `\n（按你的要求强制关闭，留下：${blockers.join('；')}）` : ''}${keep ? `\n${keep}` : ''}` };
+  }
+
+  /**
+   * 用户确认不再需要某个任务的 worktree 时清理；有未提交改动或未合并提交时不删。
+   * 任务还没关闭时，/clean 等于同时要求关闭：走和关闭一样的检查，有未了结的事就不关也不清理，force 才继续。
+   */
+  cleanWorktree(id, chatId, { force = false } = {}) {
     const t = this.state.data.tasks[id];
     if (!t || t.chatId !== chatId || !t.worktree) return `${id || '（未指定）'} 没有 worktree。`;
     if (t.status === 'running') return `${id} 还在运行。`;
     if (Object.values(this.state.data.tasks).some((o) => o.status === 'running' && o.worktree?.path === t.worktree.path)) return '这个 worktree 正被另一个任务使用。';
+    let closed = '';
+    const cur = this.latestOf(t);
+    if (!cur.closedAt) {
+      const r = this.closeTask(cur.id, chatId, { force });
+      if (!r.closed) {
+        return r.blockers
+          ? `${cur.id} 还没有关闭，而且有没了结的事，worktree 没有清理：\n${r.blockers.map((b) => `· ${b}`).join('\n')}\n仍要关闭并清理，发 /clean ${id} force。`
+          : r.message;
+      }
+      closed = `任务已关闭${r.blockers.length ? '（强制）' : ''}；`;
+    }
     const r = removeWorktree(t.worktree);
     if (r.removed) t.worktreeRemoved = true;
     this.state.save();
-    return `${id}：worktree ${r.removed ? '已移除' : '未移除'}，分支 ${t.worktree.branch} ${r.branchDeleted ? '已删除' : '保留'}${r.reason ? `（${r.reason}）` : ''}。`;
+    return `${id}：${closed}worktree ${r.removed ? '已移除' : '未移除'}，分支 ${t.worktree.branch} ${r.branchDeleted ? '已删除' : '保留'}${r.reason ? `（${r.reason}）` : ''}。`;
   }
 
   kill(id) {
