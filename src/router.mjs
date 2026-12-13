@@ -161,6 +161,8 @@ export class Router {
    *   replyTo 回在这条消息的话题下（用户在一个不属于任何任务的话题里说话）
    *   mention 回复时 @ 这个用户（任务事件没人在场，要把人叫回来）
    *   senderId 说话的用户，新任务记在他名下
+   *   msgId   用户的那条消息：这一轮发在主聊天流里的第一条回复会引用它（用户连发几条时看得出回的是哪条）
+   *   userInThread 用户那条消息在话题里：回在话题里，不做引用
    */
   enqueue(chatId, input, ctx = {}) {
     // 先落盘再处理：进程在处理途中被重启或崩溃时，这条输入不会丢，启动后重放
@@ -287,7 +289,17 @@ export class Router {
     const tasksById = this.state.data.tasks;
     const threadOf = (taskId) => tasksById[taskId]?.anchor || null;
     const home = ctx.taskId ? threadOf(ctx.taskId) : (ctx.replyTo || null);
+    // 用户在主聊天流里说的一句普通的话（不是任务事件，也不在话题里）：这一轮发在主聊天流的第一条消息引用他那条原消息。
+    // 只引用一条：同一轮后面的消息（图片、任务起始消息等）紧跟在它后面，再逐条引用就啰嗦了。
+    const quoteTo = !ctx.kind && !ctx.taskId && !home && ctx.msgId ? ctx.msgId : null;
+    let quoted = false;
+    const homeOpts = () => {
+      if (!quoteTo || quoted) return { replyTo: home };
+      quoted = true;
+      return { replyTo: quoteTo, quote: !ctx.userInThread };
+    };
     let raw;
+    let memoNote = '';
     // 用户说了话而大总管要看一会儿（读文件、查资料）：先回一句，别让人以为没反应
     const userTurn = !ctx.kind || ctx.kind === 'notice' || ctx.kind === 'thread';
     // 等得久了（默认 15 秒）才给用户那条消息点一个表情表示「在看了」；回复发出后把表情撤掉
@@ -304,7 +316,7 @@ export class Router {
       raw = await this.ask(chatId, input + this.statusBlock(chatId));
     } catch (e) {
       clearAck();
-      await this.send(chatId, `router 出错：${e.message}`, { replyTo: home });
+      await this.send(chatId, `router 出错：${e.message}`, homeOpts());
       return;
     }
     clearAck();
@@ -312,7 +324,12 @@ export class Router {
     if (/<(remember|forget)\b/.test(raw)) {
       const boss = !ctx.guest && (ctx.owner || ctx.kind === 'thread' || ctx.kind === 'notice') ;
       if (!boss) log('dropped <remember>/<forget> from a non-owner turn');
-      else { const note = applyMemory(this.state, raw, { dir: this.state.data.bindings[chatId], by: ctx.senderId }); if (note) await this.send(chatId, note).catch(() => {}); }
+      else {
+        const note = applyMemory(this.state, raw, { dir: this.state.data.bindings[chatId], by: ctx.senderId });
+        // 要引用用户消息的一轮：「记为规则」并进那条引用回复里，不另发一条
+        if (note && quoteTo) memoNote = note;
+        else if (note) await this.send(chatId, note).catch(() => {});
+      }
     }
     const parsed = parseRouterOutput(raw);
     const { reply, tasks, cancels, decisions, waits } = parsed;
@@ -351,7 +368,7 @@ export class Router {
     const ctxTask = ctx.taskId ? tasksById[ctx.taskId] : null;
     const threadLines = new Map(); // 话题锚点 -> 只进话题的几行
     const toThread = (anchor, line) => { if (anchor) threadLines.set(anchor, [...(threadLines.get(anchor) || []), line]); };
-    const homeLines = [];
+    const homeLines = memoNote ? [memoNote] : [];
     const notice = async (task, text) => {
       // 主聊天流 @ 用户；记下这条通知属于哪个任务，用户回复它时能对上
       // 咨询群里要拍板的确认 @ 主人，其余 @ 发起这个任务的人
@@ -390,13 +407,13 @@ export class Router {
       const line = this.workers.cancel(id, chatId) ? `已取消 ${id}` : `${id} 不在运行，无法取消`;
       if (ctxTask) toThread(threadOf(id) || ctxTask.anchor, line); else homeLines.push(line);
     }
-    if (homeLines.length) await this.send(chatId, homeLines.join('\n\n'), { replyTo: home });
+    if (homeLines.length) await this.send(chatId, homeLines.join('\n\n'), homeOpts());
     // 发图：<image path="绝对路径"/>。任务相关的发在主聊天流（和通知在一起），其余跟着回复走
     for (const m of raw.matchAll(/<image\b[^>]*\bpath\s*=\s*"([^"]+)"[^>]*\/?>/g)) {
       try {
         if (!this.sendImage) throw new Error('当前通道不支持发图片');
-        await this.sendImage(chatId, m[1], { replyTo: ctxTask ? undefined : home });
-      } catch (e) { await this.send(chatId, `图片没发出去（${m[1]}）：${e.message}`, { replyTo: ctxTask ? undefined : home }); }
+        await this.sendImage(chatId, m[1], ctxTask ? {} : homeOpts());
+      } catch (e) { await this.send(chatId, `图片没发出去（${m[1]}）：${e.message}`, ctxTask ? {} : homeOpts()); }
     }
     for (const [anchor, lines] of threadLines) await this.send(chatId, lines.join('\n\n'), { replyTo: anchor });
 

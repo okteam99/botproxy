@@ -67,9 +67,10 @@ export class Lobby {
     state.data.groups ||= {};
   }
 
-  enqueue(chatId, senderId, text) {
+  /** ctx.msgId 是用户的那条消息：这一轮的第一条回复引用它。 */
+  enqueue(chatId, senderId, text, ctx = {}) {
     const prev = this.queues.get(chatId) || Promise.resolve();
-    const next = prev.then(() => this.turn(chatId, senderId, text)).catch((e) => log('lobby turn error', e));
+    const next = prev.then(() => this.turn(chatId, senderId, text, ctx)).catch((e) => log('lobby turn error', e));
     this.queues.set(chatId, next);
     return next;
   }
@@ -124,17 +125,23 @@ export class Lobby {
     return result;
   }
 
-  async turn(chatId, senderId, text) {
-    const send = (t) => this.transport.send(chatId, t);
+  async turn(chatId, senderId, text, ctx = {}) {
+    // 这一轮的第一条消息引用用户的原消息，后面的紧跟着发、不再引用
+    let quoted = false;
+    const send = (t) => {
+      if (!ctx.msgId || quoted) return this.transport.send(chatId, t);
+      quoted = true;
+      return this.transport.send(chatId, t, { replyTo: ctx.msgId, quote: !ctx.inThread });
+    };
     const input = `[用户消息]\n${text}\n\n【项目群】\n${this.overview(senderId)}\n\n【本机目录】（${this.cfg.worker.workspaceRoot} 之下）\n${this.localDirs()}${rulesBlock(this.state)}`;
     let raw;
     try { raw = await this.ask(chatId, input); } catch (e) { return send(`出错了：${e.message}`); }
     const note = applyMemory(this.state, raw, { by: senderId });
-    if (note) await send(note);
     const replies = [...raw.matchAll(/<reply>([\s\S]*?)<\/reply>/g)].map((m) => m[1].trim()).filter(Boolean);
     const attr = (tag, name) => (tag.match(new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"`)) || [])[1];
     const targets = [...raw.matchAll(/<open\b[^>]*\/?>/g)].map((m) => ({ target: attr(m[0], 'target'), create: Boolean(attr(m[0], 'create')), need: attr(m[0], 'need') })).filter((x) => x.target);
     if (!replies.length && !targets.length && raw.trim()) replies.push(raw.trim());
+    if (note) replies.unshift(note); // 「记为规则」和回复并成一条
     if (replies.length) await send(replies.join('\n\n'));
     for (const { target, create, need } of targets) {
       try { await send(await this.open(chatId, senderId, target, { create, need })); } catch (e) { await send(`没能打开「${target}」：${e.message}`); }

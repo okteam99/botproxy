@@ -47,7 +47,7 @@ export function consoleTransport() {
       return { id, threadId: opts.replyTo && !opts.quote ? `omt_${opts.replyTo}` : undefined };
     },
     async history() { return [{ who: '小王', text: '线上 add 接口算出来不对，1+2 返回 -1', at: Date.now() - 600_000, id: 'h1' }, { who: '小王', text: '是 botproxy-smoke 那个项目', at: Date.now() - 540_000, id: 'h2' }]; },
-    async sendImage(chatId, file, opts = {}) { console.log(`\n🤖 [${chatId}${opts.replyTo ? ` ↳话题 ${opts.replyTo}` : ''}] 〔图片：${file}〕\n`); return { id: `m${++msgSeq}` }; },
+    async sendImage(chatId, file, opts = {}) { console.log(`\n🤖 [${chatId}${opts.replyTo ? (opts.quote ? ` ↩回复 ${opts.replyTo}` : ` ↳话题 ${opts.replyTo}`) : ''}] 〔图片：${file}〕\n`); return { id: `m${++msgSeq}` }; },
     async react(messageId, emoji) { console.log(`\n（给 ${messageId} 点了表情 ${emoji}）\n`); return 'r1'; },
     async unreact(messageId) { console.log(`\n（撤掉了 ${messageId} 上的表情）\n`); },
     async disbandGroup(chatId) { console.log(`\n（群 ${chatId} 已解散）\n`); },
@@ -114,8 +114,8 @@ function withExt(file) {
 }
 
 /** 飞书长连接：本机主动连出去，不需要公网地址。 */
-export async function feishuTransport(cfg) {
-  const lark = await import('@larksuiteoapi/node-sdk');
+export async function feishuTransport(cfg, lark) {
+  lark ||= await import('@larksuiteoapi/node-sdk'); // 测试时可以传入假的 SDK
   const { appId, appSecret } = cfg.feishu;
   if (!appId || !appSecret) throw new Error('缺少飞书 appId / appSecret：先 `botproxy init` 再编辑配置文件');
   if (!['feishu', 'lark'].includes(cfg.feishu.domain)) throw new Error(`feishu.domain 只能是 feishu 或 lark：${cfg.feishu.domain}`);
@@ -257,14 +257,15 @@ export async function feishuTransport(cfg) {
     },
     /**
      * 发文字消息，返回第一条的 { id, threadId, threadPos }。
-     * opts.replyTo：回在这条消息的话题下；opts.mention：开头 @ 这个 open_id。
+     * opts.replyTo：回在这条消息的话题下；opts.quote：改为普通的引用回复（不进话题）；opts.mention：开头 @ 这个 open_id。
+     * 引用回复时文字太长分成几条，只有第一条带引用，后面的直接跟在主聊天流里。
      */
     async send(chatId, text, opts = {}) {
       let first;
       const parts = chunkText(text);
       for (let i = 0; i < parts.length; i++) {
         const body = (i === 0 && opts.mention ? `<at user_id="${opts.mention}"></at> ` : '') + parts[i];
-        const r = await this.deliver(chatId, 'text', JSON.stringify({ text: body }), opts.replyTo, opts.quote);
+        const r = await this.deliver(chatId, 'text', JSON.stringify({ text: body }), opts.quote && i > 0 ? undefined : opts.replyTo, opts.quote);
         first ||= r;
       }
       return first || {};
@@ -272,7 +273,7 @@ export async function feishuTransport(cfg) {
     /** 发富文本：rows 的每段是 { text, href? }，带 href 的是可点的链接。发不出去时退回纯文字。 */
     async sendPost(chatId, title, rows, opts = {}) {
       const content = rows.map((r) => r.map((x) => (x.href ? { tag: 'a', text: x.text, href: x.href } : { tag: 'text', text: x.text })));
-      const r = await this.deliver(chatId, 'post', JSON.stringify({ zh_cn: { title, content } }), opts.replyTo);
+      const r = await this.deliver(chatId, 'post', JSON.stringify({ zh_cn: { title, content } }), opts.replyTo, opts.quote);
       if (r.id) return r;
       return this.send(chatId, `${title}\n${rows.map((row) => row.map((x) => x.text).join('')).join('\n')}`, opts);
     },
@@ -364,7 +365,7 @@ export async function feishuTransport(cfg) {
           : await create());
       } catch (e) {
         log('feishu send failed:', e?.response?.data?.msg || e.message);
-        // 话题回不进去（锚点被撤回等）时退回主聊天流，消息不能丢
+        // 话题回不进去、引用回复发不出去（锚点或被引用的消息被撤回等）时退回主聊天流直接发，消息不能丢
         if (replyTo) {
           try { return { id: (await create())?.data?.message_id }; } catch (e2) { log('feishu send fallback failed:', e2?.response?.data?.msg || e2.message); }
         }

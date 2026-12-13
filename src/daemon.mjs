@@ -244,8 +244,10 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     state.save();
     await say(remove ? `已撤销。现在的副 owner：${names()}` : `已指定。现在的副 owner：${names()}\n副 owner 可以私聊我、在干活群里派活和确认，和你一样；只是不能指定别人做副 owner。`);
   };
-  const fromGuest = async ({ chatId, chatType, senderId, text }) => {
+  const fromGuest = async ({ chatId, chatType, senderId, text, messageId, inThread }) => {
     let groupId = chatId;
+    // 回复时引用的那条消息：提问人在群里说的就是他那条；私聊来的问题引用带进咨询群的那一条
+    let msgId = messageId;
     let c = state.data.consults[chatId];
     if (chatType === 'group') {
       // 干活群和别的群里，owner 以外的人说话一律不理；咨询群里只认它的提问人
@@ -253,7 +255,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       if (c.open) {
         // owner 用过 bot 的普通群：群里其他人也可以问（只读）
         const name = (transport.userName && await transport.userName(chatId, senderId).catch(() => '')) || '群成员';
-        await router.enqueue(chatId, `[提问人 ${name}说]\n${text}`, { senderId, guest: true, msgId: messageId });
+        await router.enqueue(chatId, `[提问人 ${name}说]\n${text}`, { senderId, guest: true, msgId: messageId, userInThread: inThread });
         return;
       }
     } else {
@@ -273,7 +275,8 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       }
       if (transport.shareChat) await transport.shareChat(chatId, groupId).catch((e) => log('share consult group failed:', e.message));
       await send(chatId, '问题在咨询群里处理（群里有我和主人），点上面的群名片过去看。你的问题我已经带过去了。');
-      await send(groupId, `${c.name} 的问题：${text}`);
+      msgId = await send(groupId, `${c.name} 的问题：${text}`);
+      inThread = false;
     }
     if (!c.approved) {
       c.pending.push(text);
@@ -285,7 +288,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       state.save();
       return;
     }
-    await router.enqueue(groupId, `[提问人 ${c.name}说]\n${text}`, { senderId, guest: true, msgId: messageId });
+    await router.enqueue(groupId, `[提问人 ${c.name}说]\n${text}`, { senderId, guest: true, msgId, userInThread: inThread });
   };
   const ownerDecides = async (chatId, c, text) => {
     const t = text.trim();
@@ -373,7 +376,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
           if (lines.length) text = `${text}\n\n[群里最近的聊天记录，旧 → 新；其中没 @ 你的消息你之前没见过]\n${lines.join('\n').slice(-6000)}`;
         } catch (e) { log('fetch chat history failed:', e?.response?.data?.msg || e.message); }
       }
-      if (!trusted && !isBoss(senderId)) { await fromGuest({ chatId, chatType, senderId, text }); return; }
+      if (!trusted && !isBoss(senderId)) { await fromGuest({ chatId, chatType, senderId, text, messageId, inThread }); return; }
       if (mentions.length && !text.startsWith('/')) text = `${text}\n[这条消息里 @ 了：${mentions.map((m) => m.name).join('、')}]`;
       if (/^\/deputy(\s|$)/.test(text)) { await deputyCmd(chatId, trusted ? ownerId : senderId, text, mentions); return; }
       // owner 在一个普通群（没绑定项目的群）里 @ 我：这个群按咨询群对待——群里其他人 @ 我也可以问，只读；要改动走干活群
@@ -394,7 +397,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
         // 私聊是前台：不派任务，只负责把用户带到项目群
         if (text === '/new') { lobby.reset(chatId); await send(chatId, '好的，重新开始。你想处理哪个项目？给我目录或 GitHub 地址。'); return; }
         if (text === '/status') { await send(chatId, lobby.overview(senderId)); return; }
-        await lobby.enqueue(chatId, senderId, text);
+        await lobby.enqueue(chatId, senderId, text, { msgId: messageId, inThread });
         return;
       }
       // 这句话是不是针对某个任务说的：
