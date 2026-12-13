@@ -40,6 +40,22 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   workers.listen();
   router = new Router(cfg, state, workers, send);
   const lobby = new Lobby(cfg, state, workers, transport);
+  // Pin / 取消 Pin；权限不够时在群里说一次，之后不再尝试
+  let pinOff = false;
+  router.pinner = async (chatId, messageId, on) => {
+    if (pinOff || !transport.pin) return;
+    try { await transport.pin(messageId, on); } catch (e) {
+      const msg = e?.response?.data?.msg || e.message;
+      if (/scope|permission|Access denied/i.test(msg)) {
+        pinOff = true;
+        if (!state.data.pinWarned) {
+          state.data.pinWarned = true; state.save();
+          await send(chatId, `想把进行中的任务自动 Pin，但应用缺少权限：${msg}\n在开发者后台开通其中一项并发布新版本后，重启 botproxy 即可。`);
+        }
+      }
+      throw new Error(msg);
+    }
+  };
 
   // 任务概况：进行中 / 等用户确认 / 最近完成
   state.data.digests ||= {};
@@ -107,7 +123,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     return false;
   };
 
-  const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned, rootId, threadTask }) => {
+  const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned, rootId, parentId, messageId, inThread, threadTask, replyToNotice }) => {
     try {
       lastActivity = Date.now();
       if (chatType === 'group' && !mentioned) {
@@ -132,21 +148,33 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
         await lobby.enqueue(chatId, senderId, text);
         return;
       }
-      // 用户在某个任务的话题里说话：这句话默认就是对那个任务说的
-      let task = threadTask ? state.data.tasks[threadTask] : null;
-      if (!task && rootId) {
-        const first = state.data.tasks[(state.data.anchors || {})[rootId]];
-        // 话题里最新的那个任务（续接的任务共用一个话题）
-        if (first) task = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && t.anchor === first.anchor).pop();
-      }
+      // 这句话是不是针对某个任务说的：
+      //   回复了主聊天流里 @ 他的那条通知（或回在通知下面的话题里）→ 等于在任务的话题里回复
+      //   直接在任务的话题里说
+      const tasks = state.data.tasks;
+      const latestIn = (first) => first && Object.values(tasks).filter((t) => t.chatId === chatId && t.anchor && t.anchor === first.anchor).pop() || first;
+      const notices = state.data.notices || {};
+      const noticeId = replyToNotice || (notices[parentId] ? parentId : notices[rootId] ? rootId : null);
+      let task = null;
+      let via = '';
+      if (noticeId && tasks[notices[noticeId]]) { task = latestIn(tasks[notices[noticeId]]); via = 'notice'; }
+      else if (threadTask && tasks[threadTask]) { task = latestIn(tasks[threadTask]); via = 'thread'; }
+      else if (rootId && tasks[(state.data.anchors || {})[rootId]]) { task = latestIn(tasks[state.data.anchors[rootId]]); via = 'thread'; }
       if (task && task.chatId !== chatId) task = null;
-      // 用户在话题里开口了：这个话题里等他决定的事算有了答复
+      // 用户开口了：这个任务里等他回复的事算有了答复
       if (task) {
-        for (const t of Object.values(state.data.tasks)) if (t.chatId === chatId && t.anchor === task.anchor) delete t.waiting;
+        for (const t of Object.values(tasks)) if (t.chatId === chatId && t.anchor === task.anchor) delete t.waiting;
       }
-      const replyTo = task?.anchor || rootId || undefined;
+      const replyTo = (via === 'thread' ? task?.anchor : null) || (inThread ? rootId : undefined) || undefined;
       if (text.startsWith('/') && await builtin(chatId, text, { replyTo })) return;
-      if (task) await router.enqueue(chatId, `[用户在任务 ${task.id}「${task.title}」的话题里说]\n${text}`, { taskId: task.id, senderId });
+      if (task && via === 'notice') {
+        // 在话题里留一句，记录保持完整
+        const name = (transport.userName && await transport.userName(chatId, senderId).catch(() => '')) || '用户';
+        if (task.anchor) await send(chatId, `收到 ${name} 的回复：${text}`, { replyTo: task.anchor });
+        await router.enqueue(chatId, `[用户回复了任务 ${task.id}「${task.title}」的通知]\n${text}`, { taskId: task.id, kind: 'notice', userMsgId: messageId, userInThread: inThread, senderId });
+      } else if (task) {
+        await router.enqueue(chatId, `[用户在任务 ${task.id}「${task.title}」的话题里说]\n${text}`, { taskId: task.id, kind: 'thread', senderId });
+      }
       else await router.enqueue(chatId, `[用户消息]\n${text}`, { replyTo, senderId });
     } catch (e) {
       log('onMessage error', e);

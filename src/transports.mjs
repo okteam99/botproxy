@@ -7,6 +7,7 @@ let groupSeq = 0;
 let msgSeq = 0;
 
 export function consoleTransport() {
+  let lastMention;
   return {
     name: 'console',
     async start(onMessage) {
@@ -18,18 +19,24 @@ export function consoleTransport() {
         let text = line.trim();
         const m = text.match(/^@(\S+)\s+([\s\S]+)$/);
         if (m) { current = m[1] === '私聊' ? 'p2p' : m[1]; text = m[2]; }
-        // 「#任务号 文字」= 在那个任务的话题里说话
+        // 「#任务号 文字」= 在那个任务的话题里说话；「^m7 文字」= 回复 m7 那条通知
         const th = text.match(/^#(\S+)\s+([\s\S]+)$/);
         if (th) text = th[2];
-        if (text) onMessage({ chatId: current, chatType: current === 'p2p' ? 'p2p' : 'group', mentioned: true, threadTask: th ? th[1] : undefined, senderId: 'local', text, trusted: true });
+        // 「^ 文字」= 回复最近一条 @ 你的通知
+        const rp = text.match(/^\^(m\d+)?\s+([\s\S]+)$/);
+        if (rp) { text = rp[2]; rp[1] ||= lastMention; }
+        if (text) onMessage({ chatId: current, chatType: current === 'p2p' ? 'p2p' : 'group', mentioned: true, threadTask: th ? th[1] : undefined, parentId: rp ? rp[1] : undefined, messageId: `u${++msgSeq}`, senderId: 'local', text, trusted: true });
       });
       rl.on('close', () => process.emit('SIGTERM'));
     },
     async send(chatId, text, opts = {}) {
       const id = `m${++msgSeq}`;
-      console.log(`\n🤖 [${chatId}${opts.replyTo ? ` ↳话题 ${opts.replyTo}` : ''}] (${id}) ${opts.mention ? '@你 ' : ''}${text}\n`);
-      return { id, threadId: opts.replyTo ? `omt_${opts.replyTo}` : undefined };
+      console.log(`\n🤖 [${chatId}${opts.replyTo ? (opts.quote ? ` ↩回复 ${opts.replyTo}` : ` ↳话题 ${opts.replyTo}`) : ''}] (${id}) ${opts.mention ? '@你 ' : ''}${text}\n`);
+      if (opts.mention) lastMention = id;
+      return { id, threadId: opts.replyTo && !opts.quote ? `omt_${opts.replyTo}` : undefined };
     },
+    async pin(messageId, on) { console.log(`\n（${on ? '📌 Pin' : '取消 Pin'} ${messageId}）\n`); },
+    async userName() { return 'Liam'; },
     async sendPost(chatId, title, rows, opts = {}) {
       const body = rows.map((r) => r.map((x) => (x.href ? `[${x.text}](${x.href})` : x.text)).join('')).join('\n');
       return this.send(chatId, `${title}\n${body}`, opts);
@@ -69,6 +76,7 @@ export async function feishuTransport(cfg) {
   const seen = new Set();
   const startedAt = Date.now();
   let loggedThreadKeys = false;
+  const names = new Map(); // chatId -> Map(open_id -> 显示名)
 
   return {
     name: 'feishu',
@@ -97,6 +105,9 @@ export async function feishuTransport(cfg) {
             chatType: isGroup ? 'group' : 'p2p',
             mentioned,
             rootId: message.root_id || undefined,
+            parentId: message.parent_id || undefined,
+            messageId: message.message_id,
+            inThread: Boolean(message.thread_id),
             senderId: sender.sender_id?.open_id || '',
             text,
           }));
@@ -144,7 +155,7 @@ export async function feishuTransport(cfg) {
       const parts = chunkText(text);
       for (let i = 0; i < parts.length; i++) {
         const body = (i === 0 && opts.mention ? `<at user_id="${opts.mention}"></at> ` : '') + parts[i];
-        const r = await this.deliver(chatId, 'text', JSON.stringify({ text: body }), opts.replyTo);
+        const r = await this.deliver(chatId, 'text', JSON.stringify({ text: body }), opts.replyTo, opts.quote);
         first ||= r;
       }
       return first || {};
@@ -156,7 +167,21 @@ export async function feishuTransport(cfg) {
       if (r.id) return r;
       return this.send(chatId, `${title}\n${rows.map((row) => row.map((x) => x.text).join('')).join('\n')}`, opts);
     },
-    async deliver(chatId, msgType, content, replyTo) {
+    /** Pin / 取消 Pin一条消息。需要应用有 Pin 消息的权限。 */
+    async pin(messageId, on) {
+      if (on) await client.im.v1.pin.create({ data: { message_id: messageId } });
+      else await client.im.v1.pin.delete({ path: { message_id: messageId } });
+    },
+    /** 群成员的显示名，查不到返回 ''。 */
+    async userName(chatId, openId) {
+      if (!names.has(chatId)) {
+        const res = await client.im.v1.chatMembers.get({ path: { chat_id: chatId }, params: { member_id_type: 'open_id', page_size: 100 } });
+        names.set(chatId, new Map((res?.data?.items || []).map((m) => [m.member_id, m.name])));
+      }
+      return names.get(chatId).get(openId) || '';
+    },
+    // quote = 普通的引用回复（留在对方那条消息所在的位置），否则回进话题
+    async deliver(chatId, msgType, content, replyTo, quote) {
       const info = (res) => {
         const d = res?.data || {};
         if (replyTo && !loggedThreadKeys) { loggedThreadKeys = true; log('thread reply fields:', Object.keys(d).join(',')); }
@@ -165,7 +190,7 @@ export async function feishuTransport(cfg) {
       const create = () => client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chatId, msg_type: msgType, content } });
       try {
         return info(replyTo
-          ? await client.im.v1.message.reply({ path: { message_id: replyTo }, data: { msg_type: msgType, content, reply_in_thread: true } })
+          ? await client.im.v1.message.reply({ path: { message_id: replyTo }, data: { msg_type: msgType, content, reply_in_thread: !quote } })
           : await create());
       } catch (e) {
         log('feishu send failed:', e?.response?.data?.msg || e.message);

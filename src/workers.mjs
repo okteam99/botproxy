@@ -134,6 +134,11 @@ export class Workers {
     } else if (taskMode === 'read' && !prev) {
       prompt += '\n\n[工作区说明] 这是只读任务：可以读文件、执行查询类命令，不要修改任何文件。';
     }
+    if (eng === 'claude') {
+      prompt += '\n\n[分工说明] 在这一个任务里把事情做完，不要建议另开任务。需要并行或分工时用你自己的 subagent（Agent 工具），并按活的难度给 subagent 选模型以节省成本：'
+        + '跑测试、跑检查、核对结果、截图比对、查找文件、整理清单这类机械性的活用 haiku；'
+        + '方案设计、架构取舍、核心实现、疑难排查、代码审查保持高级模型（不指定模型即沿用你自己的），不要降级。拿不准时不降级。';
+    }
 
     const task = { id, slug: base, chatId, owner: owner || prev?.owner || '', title, engine: eng, mode: taskMode, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined };
     this.state.data.tasks[id] = task;

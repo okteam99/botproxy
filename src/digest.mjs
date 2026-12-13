@@ -23,7 +23,10 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
   for (const t of tasks) {
     if (t.waiting && t.status !== 'running') waiting.push({ id: t.id, title: t.title, what: t.waiting });
   }
-  const finished = tasks.filter((t) => t.status !== 'running' && t.endedAt && t.endedAt > since);
+  // 同一个话题里接着做的几次（x、x-2、x-3）算一件事：只列最新的那次，话题里还有在跑的就不算完成
+  const latest = new Map();
+  for (const t of tasks) latest.set(t.anchor || t.id, t);
+  const finished = [...latest.values()].filter((t) => t.status !== 'running' && t.endedAt && t.endedAt > since);
 
   // 每行是若干段文字，带 href 的段在飞书里是可点的链接（点任务号进它的话题）
   const idSeg = (id) => { const href = linkOf(id); return href ? { text: id, href } : { text: id }; };
