@@ -86,6 +86,9 @@ export const DEFAULT_CONFIG = {
     progressMin: [2, 5, 10],
     progressDirect: true, // 进度检查由小模型（progressModel）在队列外判断并直接发到任务话题；false = 交给 router 判断（旧做法）
     progressModel: 'haiku',
+    // 任务停下来等用户确认时的提醒间隔（分钟）：等这么久提醒第一次，之后按后面的间隔；用完后按最后一个重复。空数组 = 不提醒。
+    // 等确认期间观察员不把任务报成「卡住」；答复后重新计时。超过 approvalTimeoutMin 没答复按拒绝处理
+    approvalRemindMin: [5, 10, 20],
     // 项目群里主动发「任务概况」的最短间隔（分钟）；只在情况有变化时发。0 = 不主动发
     digestMin: 5, // 每隔几分钟让 digestModel 看一眼要不要发任务概况；0 关闭
     digestModel: 'haiku',

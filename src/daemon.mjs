@@ -9,6 +9,7 @@ import { runClaude, features } from './router.mjs';
 import { describeApproval } from './router.mjs';
 import { ApprovalGate } from './approval.mjs';
 import { DIGEST_PROMPT } from './observer.mjs';
+import { APPROVAL_REMIND_DEFAULT, dueReminders, markReminded, reminderText } from './remind.mjs';
 
 /** 把传输层（飞书 / 本地终端）、router、子任务接在一起。 */
 export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}) {
@@ -192,6 +193,25 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
           else if (lead !== null) await router.digestCheck(chatId, d.text, lead);
           state.data.digests[chatId].running = d.running;
         } catch (e) { log('digest error', e.message); }
+      }
+    }, 30_000).unref();
+  }
+
+  // 等确认的提醒：任务停下来等用户拍板时，按 worker.approvalRemindMin 的间隔在主聊天流里 @ 他，写明是哪个任务、在等哪条确认。
+  // 每条请求从发出时计时，答复了就没了，下一条重新计时；用户回复这条提醒等于在任务话题里回复。
+  const remindGaps = cfg.worker.approvalRemindMin ?? APPROVAL_REMIND_DEFAULT;
+  if (Array.isArray(remindGaps) && remindGaps.length) {
+    setInterval(async () => {
+      for (const due of dueReminders([...workers.approvals.values()], { gaps: remindGaps })) {
+        const task = state.data.tasks[due.taskId];
+        if (!task || task.status !== 'running') continue;
+        markReminded(due.items);
+        try {
+          const mention = router.isConsult(task.chatId) ? cfg.feishu.allowedOpenIds[0] : (task.owner || cfg.feishu.allowedOpenIds[0]);
+          const id = await send(task.chatId, reminderText(task, due.items, { timeoutMin: cfg.worker.approvalTimeoutMin, describe: describeApproval }), { mention });
+          if (id) { (state.data.notices ||= {})[id] = task.id; state.save(); }
+          log(`approval reminder for task ${task.id}: ${due.items.map((a) => `${a.req}#${a.reminds}`).join(', ')}`);
+        } catch (e) { log('approval reminder failed', e.message); }
       }
     }, 30_000).unref();
   }

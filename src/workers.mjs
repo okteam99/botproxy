@@ -48,7 +48,8 @@ export class Workers {
     this.state = state;
     this.onDone = onDone;
     this.onApproval = onApproval;
-    this.approvals = new Map(); // reqId -> { taskId, chatId, tool, input, resolve }
+    this.approvals = new Map(); // reqId -> { taskId, chatId, tool, input, at, resolve }
+    this.answeredAt = new Map(); // 任务号 -> 最近一次确认请求答复（或超时）的时间：进度检查从这里重新算空闲
     this.reqSeq = 0;
     this.procs = new Map(); // id -> child
     // 升级到「关闭要确认」之前就结束的任务一律视为已关闭，不冒出一批「待关闭」
@@ -112,7 +113,7 @@ export class Workers {
     const req = `r${++this.reqSeq}`;
     return new Promise((resolve) => {
       const timer = setTimeout(() => this.decide(req, false, '等待确认超时'), this.cfg.approvalTimeoutMin * 60_000);
-      this.approvals.set(req, { req, taskId: task.id, chatId: task.chatId, tool, input, why, resolve: (a) => { clearTimeout(timer); resolve(a); } });
+      this.approvals.set(req, { req, taskId: task.id, chatId: task.chatId, tool, input, why, at: Date.now(), resolve: (a) => { clearTimeout(timer); resolve(a); } });
       log(`task ${task.id} asks approval ${req}: ${tool}`);
       this.onApproval(task, { req, tool, input, why });
     });
@@ -130,6 +131,7 @@ export class Workers {
     const a = this.approvals.get(req);
     if (!a || (chatId && a.chatId !== chatId)) return null;
     this.approvals.delete(req);
+    this.answeredAt.set(a.taskId, Date.now());
     log(`approval ${req} ${allow ? 'allowed' : 'denied'}`);
     a.resolve({ allow, message });
     return a;
@@ -142,6 +144,11 @@ export class Workers {
 
   pendingApprovals(chatId) {
     return [...this.approvals.values()].filter((a) => a.chatId === chatId);
+  }
+
+  /** 任务有没有答复的确认请求（停下来是在等用户，不是卡住）。 */
+  waitingApproval(taskId) {
+    return [...this.approvals.values()].some((a) => a.taskId === taskId);
   }
 
   running(chatId) {
@@ -294,7 +301,10 @@ export class Workers {
       checkNo++;
       progressTimer = setTimeout(() => {
         if (task.status !== 'running') return;
-        const idleMin = Math.round((Date.now() - lastEventAt) / 60_000);
+        // 在等用户确认：停着是在等答复，不是卡住，这期间不做进度检查（新动作留到答复之后一起看）；
+        // 等确认的提醒由守护进程按 worker.approvalRemindMin 发。答复之后从答复时刻重新算空闲
+        if (this.waitingApproval(id)) { scheduleCheck(); return; }
+        const idleMin = Math.round((Date.now() - Math.max(lastEventAt, this.answeredAt.get(id) || 0)) / 60_000);
         // 没有新动作也不算久：不打扰 router；很久没动静才报一次可能卡住
         if (fresh.length || idleMin >= 10) {
           this.onProgress(task, { entries: fresh.splice(0), idleMin, stepCount: task.stepCount || 0 });

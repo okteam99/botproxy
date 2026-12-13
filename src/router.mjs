@@ -1150,6 +1150,8 @@ export class Router {
       task.progressSaid = [...(task.progressSaid || []), v.text.slice(0, 200)].slice(-3);
       this.state.save();
     } else if (v.verdict === 'alert') {
+      // 判断期间任务停下来等用户确认了：停着是在等答复，不报「卡住 / 跑偏」（等确认的提醒由守护进程另外定时发）
+      if (this.workers.waitingApproval?.(task.id)) return;
       // 同一个任务十分钟内只提醒一次，免得卡住的任务每次检查都把 router 叫起来
       if (Date.now() - (task.alertedAt || 0) < 10 * 60_000) return;
       task.alertedAt = Date.now();
