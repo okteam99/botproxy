@@ -24,6 +24,8 @@ const COMMANDS = {
   sed: (a) => (a[0] === '-n' && /^[0-9,$ ]+p$/.test(a[1] || '') && !a.slice(2).some((x) => x.startsWith('-')) ? '' : "sed 只允许 -n '起,止p' 这种打印行的写法"),
   git: gitCheck,
 };
+/** 只读命令表（命令名 → 参数检查，返回 '' 即只读）。确认处理层（approval.mjs）复用它。 */
+export const READONLY_COMMANDS = COMMANDS;
 
 const GIT_READ = new Set(['status', 'log', 'diff', 'show', 'blame', 'ls-files', 'ls-tree', 'rev-parse', 'rev-list', 'describe', 'grep',
   'cat-file', 'merge-base', 'shortlog', 'name-rev', 'whatchanged', 'reflog', 'count-objects', 'for-each-ref', 'show-ref', 'diff-tree']);

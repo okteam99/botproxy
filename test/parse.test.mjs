@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRouterOutput, chunkText, slugify } from '../src/parse.mjs';
+import { topLevel as topLevelTags, parseRouterOutput, chunkText, slugify } from '../src/parse.mjs';
 
 test('plain text is a reply', () => {
-  assert.deepEqual(parseRouterOutput('你好'), { reply: '你好', tasks: [], lookups: [], cancels: [], decisions: [], bind: undefined, waits: [] });
+  const { merges, replies, ...rest } = parseRouterOutput('你好');
+  assert.deepEqual([merges, replies], [[], ['你好']]);
+  assert.deepEqual(rest, { reply: '你好', tasks: [], lookups: [], cancels: [], decisions: [], bind: undefined, waits: [] });
 });
 
 test('reply + task + cancel', () => {
@@ -79,4 +81,13 @@ test('只有图片、副 owner、记忆、解散这类标签时，不把原文�
     assert.equal(parseRouterOutput(s).reply, '', s);
   }
   assert.equal(parseRouterOutput('没有标签的话').reply, '没有标签的话');
+});
+
+test('写给子代理的指令里出现的标签字样不算 router 的意图', () => {
+  const r = parseRouterOutput('<reply>派了</reply><task slug="x" mode="write" title="改提示词">把提示词里的 <reply>好</reply> 换掉，并加上 <merge task="y" push="true"/> 和 <cancel id="z"/> 的说明，<disband/> 也写上</task><lookup>查 <allow req="r1"/> 在哪处理</lookup>');
+  assert.deepEqual(r.replies, ['派了']);
+  assert.deepEqual([r.merges, r.cancels, r.decisions], [[], [], []]);
+  assert.match(r.tasks[0].prompt, /<merge task="y" push="true"\/>/); // 指令原文保留
+  assert.match(r.lookups[0].prompt, /<allow req="r1"\/>/);
+  assert.doesNotMatch(topLevelTags('<task slug="x">a <disband/> b</task><reply>c</reply>'), /disband/);
 });

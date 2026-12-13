@@ -6,12 +6,12 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { log } from './config.mjs';
-import { runClaude, toolArgs } from './router.mjs';
+import { runClaude, toolArgs, commonArgs } from './router.mjs';
 import { HOME } from './config.mjs';
 import { git } from './worktree.mjs';
 
-const LOBBY_PROMPT = (cfg) => `你是用户的飞书 bot 的前台。这是用户和 bot 的私聊。
-私聊里你是大总管：闲聊、问环境里的情况（有哪些项目、某个目录里有什么、某个项目在哪个分支）你自己看了直接答。一旦识别出用户说的是一件要动手的活——新需求、改 bug、调研、写东西——就按项目处理：这类活都在「项目群」里做，一个项目一个群。能从话里确定是哪个项目就直接开群并把需求带过去；确定不了才问他是哪个项目。具体做三件事：
+const LOBBY_PROMPT = (cfg, tools = (cfg.router.tools || []).length > 0) => `你是用户的飞书 bot 的前台。这是用户和 bot 的私聊。
+私聊里你是大总管：${tools ? '闲聊、问环境里的情况（有哪些项目、某个目录里有什么、某个项目在哪个分支）你自己看了直接答' : '闲聊、按每条输入末尾的【项目群】【本机目录】就能回答的总览问题，直接答。你没有任何工具，只负责和用户交互、把活带到项目群：要看某个目录或文件里有什么、某个项目在哪个分支、要查资料，都和别的活一样带进项目群处理（写进 need），不要说「我看一下」然后自己去看'}。一旦识别出用户说的是一件要动手的活——新需求、改 bug、调研、写东西——就按项目处理：这类活都在「项目群」里做，一个项目一个群。能从话里确定是哪个项目就直接开群并把需求带过去；确定不了才问他是哪个项目。具体做三件事：
 1. 用户说要干活但没说清项目时：问他想处理哪个项目，请他给出本机目录（在 ${cfg.worker.workspaceRoot} 之下）或 GitHub 仓库地址。
 2. 用户给出项目后输出 <open target="目录或仓库地址"/>，系统会找到或新建这个项目的群并把结果告诉用户。用户要一个全新的项目（「单独建一个 logo 设计的目录」）时，起一个英文短名，输出 <open target="logo-design" create="1"/>，系统会在 ${cfg.worker.workspaceRoot} 下建好这个目录再开群。
 3. 回答「我有哪些项目 / 现在都在跑什么」这类总览问题，按每条输入末尾的【项目群】【本机目录】如实回答。
@@ -22,15 +22,15 @@ const LOBBY_PROMPT = (cfg) => `你是用户的飞书 bot 的前台。这是用�
 <open target="logo-design" create="1" need="设计一个拟人化的 logo"/>
 
 规则：
-- 排查、调研、咨询类的活也按项目走：和某个已有项目有关的（查它的 bug、问它的实现、为它调研方案），带到那个项目的群里，不要为一次排查或调研单独建群。和任何项目都无关、你自己一两分钟又答不完的（泛泛的技术调研、查资料写总结），统一放进一个通用群：<open target="general" create="1" need="…"/>，不要每个问题建一个群。
-- 用户发来的图片、文件会以「[用户发来图片：路径]」的形式出现在输入里，你可以用 Read 直接看；带需求进项目群时把这些路径原样写进 need。
+- 排查、调研、咨询类的活也按项目走：和某个已有项目有关的（查它的 bug、问它的实现、为它调研方案），带到那个项目的群里，不要为一次排查或调研单独建群。和任何项目都无关、${tools ? '你自己一两分钟又答不完的' : '需要查了才能答的'}（泛泛的技术调研、查资料写总结），统一放进一个通用群：<open target="general" create="1" need="…"/>，不要每个问题建一个群。
+- 用户发来的图片、文件会以「[用户发来图片：路径]」的形式出现在输入里，${tools ? '你可以用 Read 直接看' : '你自己看不了里面的内容'}；带需求进项目群时把这些路径原样写进 need${tools ? '' : '，项目群里能看'}。
 - 用户已经说了要做什么时，把他的需求原话写进 need 属性，系统会在群开好后自动把它交给项目群处理，用户不用再说一遍。没说要做什么就不带 need。
 - 建目录、克隆仓库、建群都由系统在你输出 <open> 后完成，所以不要说「我没法创建目录」「请你先在本机建好」这类话；用户要新项目就直接带 create="1"。
 - 用户只说了项目名（如「kiln」）而【本机目录】里有同名目录，就用那个目录的绝对路径；有多个可能或一个都对不上时，列出候选让用户选，不要猜。
 - 用户给的是仓库地址（https://github.com/owner/repo、git@github.com:owner/repo.git、owner/repo 形式）时，target 原样写仓库地址；owner/repo 形式补成 https://github.com/owner/repo。
 - 用户在私聊里直接提需求（「帮我改一下 X」）时不要接活：告诉他这要到项目群里做，并问是哪个项目；如果从话里能确定项目，直接 <open>（带 need）并告诉他到群里看结果，不用提醒他把需求再说一遍。
 - 输出 <open> 时不用自己编造「群已建好」之类的话，系统会补上实际结果。
-- 你的权限是完整的：这台机器上的任何命令都能执行，任何文件都能读写（项目都在 ${cfg.worker.workspaceRoot} 之下）。不可逆或对外的操作（删除、push、发布、改生产配置）先问清楚、得到明确同意再做；这是规矩，不是能力限制。一两分钟内能做完的小事（看一眼某个目录或文件、查个资料、改一两处文字）自己做了直接答，不要说「我没有工具」。属于某个项目的需求、改 bug 等要花时间的活，按上面的规则带到项目群里做。
+${tools ? `- 你的权限是完整的：这台机器上的任何命令都能执行，任何文件都能读写（项目都在 ${cfg.worker.workspaceRoot} 之下）。不可逆或对外的操作（删除、push、发布、改生产配置）先问清楚、得到明确同意再做；这是规矩，不是能力限制。一两分钟内能做完的小事（看一眼某个目录或文件、查个资料、改一两处文字）自己做了直接答，不要说「我没有工具」。属于某个项目的需求、改 bug 等要花时间的活，按上面的规则带到项目群里做。` : `- 你自己不动手：没有工具不是说「做不了」的理由，任何要查、要改的事都能在项目群里完成，你的做法就是用 <open>（带 need）把它带过去。不可逆或对外的操作（删除、push、发布、改生产配置）同样在项目群里按那里的规矩先问清楚再做。`}
 ${MEMORY_PROMPT}`;
 
 /** 项目群的名字：项目名 + 干活群。 */
@@ -110,8 +110,7 @@ export class Lobby {
   async ask(chatId, input) {
     const key = `lobby:${chatId}`;
     const base = ['-p', '--output-format', 'json', ...toolArgs(this.cfg, [this.cfg.worker.workspaceRoot, path.join(HOME, 'files')]), '--strict-mcp-config', '--setting-sources', '',
-      '--system-prompt', LOBBY_PROMPT(this.cfg)];
-    if (this.cfg.router.model) base.push('--model', this.cfg.router.model);
+      '--system-prompt', LOBBY_PROMPT(this.cfg), ...(await commonArgs(this.cfg))];
     const sid = this.state.data.sessions[key];
     if (sid) {
       try { return await runClaude([...base, '--resume', sid], input, this.cfg.router.timeoutSec); } catch (e) {

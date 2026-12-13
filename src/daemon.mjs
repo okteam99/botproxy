@@ -5,8 +5,10 @@ import { Workers } from './workers.mjs';
 import { Router } from './router.mjs';
 import { Lobby, groupName } from './lobby.mjs';
 import { buildDigest, shouldPost } from './digest.mjs';
-import { runClaude } from './router.mjs';
+import { runClaude, features } from './router.mjs';
 import { describeApproval } from './router.mjs';
+import { ApprovalGate } from './approval.mjs';
+import { DIGEST_PROMPT } from './observer.mjs';
 
 /** 把传输层（飞书 / 本地终端）、router、子任务接在一起。 */
 export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}) {
@@ -51,8 +53,15 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     (lookup, r) => { lastActivity = Date.now(); return router.lookupDone(lookup, r); });
   workers.listen();
   router = new Router(cfg, state, workers, send);
+  // 确认处理层：子任务的确认请求先在这里按规则和小模型处理，只有要用户拍板的才进 router 的队列
+  workers.gate = new ApprovalGate({
+    cfg: { judge: true, model: 'haiku', timeoutSec: 30, allowRmRfInWorktree: false, ...(cfg.worker.approval || {}) },
+    runModel: (systemPrompt, input, opts) => router.runSmall(systemPrompt, input, opts),
+    log,
+  });
+  workers.onAutoNotify = (task, note) => router.approvalNotified(task, note);
   const lobby = new Lobby(cfg, state, workers, transport);
-  lobby.onNeed = (groupId, senderId, need) => { router.enqueue(groupId, `[用户消息]\n${need}`, { senderId }).catch((e) => log('hand-off error', e.message)); };
+  lobby.onNeed = (groupId, senderId, need) => { router.enqueue(groupId, `[用户消息]\n${need}`, { senderId, owner: true }).catch((e) => log('hand-off error', e.message)); };
   // Pin / 取消 Pin；权限不够时在群里说一次，之后不再尝试
   let pinOff = false;
   router.pinner = async (chatId, messageId, on) => {
@@ -88,7 +97,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     delete (state.data.groups || {})[chatId];
     delete (state.data.consults || {})[chatId];
     delete (state.data.digests || {})[chatId];
-    delete (state.data.sessions || {})[chatId];
+    router.reset(chatId); // 会话记录连同它的常驻进程一起清掉
     delete (state.data.sent || {})[chatId];
     state.save();
     log(`group ${chatId} disbanded`);
@@ -114,10 +123,13 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       linkOf,
     });
   };
-  const postDigest = async (chatId, d, opts) => {
-    noteThread(opts, await transport.sendPost(chatId, d.title, d.rows, opts));
+  // lead：观察员写的、放在概况最前面的一两句话（直接发概况时才有）
+  const postDigest = async (chatId, d, opts, lead = '') => {
+    const rows = lead ? [[{ text: lead }], [{ text: '' }], ...d.rows] : d.rows;
+    noteThread(opts, await transport.sendPost(chatId, d.title, rows, opts));
+    lastSaid[chatId] = Date.now();
     Object.assign((state.data.digests[chatId] ||= {}), { hash: d.hash, at: Date.now(), posted: Date.now(), running: d.running });
-    remember(chatId, 'bot', `（任务概况）${d.text.split('\n').slice(1).join(' ').slice(0, 300)}`);
+    remember(chatId, 'bot', `（任务概况）${lead ? lead + ' ' : ''}${d.text.split('\n').slice(1).join(' ')}`.slice(0, 300));
     state.save();
   };
   // 要不要主动发概况由一个便宜的模型判断：每隔几分钟看一眼当前情况和群里最近说过的话，
@@ -128,8 +140,10 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
 不该发的情况：最近的消息已经把这些情况告诉用户了——每个任务结束时 bot 都会单独 @ 用户说结果和要他决定的事，所以「某个任务完成了」「某件事在等他」如果最近的消息里已经有，就不要再说一遍；只有一件事而且刚通知过；用户正在和 bot 对话；和上一次概况相比没有值得说的变化。
 拿不准就不发，宁可少打扰。
 你只是提出来，最后发不发由总管决定。只输出一行：觉得该说就输出 <post>一句话，说明为什么现在该说、最该让用户知道什么</post>；不该就输出 <skip/>。`;
+  // 缺省由观察员直接生成并发送概况（worker.digestDirect）；关掉后退回「观察员只提出来，由 router 决定发不发」
+  const digestDirect = features(cfg).digestDirect;
   const judge = async (chatId, d) => {
-    if (process.env.BOTPROXY_OBSERVER_ALWAYS) return '（测试开关：强制提给 router）';
+    if (process.env.BOTPROXY_OBSERVER_ALWAYS) return digestDirect ? '' : '（测试开关：强制提给 router）';
     const now = Date.now();
     const ago = (t) => `${Math.max(0, Math.round((now - t) / 60_000))} 分钟前`;
     const tasks = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && t.status === 'running');
@@ -137,7 +151,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     const recent = (state.data.sent?.[chatId] || []).map((m) => `[${ago(m.at)}] ${m.who}：${m.text}`).join('\n') || '（没有）';
     const last = state.data.digests[chatId];
     const input = `【当前情况】\n${d.text}\n${doing}\n\n【上一次发概况】${last?.posted ? ago(last.posted) : '还没发过'}\n\n【主聊天流最近的消息】\n${recent}`;
-    const out = await runClaude(['-p', '--output-format', 'json', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--model', cfg.worker.digestModel || 'haiku', '--system-prompt', JUDGE_PROMPT], input, 60);
+    const out = await runClaude(['-p', '--output-format', 'json', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--model', cfg.worker.digestModel || 'haiku', '--system-prompt', digestDirect ? DIGEST_PROMPT : JUDGE_PROMPT], input, 60);
     const m = out.match(/<post>([\s\S]*?)<\/post>/);
     return m ? m[1].trim().slice(0, 200) : null;
   };
@@ -164,8 +178,10 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
             lead = shouldPost(d, { hash: '', at: last.posted, running: last.running }, { everyMin: 15 }) ? '' : null;
           }
           log(`digest judge ${chatId}: ${lead === null ? 'skip' : `post ${lead}`}`);
-          // 观察员只负责提出来；发不发、怎么说由 router 定，消息也由 router 发
-          if (lead !== null) await router.digestCheck(chatId, d.text, lead);
+          // 直接发：观察员写最前面那句话，后面的列表由系统按任务状态生成，不占 router 的轮次。
+          // 旧做法：观察员只负责提出来；发不发、怎么说由 router 定，消息也由 router 发
+          if (lead !== null && digestDirect) await postDigest(chatId, d, {}, lead);
+          else if (lead !== null) await router.digestCheck(chatId, d.text, lead);
           state.data.digests[chatId].running = d.running;
         } catch (e) { log('digest error', e.message); }
       }
@@ -202,7 +218,10 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     if (cmd === '/approvals') {
       const t = state.data.tasks[arg];
       const list = t && t.chatId === chatId ? (t.approved || []) : null;
-      await say(!list ? `找不到任务 ${arg || '（未指定）'}。` : list.length ? `${arg} 期间代你允许的操作：\n` + list.map((x, i) => `${i + 1}. ${x}`).join('\n') : `${arg} 没有需要确认的操作。`);
+      // 每条前面的标记说明是谁放行的：〔规则放行〕常规操作按规则自动放行；〔小模型放行〕规则拿不准、小模型判断后放行；〔你同意的〕问过你之后放行
+      const count = (tag) => (list || []).filter((x) => x.startsWith(`〔${tag}〕`)).length;
+      const head = list && list.some((x) => x.startsWith('〔')) ? `${arg} 期间放行的操作（规则自动放行 ${count('规则放行')} 项，小模型判断后放行 ${count('小模型放行')} 项，你同意的 ${count('你同意的')} 项${list.length >= 200 ? '；只保留最近 200 条' : ''}）：\n` : `${arg} 期间代你允许的操作：\n`;
+      await say(!list ? `找不到任务 ${arg || '（未指定）'}。` : list.length ? head + list.map((x, i) => `${i + 1}. ${x}`).join('\n') : `${arg} 没有需要确认的操作。`);
       return true;
     }
     if (cmd === '/new') {
@@ -317,7 +336,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     if (!hit) { await send(chatId, `「${abs}」还没有干活群。请主人私聊我说要处理这个项目，群开好后再在这里说一次。`); return; }
     const [workChat] = hit;
     await send(workChat, `（来自咨询群「${c.name || ''}」，你已同意要做）${title}`);
-    await router.enqueue(workChat, `[用户消息]\n${body}\n\n（背景：这件事由 ${c.name || '别人'} 在咨询群里提出，你已经在咨询群里同意要做。）`, { senderId: ownerId });
+    await router.enqueue(workChat, `[用户消息]\n${body}\n\n（背景：这件事由 ${c.name || '别人'} 在咨询群里提出，你已经在咨询群里同意要做。）`, { senderId: ownerId, owner: true });
     await send(chatId, `已交到「${state.data.groups?.[workChat]?.name || abs}」去做：${title}。进展在那个群里。`);
   };
 
@@ -454,7 +473,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
   // 交给一个独立的进程去更新并重启，这样重启后跑的是新代码。
   if (selfPath && cfg.autoUpdate.enabled) {
     setInterval(() => {
-      const idle = workers.running().length === 0 && workers.lookups.size === 0 && workers.approvals.size === 0 && router.inflight === 0 && Date.now() - lastActivity > 120_000;
+      const idle = workers.running().length === 0 && workers.lookups.size === 0 && workers.approvals.size === 0 && !router.busy && Date.now() - lastActivity > 120_000;
       if (!idle) return;
       const child = spawn(process.execPath, [selfPath, 'update', '--quiet'], { detached: true, stdio: 'ignore' });
       child.on('error', (e) => log('auto-update spawn failed', e.message));
@@ -473,7 +492,8 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
         if (members && members.some(isBoss)) continue;
         if (Object.values(state.data.tasks).some((t) => t.chatId === chatId && t.status === 'running')) continue;
         if (members) await transport.disbandGroup(chatId).catch((e) => log(`disband ${chatId} failed:`, e?.response?.data?.msg || e.message));
-        for (const k of ['bindings', 'groups', 'consults', 'digests', 'sessions', 'sent']) delete (state.data[k] || {})[chatId];
+        for (const k of ['bindings', 'groups', 'consults', 'digests', 'sent']) delete (state.data[k] || {})[chatId];
+        router.reset(chatId);
         state.save();
         log(`group ${chatId} removed: ${members ? 'owner left, disbanded' : 'no longer exists'}`);
       } catch (e) { log(`sweep group ${chatId} failed:`, e.message); }

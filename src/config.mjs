@@ -26,13 +26,36 @@ export const DEFAULT_CONFIG = {
   autoUpdate: { enabled: true, intervalMin: 10 },
   router: {
     model: '', // 空 = claude 默认模型
+    effort: '', // 思考力度（low / medium / high …），空 = claude 默认；调低能更快回话
     timeoutSec: 300,
     ackAfterSec: 15, // 用户说话后超过这么久还没回复，给他那条消息点个表情表示在看；回复后撤掉
-    // 大总管自己能用的工具：一两分钟内能做完的事它直接做，耗时的活才派任务。空数组 = 不给工具。
-    // 这里没列的操作（rm、push、装依赖等）它做不了，会转成派任务或来问用户
-// 大总管自己的工具：默认不设限（Bash 不带括号 = 任何命令）。它按规矩把耗时的、改代码的活派给任务，不可逆的操作先问 owner——是不做，不是不能做。
-    // 想收紧就改成带范围的写法，比如 'Bash(git status:*)'。咨询群和非 owner 的轮次始终只用只读工具，不受这里影响。
-    tools: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'WebSearch', 'WebFetch', 'Bash'],
+    // 大总管自己的工具。缺省不给任何工具：它只负责和用户交互、编排任务，几秒内回话；
+    // 要查的派 <lookup>，要改的派 <task>，合并用 <merge>。
+    // 想退回「大总管自己动手」的旧做法，改成 ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'WebSearch', 'WebFetch', 'Bash']
+    // （提示词会跟着换回旧的分工说明；咨询群此时用只读工具）。
+    tools: [],
+    timing: true, // 每一轮的耗时分解写进日志（turn-timing 开头的行）
+    streamReplies: true, // 一个 <reply> 写完就立刻发给用户，不等整轮结束；false = 整轮结束后再发（并退回旧的进程调用方式）
+    userFirst: true, // 用户消息排到还没开始处理的任务事件前面；false = 严格按到达顺序
+    coalesce: true, // 正在处理一轮时用户连发的几条，下一轮合成一条输入一起处理；false = 一条一轮
+    // 常驻进程：每个群的 router 进程不退出，输入一条条喂进去，省掉每轮起进程和重读会话。
+    persistent: {
+      enabled: true, // false = 每轮起一个进程（旧做法）
+      idleMin: 10, // 空闲这么久后退出常驻进程，下次用时再起
+      maxFailures: 3, // 连续失败这么多次后，这个群退回「每轮起一个进程」
+      cooldownMin: 30, // 退回之后隔这么久再试常驻方式
+      stallSec: 120, // 一轮里连续这么久没有任何输出按卡死处理（只在大总管不带工具时检查）
+    },
+    // 会话过长会拖慢每一轮：上下文超过 maxContextTokens 后，后台生成摘要，下一轮换新会话并带上摘要。0 = 不换
+    rotate: { maxContextTokens: 120000, summaryTimeoutSec: 120 },
+    // <merge>：由系统脚本把任务分支合并进项目主目录（不经过模型）
+    merge: {
+      enabled: true, // false = 不认 <merge> 标签，提示词退回「派任务去合并」
+      // 不是快进的合并要先通过验证命令才会推送。键是项目主目录的绝对路径，值是在那里执行的命令，如 { "/workspace/botproxy": "npm test" }
+      verify: {},
+      verifyTimeoutSec: 900,
+      pushTimeoutSec: 120,
+    },
   },
   // 咨询群：别人（不是 owner）来问问题时，拉一个群把 owner 和提问人放进去，只做只读的排查与调研
   consult: {
@@ -49,13 +72,24 @@ export const DEFAULT_CONFIG = {
     worktreeRoot: '/workspace/.botproxy-worktrees',
     timeoutMin: 60,
     resultMaxChars: 6000,
-    // 子任务遇到没有预先放行的操作时交给 router 决定；超过这个时间没有答复按拒绝处理
+    // 子任务遇到没有预先放行的操作、且需要用户拍板时交给 router 去问；超过这个时间没有答复按拒绝处理
     approvalTimeoutMin: 30,
-    // 任务运行多久后让 router 看一眼进度并决定要不要向用户汇报（分钟）；用完后按最后一个间隔重复。空数组 = 不汇报
+    // 子任务的确认请求先过确认处理层，不占 router 的轮次：硬性规则（不可逆 / 对外的一律上报）→ 规则自动放行 → 拿不准的交小模型
+    approval: {
+      auto: true, // false = 每个确认请求都交给 router（旧做法）
+      judge: true, // 规则拿不准的交给小模型判；false = 拿不准的一律上报
+      model: 'haiku',
+      timeoutSec: 30, // 小模型超时或出错按上报处理
+      allowRmRfInWorktree: false, // true = 目标全在任务自己 worktree / 临时目录里的 rm -rf 不再上报
+    },
+    // 任务运行多久后看一眼进度并决定要不要向用户汇报（分钟）；用完后按最后一个间隔重复。空数组 = 不汇报
     progressMin: [2, 5, 10],
+    progressDirect: true, // 进度检查由小模型（progressModel）在队列外判断并直接发到任务话题；false = 交给 router 判断（旧做法）
+    progressModel: 'haiku',
     // 项目群里主动发「任务概况」的最短间隔（分钟）；只在情况有变化时发。0 = 不主动发
     digestMin: 5, // 每隔几分钟让 digestModel 看一眼要不要发任务概况；0 关闭
     digestModel: 'haiku',
+    digestDirect: true, // 概况由观察员直接生成并发送；false = 观察员只提出来，由 router 决定发不发（旧做法）
     // 后台查询小兵（router 的 <lookup>）：只读的 claude -p，不开话题、不算任务。
     lookup: {
       timeoutSec: 300, // 单次查询最长跑多久，超时会中止并告诉 router

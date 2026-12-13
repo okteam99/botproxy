@@ -106,6 +106,26 @@ const commands = {
     }
   },
 
+  /** 汇总日志里的 turn-timing 行：router 每一轮的耗时，按输入类型和调用方式分组。用法：timing [最近多少轮，缺省 500] */
+  timing() {
+    const n = Number(process.argv[3]) || 500;
+    let lines = [];
+    try { lines = fs.readFileSync(paths.log, 'utf8').split('\n').filter((l) => l.includes(' turn-timing ')); } catch { /* 没有日志 */ }
+    const recs = lines.slice(-n).map((l) => { try { return JSON.parse(l.slice(l.indexOf('{'))); } catch { return null; } }).filter(Boolean);
+    if (!recs.length) return console.log('日志里还没有耗时记录（router.timing 开着时每一轮记一行 turn-timing）。');
+    const pct = (xs, p) => { const s = xs.filter((x) => typeof x === 'number').sort((a, b) => a - b); return s.length ? `${(s[Math.min(s.length - 1, Math.floor(s.length * p))] / 1000).toFixed(1)}s` : '-'; };
+    const groups = new Map();
+    for (const r of recs) { const k = `${r.kind} / ${r.mode || '-'}`; groups.set(k, [...(groups.get(k) || []), r]); }
+    console.log(`最近 ${recs.length} 轮（中位数 / 90 分位）。到第一条回复 = 输入到达到第一条回复发出；排队 = 等前面的轮次；首个输出 = 交给进程到模型开始输出；整轮 = 输入到达到这一轮结束。`);
+    for (const [k, rs] of [...groups].sort((a, b) => b[1].length - a[1].length)) {
+      const col = (f) => `${pct(rs.map((r) => r[f]), 0.5)} / ${pct(rs.map((r) => r[f]), 0.9)}`;
+      console.log(`${k}：${rs.length} 轮　到第一条回复 ${col('replyMs')}　排队 ${col('waitMs')}　首个输出 ${col('firstMs')}　生成 ${col('genMs')}　执行与发送 ${col('applyMs')}　整轮 ${col('totalMs')}`);
+    }
+    const slow = recs.filter((r) => r.kind === 'user' && r.replyMs > 5000).length;
+    const users = recs.filter((r) => r.kind === 'user').length;
+    if (users) console.log(`用户消息 ${users} 轮里，${slow} 轮超过 5 秒才有第一条回复。`);
+  },
+
   async stop() {
     const p = pid();
     if (!p) return console.log('没有在运行');

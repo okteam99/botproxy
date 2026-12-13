@@ -4,6 +4,7 @@
 //   <cancel id="fix-login"/>
 //   <allow req="r5"/>   <deny req="r5">原因</deny>
 //   <lookup cwd="/abs/path">交给后台查询小兵的完整指令</lookup>
+//   <merge task="fix-login" push="true"/>   由系统把任务分支合并进主目录（push 可省略）
 // 没有任何标签时，整段文字当作回复。
 
 function attrs(s) {
@@ -17,8 +18,18 @@ export function slugify(v) {
   return String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32).replace(/-+$/, '');
 }
 
+/**
+ * 只留顶层的标签：<task>、<lookup>、<handoff> 的正文是写给别人的指令，里面出现的标签字样不是 router 的意图，抹掉。
+ * （标签本身和属性保留。）
+ */
+export function topLevel(text) {
+  return String(text || '').replace(/<(task|lookup|handoff)\b([^>]*)>[\s\S]*?<\/\1>/g, '<$1$2></$1>');
+}
+
 export function parseRouterOutput(text) {
-  const src = String(text || '');
+  const full = String(text || '');
+  // 任务 / 查询的指令从原文取；其余标签只认顶层的
+  const src = topLevel(full);
   const replies = [];
   const tasks = [];
   const cancels = [];
@@ -29,7 +40,7 @@ export function parseRouterOutput(text) {
     const t = m[1].trim();
     if (t) replies.push(t);
   }
-  for (const m of src.matchAll(/<task\b([^>]*)>([\s\S]*?)<\/task>/g)) {
+  for (const m of full.matchAll(/<task\b([^>]*)>([\s\S]*?)<\/task>/g)) {
     sawTag = true;
     const a = attrs(m[1]);
     const prompt = m[2].trim();
@@ -45,7 +56,7 @@ export function parseRouterOutput(text) {
     });
   }
   const lookups = []; // 后台只读查询，一轮可以有多个
-  for (const m of src.matchAll(/<lookup\b([^>]*)>([\s\S]*?)<\/lookup>/g)) {
+  for (const m of full.matchAll(/<lookup\b([^>]*)>([\s\S]*?)<\/lookup>/g)) {
     sawTag = true;
     const prompt = m[2].trim();
     if (prompt) lookups.push({ prompt, cwd: attrs(m[1]).cwd || '' });
@@ -54,6 +65,13 @@ export function parseRouterOutput(text) {
     sawTag = true;
     const id = attrs(m[1]).id;
     if (id) cancels.push(id);
+  }
+
+  const merges = []; // 由系统脚本合并任务分支
+  for (const m of src.matchAll(/<merge\b([^>]*?)\/?>(?:\s*<\/merge>)?/g)) {
+    sawTag = true;
+    const a = attrs(m[1]);
+    if (a.task) merges.push({ task: a.task, push: a.push === 'true' || a.push === '1' });
   }
 
   const decisions = [];
@@ -87,7 +105,38 @@ export function parseRouterOutput(text) {
   if (/<silent\s*\/?>/.test(src)) sawTag = true; // 明确表示这一轮不需要说话
 
   if (!sawTag && src.trim()) replies.push(src.trim());
-  return { reply: replies.join('\n\n'), tasks, lookups, cancels, decisions, bind, waits };
+  return { reply: replies.join('\n\n'), replies, tasks, lookups, merges, cancels, decisions, bind, waits };
+}
+
+/**
+ * 流式解析：router 的输出一边生成一边喂进来，返回刚写完的顶层 <reply>…</reply>（去掉首尾空白，空的不算）。
+ * 只认顶层的：<task>、<lookup> 这类带正文的标签里面出现的 <reply> 字样是给子代理的指令，不是回复。
+ */
+export function replyStreamer() {
+  const BLOCK = /^<(reply|task|lookup|deny|waiting|remember|handoff)\b[^>]*>/;
+  let buf = '';
+  let pos = 0; // 这之前的内容已经处理完
+  return {
+    push(delta) {
+      buf += delta;
+      const out = [];
+      for (;;) {
+        const i = buf.indexOf('<', pos);
+        if (i < 0) { pos = buf.length; break; }
+        const gt = buf.indexOf('>', i);
+        if (gt < 0) { pos = i; break; } // 标签还没写完
+        const m = buf.slice(i, gt + 1).match(BLOCK);
+        if (!m || m[0].endsWith('/>')) { pos = m ? gt + 1 : i + 1; continue; }
+        const close = `</${m[1]}>`;
+        const end = buf.indexOf(close, gt + 1);
+        if (end < 0) { pos = i; break; } // 正文还没写完
+        if (m[1] === 'reply') { const t = buf.slice(gt + 1, end).trim(); if (t) out.push(t); }
+        pos = end + close.length;
+      }
+      return out;
+    },
+    get text() { return buf; },
+  };
 }
 
 /** 按长度切分消息，尽量在换行处断开。 */

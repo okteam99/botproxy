@@ -39,6 +39,8 @@ function stepOf(b) {
 export class Workers {
   constructor(cfg, state, onDone, onApproval, onProgress, onLookupDone) {
     this.onProgress = onProgress || (() => {});
+    this.gate = null; // 确认处理层（ApprovalGate），由守护进程装上
+    this.onAutoNotify = () => {}; // 确认处理层「放行并告知」时：(task, 一句话)
     this.onLookupDone = onLookupDone || (() => {});
     this.lookups = new Map(); // 正在跑的后台查询：id -> { id, chatId, prompt, cwd, startedAt, steps }
     this.cfg = cfg.worker;
@@ -78,14 +80,43 @@ export class Workers {
     this.server = server;
   }
 
-  requestApproval(task, tool, input) {
+  /**
+   * 子任务要做一件没有预先放行的事。先过确认处理层（this.gate，由守护进程装上；worker.approval.auto = false 时不用）：
+   *   硬性规则命中（不可逆 / 对外的操作）→ 上报；规则放行 → 直接允许；拿不准 → 小模型判成放行 / 放行并告知 / 上报。
+   * 只有「上报」的才交给 router（onApproval）去问用户；自动放行的记进任务的 approved，/approvals 能看到是谁放行的。
+   */
+  async requestApproval(task, tool, input) {
+    let why = '';
+    if (this.gate && this.cfg.approval?.auto !== false) {
+      let v;
+      try { v = await this.gate.review(task, tool, input, { home: HOME, previewBin: PREVIEW_BIN }); } catch (e) {
+        v = { verdict: 'escalate', by: 'fallback', reason: `确认处理层出错：${e.message}` };
+      }
+      if (task.status !== 'running') return { allow: false, message: '任务已结束' };
+      if (v.verdict === 'allow' || v.verdict === 'notify') {
+        this.noteApproved(task, { tool, input }, v.by === 'rule' ? '规则放行' : '小模型放行');
+        log(`task ${task.id} approval auto-allowed by ${v.by}${v.verdict === 'notify' ? ' (notify)' : ''}: ${tool}`);
+        if (v.verdict === 'notify' && v.note) this.onAutoNotify(task, v.note);
+        return { allow: true };
+      }
+      why = v.reason || '';
+      log(`task ${task.id} approval escalated by ${v.by}: ${why}`);
+    }
     const req = `r${++this.reqSeq}`;
     return new Promise((resolve) => {
       const timer = setTimeout(() => this.decide(req, false, '等待确认超时'), this.cfg.approvalTimeoutMin * 60_000);
-      this.approvals.set(req, { req, taskId: task.id, chatId: task.chatId, tool, input, resolve: (a) => { clearTimeout(timer); resolve(a); } });
+      this.approvals.set(req, { req, taskId: task.id, chatId: task.chatId, tool, input, why, resolve: (a) => { clearTimeout(timer); resolve(a); } });
       log(`task ${task.id} asks approval ${req}: ${tool}`);
-      this.onApproval(task, { req, tool, input });
+      this.onApproval(task, { req, tool, input, why });
     });
+  }
+
+  /** 把一次放行记在任务上（最多留最近 200 条），label 标明是谁放行的。 */
+  noteApproved(task, a, label) {
+    const i = a.input || {};
+    const detail = i.command || i.file_path || i.url || JSON.stringify(i);
+    task.approved = [...(task.approved || []), `〔${label}〕${a.tool}: ${String(detail).slice(0, 300)}`].slice(-200);
+    this.state.save();
   }
 
   decide(req, allow, message, chatId) {
@@ -159,6 +190,8 @@ export class Workers {
       worktree = { repo: wt.repo, path: wt.path, branch: wt.branch, base: wt.base };
       dir = wt.runDir;
     }
+    // 用户交代的事的开头一段：确认处理层和进度检查的小模型据此判断「是不是在做用户说的事」
+    const ask = String(prompt).replace(/\s+/g, ' ').slice(0, 600);
     if (worktree && !prev) {
       prompt += `\n\n[工作区说明] 你在一个独立的 git worktree 里工作：${worktree.path}，分支 ${worktree.branch}（从主目录 ${worktree.repo} 当时的 HEAD 建出，不含主目录里没提交的改动）。`
         + '只在这个目录里改动；完成后把改动提交到这个分支。不要 push，不要切换分支，不要修改主目录或别的 worktree。';
@@ -177,7 +210,7 @@ export class Workers {
         + '方案设计、架构取舍、核心实现、疑难排查、代码审查保持高级模型（不指定模型即沿用你自己的），不要降级。拿不准时不降级。';
     }
 
-    const task = { id, slug: base, chatId, owner: owner || prev?.owner || '', title, engine: eng, mode: taskMode, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined };
+    const task = { id, slug: base, chatId, owner: owner || prev?.owner || '', title, ask, engine: eng, mode: taskMode, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined };
     this.state.data.tasks[id] = task;
     this.state.save();
 

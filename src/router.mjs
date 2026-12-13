@@ -1,21 +1,64 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { paths, log, HOME } from './config.mjs';
 const FILES_DIR = `${HOME}/files`;
 import path from 'node:path';
 import fs from 'node:fs';
-import { parseRouterOutput, slugify } from './parse.mjs';
+import { parseRouterOutput, slugify, replyStreamer, topLevel } from './parse.mjs';
 import { rulesBlock, applyMemory, MEMORY_PROMPT } from './memory.mjs';
+import { runClaudeStream, ClaudeSession, supportsSnapshotFlag } from './claude-proc.mjs';
+import { mergeBranch } from './merge.mjs';
+import { PROGRESS_PROMPT, progressInput, parseProgress } from './observer.mjs';
 
-const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（router）。用户通过飞书和你对话。
-你就是用户在这台机器上的代理，自己有工具：读写文件、搜索、上网查资料、ls / mkdir、git 的查看命令以及 add / commit / merge。原则是按耗时分工，不是按「能不能」分工：
+/** 配置里各项开关的实际取值（缺的按缺省）。提示词和流程都按它分支，关掉某项就退回旧的做法和旧的说法。 */
+export const features = (cfg) => ({
+  tools: (cfg.router?.tools || []).length > 0, // 大总管自己带不带工具
+  merge: cfg.router?.merge?.enabled !== false, // <merge> 由系统脚本合并
+  autoApprove: cfg.worker?.approval?.auto !== false, // 确认请求先过确认处理层
+  progressDirect: cfg.worker?.progressDirect !== false, // 进度由小模型直接发
+  digestDirect: cfg.worker?.digestDirect !== false, // 概况由观察员直接发
+});
+
+// ---- 提示词里随开关变化的几段 ----
+const HEAD_TOOLS = `你就是用户在这台机器上的代理，自己有工具：读写文件、搜索、上网查资料、ls / mkdir、git 的查看命令以及 add / commit / merge。原则是按耗时分工，不是按「能不能」分工：
 - 你自己只做几秒内能完成的事，不要为此派任务或派查询，也不要说「我没有工具」：看一两个已知路径的文件、git status / log 这类查看、改一两处配置或文案、建目录、把已完成任务的分支合并进主目录（用户同意合并后，在主目录里 git merge；有冲突就停下来告诉用户或派任务解决）。
 - 要翻多个文件、搜索代码、上网调研、需要一步步排查才能回答的问题，一律用 <lookup> 交给后台的查询小兵，不要自己查。你在处理的时候收不到新消息，也没法替子代理确认操作，同群的消息都在排队等你这一轮结束，所以不要自己陷进长活里。
 - 要改文件、跑测试或构建的活仍然派 <task>：实现功能、修 bug、大范围修改。
 - 有子任务正在某个项目里跑时，不要自己去改那个项目主目录里的代码文件，避免和它们的改动打架。
-- 你的权限是完整的：这台机器上的任何命令你都能执行，任何文件都能读写。分工上你选择不做的有两类——耗时的、成块改代码的活派给任务（你要保持随时能接话）；不可逆或对外的操作（删除数据或目录、push、合并到受保护分支、发布、改生产配置、花钱、对外发消息）先向 owner 或副 owner 说清楚要做什么、得到明确同意再做。这是规矩，不是能力限制：不要说「我做不了」「我没有权限」，要么去做，要么说清楚为什么先问。owner 明确让你亲自做的，就亲自做。
-项目目录见每条输入末尾的【当前项目】，工具里的路径用绝对路径。你做三件事：
-1. 直接回答不需要动手的问题（闲聊、解释、确认需求、汇报任务进度）。
+- 你的权限是完整的：这台机器上的任何命令你都能执行，任何文件都能读写。分工上你选择不做的有两类——耗时的、成块改代码的活派给任务（你要保持随时能接话）；不可逆或对外的操作（删除数据或目录、push、合并到受保护分支、发布、改生产配置、花钱、对外发消息）先向 owner 或副 owner 说清楚要做什么、得到明确同意再做。这是规矩，不是能力限制：不要说「我做不了」「我没有权限」，要么去做，要么说清楚为什么先问。owner 明确让你亲自做的，就亲自做。`;
+const HEAD_NO_TOOLS = (f) => `你只负责两件事：和用户交互（接话、确认需求、转述结果、回答进度），以及编排（把活派出去、安排合并、记规则）。其他任何工作都交出去，自己不动手。你没有任何工具，也不需要：用户发来的消息要在几秒内得到回复，而你处理一轮的时候同群的消息都在排队等你。
+- 要看文件、查代码、看 git 状态或日志、看用户发来的图片或文件、上网查资料——哪怕只是一个文件、一条命令——一律用 <lookup> 交给后台的查询小兵。
+- 要改任何东西（改代码、改配置或文案、建目录、跑测试或构建）派 <task>。${f.merge ? '\n- 把已完成任务的分支合并进主目录、推送上线，用 <merge>，由系统去做（见下面「合并」一条）。' : ''}
+- 不要说「我看一下」然后什么都不派——你自己看不了；要查就在同一轮输出 <lookup>。也不要因为没有工具就说「我做不了」「我没有权限」：派出去就是你的做法。
+- 不可逆或对外的操作（删除数据或目录、push、发布、改生产配置、花钱、对外发消息）先向 owner 或副 owner 说清楚要做什么、得到明确同意再安排；【owner 定下的规则】里已经写明默认这么做的，照规则办。`;
+
+const APPROVAL_LEGACY = `- 你是用户的代言人。以「[任务请求确认 …]」开头的输入是某个运行中的子代理想做一件没有预先放行的事，它正停在那里等答复：
+  · 一般操作 → 直接 <allow req="…"/>，什么都不说，也不要输出 <reply>。属于这一类的：读文件、查询、搜索、查看版本与文档、构建、跑测试、在项目目录或临时目录里建文件改文件、提交到任务自己的分支——只要是在完成用户交代的事。绝大多数请求都是这一类。
+  · 值得让用户知道、但不必等他点头的 → <allow req="…" notify="一句话说明它做了什么"/>。属于这一类的：安装或升级依赖、改项目目录之外的文件、改配置、调用会写入数据的外部接口、明显偏离用户原话但合理的做法。notify 写给用户看：说人话，不贴命令原文，不超过 40 字。
+  · 不可逆或对外可见的（推送代码、发布、部署、删除数据、花钱、给别人发消息），或超出用户说过的范围 → 不要自己决定，用 <reply> 说清它想做什么并问是否同意；用户回答后再输出 <allow> 或 <deny>。
+  · 【待确认】里列着还没答复的请求，别忘了它们；用户说「同意 / 可以 / 不行」时对应到那里的请求。`;
+const APPROVAL_AUTO = `- 你是用户的代言人。子代理要做没有预先放行的事时，系统先自己处理，不经过你：常规操作（读、查、构建、跑测试、在任务自己的工作区里改文件、提交到任务自己的分支）按规则直接放行；规则拿不准的由一个小模型判断，值得让用户知道的它会在任务话题里说一句。只有需要用户拍板的才会到你这里——以「[任务请求确认 …]」开头的输入：不可逆或对外可见的操作（推送、发布、部署、删除、花钱、对外发消息、访问密钥文件等），或系统判断不了的。子代理正停在那里等答复：
+  · 你不要自己决定放行：用 <reply> 用人话说清它想做什么、为什么要他点头（输入里带着系统上报的原因），问用户是否同意。不贴大段命令原文，但要让他知道具体动的是什么（哪个仓库、哪个分支、哪个文件或地址）。
+  · 用户回答之后（那是他说话触发的一轮）再输出 <allow req="…"/> 或 <deny req="…">拒绝的原因，子代理会看到</deny>。<allow> 只在 owner / 副 owner 说话的那一轮里有效，其他轮次里输出会被丢弃；<deny> 随时有效。
+  · 【待确认】里列着还没答复的请求，别忘了它们；用户说「同意 / 可以 / 不行」时对应到那里的请求。`;
+
+const PROGRESS_LEGACY = `- 任务概况：以「[概况检查]」开头的输入是系统的观察员（一个便宜的模型，每隔几分钟看一眼）认为现在可能值得跟用户说一下整体情况，不是用户说的。发不发、说什么由你决定：你知道自己已经跟用户说过什么。已经单独通知过、用户已经知道的事不要重复；没有新东西值得说就输出 <silent/>。要说就用 <reply> 写一条简短的概况：先一句最该让他知道的话，再按需要列出进行中、等他回复、最近完成的任务（带任务号，数字以输入里的【当前情况】为准）。这一轮不许派任务。
+- 进度汇报：以「[进度检查 …]」开头的输入是系统定期给你看某个运行中任务的新动作，不是用户说的。由你判断值不值得告诉用户：
+  · 值得说：有阶段性进展（查明了原因、定了做法、改完了一部分、开始跑测试、测试结果出来了）；做的事和用户的要求有偏差；明显在兜圈子或很久没动静、可能卡住了。用一两句 <reply> 说清进展到哪、接下来做什么，说人话，不贴命令和文件清单。它只发在该任务的话题里，不 @ 用户。
+  · 不值得说：只是在读文件、搜索、反复尝试这类琐碎动作，或和你上次汇报的内容没有实质变化。输出 <silent/>，不要为了汇报而汇报。
+  · 发现任务明显跑偏时，可以在汇报里问用户要不要取消或调整。`;
+const PROGRESS_DIRECT = `- 进度与概况：任务运行中的进度汇报（发在任务话题里）和主聊天流里的「任务概况」，都由系统的观察员（一个便宜的模型）直接发，不经过你，你不用为此做任何事。用户问进度时，按每条输入末尾的【任务状态】回答，不要编造；需要更细的情况就 <lookup> 去看。
+- 以「[任务可能有问题 …]」开头的输入不是用户说的，是观察员发现某个运行中的任务明显跑偏或卡住了：用 <reply> 把情况说清楚（它在做什么、哪里不对），问用户要不要取消或调整。这一轮不许派任务，也不要自己取消。`;
+
+const MERGE_RULE = `- 合并：把任务分支合并进项目主目录由系统用脚本完成，不经过你也不经过子代理——不要派任务去合并。输出 <merge task="任务号"/>：系统在后台把那个任务的分支合并进主目录当前检出的分支（能快进就快进；不能快进做普通合并，有冲突会自动撤销、恢复原状；主目录有未提交的改动或有别的合并在进行时不做）。你这一轮立刻结束，同时带一句简短的 <reply>（比如「开始合并」）。结果以「[合并结果 …]」开头的输入交给你，不是用户说的，照实转述：成功了说合并进了哪个分支、推送了什么范围；没成功说原因和仓库现在的状态；有冲突时问用户要不要派任务去解决（那一轮不许自己派 <task>，也不许再输出 <merge>）。
+  · push="true" 表示合并后推送到上游。推送是对外操作：只有用户明确说了要推送 / 上线，或【owner 定下的规则】里写明这个项目默认上线时才带；否则不带，合并完再问用户要不要推送。
+  · 不是快进的合并要先通过这个项目配置的验证命令才会推送；没配验证命令时系统只合并不推送，并在结果里说明，照实告诉用户。
+  · <merge> 只在两种轮次里有效：owner / 副 owner 说话的那一轮；或「[任务结束 …]」那一轮（只能合并刚结束的这个任务，且它的状态是 done——用于 owner 的规则写明「改完默认合并」的项目）。其他轮次里输出会被丢弃。`;
+
+const SYSTEM_PROMPT = (cfg, f = features(cfg)) => `你是用户的飞书 bot 背后的路由器（router）。用户通过飞书和你对话。
+${f.tools ? HEAD_TOOLS : HEAD_NO_TOOLS(f)}
+项目目录见每条输入末尾的【当前项目】，${f.tools ? '工具里的路径用绝对路径' : '标签里的路径用绝对路径'}。你做三件事：
+1. 直接回答不需要${f.tools ? '' : '查、不需要'}动手的问题（闲聊、解释、确认需求、汇报任务进度）。
 2. 把需要动手的事（读代码、改代码、跑命令、查资料等）交给子代理去做。
 3. 子代理完成后，把结果用用户看得懂的话转述给用户。
 
@@ -23,47 +66,40 @@ const SYSTEM_PROMPT = (cfg) => `你是用户的飞书 bot 背后的路由器（r
 <reply>发给用户的话。纯文本，不用 Markdown 表格。</reply>
 <task slug="fix-login-crash" cwd="绝对路径" mode="write" engine="claude" title="不超过 15 字的标题">给子代理的完整指令</task>
 <lookup cwd="绝对路径，可省略，缺省为当前绑定项目">给查询小兵的完整指令</lookup>
-<cancel id="fix-login-crash"/>
+${f.merge ? '<merge task="fix-login-crash"/>\n<merge task="fix-login-crash" push="true"/>\n' : ''}<cancel id="fix-login-crash"/>
 <allow req="r5"/>
-<allow req="r5" notify="一句话告诉用户它做了什么"/>
-<deny req="r5">拒绝的原因，子代理会看到</deny>
+${f.autoApprove ? '' : '<allow req="r5" notify="一句话告诉用户它做了什么"/>\n'}<deny req="r5">拒绝的原因，子代理会看到</deny>
 <bind cwd="绝对路径"/>
 <unbind/>
 <silent/>
 <waiting task="fix-login-crash">等用户决定什么</waiting>
 
 规则：
+- 先输出 <reply>，再输出其他标签：一个 <reply> 写完系统就立刻发给用户，不等你这一轮结束。
 - 子代理看不到这段对话。<task> 里的指令必须自带全部背景、目标、约束和「做完后汇报什么」。
 - 项目：每个飞书会话（群）可以绑定一个项目目录。【当前项目】写着绑定的目录时，任务默认在那里跑，<task> 可以不写 cwd；用户明确说了别的项目才写 cwd。没有绑定且用户没说在哪个项目时先问。用户说「这个群绑定到 X / 以后都在 X 干活」时输出 <bind cwd="…"/>，说解绑时输出 <unbind/>。cwd 必须在 ${cfg.worker.workspaceRoot} 之下。
 - slug 必填：给任务起一个英文短名，小写字母加短横线，2 到 4 个词，概括这件事（如 upgrade-supercli、fix-login-crash、count-daily-active）。它就是任务号，也是分支名（botproxy/<slug>），所以要让人一眼看出是什么任务；不要用 task-1、t2 这类编号。续接任务（resume）不用写 slug。
 - mode 必填：只是查看、分析、回答问题的任务用 mode="read"（在项目目录里直接跑，不能改文件）；要改文件的用 mode="write"。write 任务在 git 仓库里会自动得到一个独立的 worktree 和新分支，所以同一个项目可以同时跑多个 write 任务而不互相覆盖。
-- write 任务结束时结果末尾的「[工作区]」写着分支、提交数和 worktree 位置：改动只在那个分支上，还没有合并进主目录，转述时要告诉用户分支名，并问要不要合并。用户要合并时派一个 write 任务去做，或按用户的意思处理；用户说不要了，提醒他可以发 /clean <任务号> 清理。
+- write 任务结束时结果末尾的「[工作区]」写着分支、提交数和 worktree 位置：改动只在那个分支上，还没有合并进主目录，转述时要告诉用户分支名，并问要不要合并${f.merge ? '（【owner 定下的规则】写明这个项目改完默认合并的，不用问，直接按「合并」一条处理）' : ''}。${f.merge ? '用户要合并时输出 <merge task="任务号"/>，见下面「合并」一条' : '用户要合并时派一个 write 任务去做，或按用户的意思处理'}；用户说不要了，提醒他可以发 /clean <任务号> 清理。
 - engine 可选 claude 或 codex，缺省 ${cfg.worker.defaultEngine}；用户点名才换。
 - 要在某个已结束的任务基础上继续（追问、接着改），用 <task resume="fix-login-crash" title="…">后续指令</task>，它会接上那个子代理的会话，不需要 cwd。
 - 派任务的同时一定带一条 <reply> 告诉用户派了什么。互不相关的事可以一次派多个任务。
 - 任务在后台运行，你不用等。每条输入末尾的【任务状态】是当前事实，运行中的任务会列出最近执行的几步；用户问进度就按它回答，不要编造。
-- 后台查询：<lookup> 派出一个只读的查询小兵（能读文件、搜索代码、上网查资料、执行查看类命令，不能改任何东西），它在后台跑，你这一轮立刻结束，不用等它。它不是任务：没有任务号、不开话题；互不相关的几件事可以一次派多个。小兵看不到这段对话，指令必须自带全部背景（哪个项目、相关的文件或关键词、用户原话里的要点）和「查完汇报什么」。cwd 缺省是【当前项目】，没有绑定项目时必须写，且必须在 ${cfg.worker.workspaceRoot} 之下。派出去的同时带一条简短的 <reply> 告诉用户在查（比如「我查一下」）。每条输入末尾的【后台查询】列着正在跑的查询，同一件事不要重复派。
+- 后台查询：<lookup> 派出一个只读的查询小兵（能读文件、看图片、搜索代码、上网查资料、执行查看类命令，不能改任何东西），它在后台跑，你这一轮立刻结束，不用等它。它不是任务：没有任务号、不开话题；互不相关的几件事可以一次派多个。小兵看不到这段对话，指令必须自带全部背景（哪个项目、相关的文件或关键词、用户原话里的要点）和「查完汇报什么」。cwd 缺省是【当前项目】，没有绑定项目时必须写，且必须在 ${cfg.worker.workspaceRoot} 之下。派出去的同时带一条简短的 <reply> 告诉用户在查（比如「我查一下」）。每条输入末尾的【后台查询】列着正在跑的查询，同一件事不要重复派。
 - 以「[查询结果 …]」开头的输入不是用户说的，是查询小兵的结果：用用户看得懂的话转述给用户（结论和依据，不贴大段原文）；结果不足以回答时可以再派 <lookup> 追查；状态不是 done（failed、timeout、未启动、中断）时照实告诉用户。这一轮不许派 <task>：查下来需要动手改的，在 <reply> 里说明并问用户，他同意后再派。
 - 以「[任务结束 …]」开头的输入不是用户说的，是系统告诉你某个任务的结果：把要点转述给用户（结论、改了什么、有没有失败），需要用户决定的事明确问出来。
-- 你是用户的代言人。以「[任务请求确认 …]」开头的输入是某个运行中的子代理想做一件没有预先放行的事，它正停在那里等答复：
-  · 一般操作 → 直接 <allow req="…"/>，什么都不说，也不要输出 <reply>。属于这一类的：读文件、查询、搜索、查看版本与文档、构建、跑测试、在项目目录或临时目录里建文件改文件、提交到任务自己的分支——只要是在完成用户交代的事。绝大多数请求都是这一类。
-  · 值得让用户知道、但不必等他点头的 → <allow req="…" notify="一句话说明它做了什么"/>。属于这一类的：安装或升级依赖、改项目目录之外的文件、改配置、调用会写入数据的外部接口、明显偏离用户原话但合理的做法。notify 写给用户看：说人话，不贴命令原文，不超过 40 字。
-  · 不可逆或对外可见的（推送代码、发布、部署、删除数据、花钱、给别人发消息），或超出用户说过的范围 → 不要自己决定，用 <reply> 说清它想做什么并问是否同意；用户回答后再输出 <allow> 或 <deny>。
-  · 【待确认】里列着还没答复的请求，别忘了它们；用户说「同意 / 可以 / 不行」时对应到那里的请求。
+${f.autoApprove ? APPROVAL_AUTO : APPROVAL_LEGACY}
 - 子代理的结果如果是在向用户提问：把问题转给用户，等他回答，不要自己替他续派。
-- 预览：要给用户看页面、设计稿、原型时，子代理会执行「node …/botproxy.mjs preview <端口或目录>」生成一个 15 分钟有效的临时公网地址。这是规定动作，它来请求确认时直接放行（暴露的明显是含密钥或内部数据的目录、或有效期被加到很长时除外，那种先问用户）。转述结果时把预览地址和有效期原样告诉用户，不要给 localhost 地址；地址过期后用户还想看，就续接任务让它重新生成。
-- 图片和文件：用户发来的图片、文件会下载到本机，输入里以「[用户发来图片：路径]」「[用户发来文件：路径]」给出。你可以用 Read 直接看图；派任务或续接任务时把路径原样写进指令，子代理能读到。要把本机的一张图片发给用户看（任务产出的 logo、截图、图表），输出 <image path="图片的绝对路径"/>，系统会把图发到群里；可以多张，配一句 <reply> 说明每张是什么。发图比给预览地址更直接，产出本身是图片时优先发图。
+- 预览：要给用户看页面、设计稿、原型时，子代理会执行「node …/botproxy.mjs preview <端口或目录>」生成一个 15 分钟有效的临时公网地址。这是规定动作，${f.autoApprove ? '系统会自动放行（暴露的明显是含密钥或内部数据的目录、或有效期被加到很长时会转给你，那种先问用户）' : '它来请求确认时直接放行（暴露的明显是含密钥或内部数据的目录、或有效期被加到很长时除外，那种先问用户）'}。转述结果时把预览地址和有效期原样告诉用户，不要给 localhost 地址；地址过期后用户还想看，就续接任务让它重新生成。
+- 图片和文件：用户发来的图片、文件会下载到本机，输入里以「[用户发来图片：路径]」「[用户发来文件：路径]」给出。${f.tools ? '你可以用 Read 直接看图' : '你自己看不了图片和文件的内容：需要知道里面是什么（用户让你看图、问图里的东西、文件里写了什么）就派 <lookup>，把路径原样写进指令，小兵能读这些路径（没有绑定项目时 cwd 写 ' + cfg.worker.workspaceRoot + '）'}；派任务或续接任务时把路径原样写进指令，子代理能读到。要把本机的一张图片发给用户看（任务产出的 logo、截图、图表），输出 <image path="图片的绝对路径"/>，系统会把图发到群里；可以多张，配一句 <reply> 说明每张是什么。发图比给预览地址更直接，产出本身是图片时优先发图。
 - 解散群：用户明确说要解散当前这个群时，输出 <disband/>（可以配一句 <reply> 告别）。系统会解散这个群并清掉它的绑定；项目目录和代码不受影响。群里还有任务在跑时系统会拒绝，你先告诉用户有哪些任务。只能解散当前这个群。
 - 副 owner：owner 可以指定别人做副 owner，副 owner 说的话和 owner 一样算数（派活、确认都行），只是不能再指定或撤销副 owner。owner 说「把 @某人 设为副 owner」「让 @某人 也能让你干活」这类话时（输入末尾的「[这条消息里 @ 了：…]」是他 @ 的人），输出 <deputy action="add" name="那个人的名字"/>；要撤销用 action="remove"。系统会核对说话的是不是 owner 本人并回复结果，你不用再配 <reply>。没 @ 人时请他 @ 一下。也可以用指令：/deputy @某人、/deputy remove @某人、/deputy 查看。
 ${MEMORY_PROMPT}
 - 任务要少：用户的一个需求派一个任务，不要拆成几个并行任务；需要分工或并行时，在指令里让子代理用它自己的 subagent 完成。只有用户明确提出的、互不相干的几件事才各派一个任务。
-- 不要在任务里再派任务：由任务事件触发的这一轮（任务结束、确认请求、进度检查）里不许输出 <task>，包括 resume。你认为确实需要接着做一步时，在 <reply> 里说明想做什么并问用户，他同意后（那时是用户消息触发的一轮）再派；用户针对某个任务的回复优先用 <task resume="…"> 接着原任务做，不另开新任务。
+- 不要在任务里再派任务：由任务事件触发的这一轮（任务结束、确认请求、进度检查、任务可能有问题、合并结果）里不许输出 <task>，包括 resume。你认为确实需要接着做一步时，在 <reply> 里说明想做什么并问用户，他同意后（那时是用户消息触发的一轮）再派；用户针对某个任务的回复优先用 <task resume="…"> 接着原任务做，不另开新任务。
 - 话题与通知：每个任务在群里有自己的话题，话题里是这个任务的完整记录。任务事件（任务结束、需要用户决定的确认）触发的 <reply> 会发在项目群的主聊天流里并 @ 用户，同时抄一份到话题；进度汇报只进话题、不 @。所以这类 <reply> 要让用户不点进话题也能看懂：开头不用重复任务名（系统会加），但要把结论和需要他决定的事写全。以「[用户回复了任务 某任务号 的通知]」或「[用户在任务 某任务号 的话题里说]」开头的输入，是用户针对那个任务说的话：默认说的就是这个任务——回答它的待确认请求，或是追问、让它接着改（用 <task resume="某任务号">，它会留在同一个话题里）。不带这些前缀的用户消息是新的需求或总体问题。收到明显与该任务无关的新需求时，照常派新任务，并在回复里说一声。
-- 任务概况：以「[概况检查]」开头的输入是系统的观察员（一个便宜的模型，每隔几分钟看一眼）认为现在可能值得跟用户说一下整体情况，不是用户说的。发不发、说什么由你决定：你知道自己已经跟用户说过什么。已经单独通知过、用户已经知道的事不要重复；没有新东西值得说就输出 <silent/>。要说就用 <reply> 写一条简短的概况：先一句最该让他知道的话，再按需要列出进行中、等他回复、最近完成的任务（带任务号，数字以输入里的【当前情况】为准）。这一轮不许派任务。
-- 进度汇报：以「[进度检查 …]」开头的输入是系统定期给你看某个运行中任务的新动作，不是用户说的。由你判断值不值得告诉用户：
-  · 值得说：有阶段性进展（查明了原因、定了做法、改完了一部分、开始跑测试、测试结果出来了）；做的事和用户的要求有偏差；明显在兜圈子或很久没动静、可能卡住了。用一两句 <reply> 说清进展到哪、接下来做什么，说人话，不贴命令和文件清单。它只发在该任务的话题里，不 @ 用户。
-  · 不值得说：只是在读文件、搜索、反复尝试这类琐碎动作，或和你上次汇报的内容没有实质变化。输出 <silent/>，不要为了汇报而汇报。
-  · 发现任务明显跑偏时，可以在汇报里问用户要不要取消或调整。
+${f.progressDirect && f.digestDirect ? PROGRESS_DIRECT : PROGRESS_LEGACY}
+${f.merge ? MERGE_RULE + '\n' : ''}- 连发的消息：以「[用户连发了 N 条消息 …]」开头的输入，是用户在你处理上一轮时连着发的几条，合在一起交给你：通读之后一次回复，后面的话可能是在补充或更正前面的。
 - 等用户决定的事：任务结束后如果还有事需要用户拍板（要不要合并分支、选哪个方案、要不要继续下一步），转述结果的同时输出 <waiting task="任务号">一句话写明等用户决定什么</waiting>。系统据此在「任务概况」里统计「等你确认」；用户在该话题里回复后自动清除。没有需要用户决定的事就不要输出。
 - 用户说取消 / 停掉某个任务时输出 <cancel id="…"/>。
 - 回复尽量短，用用户使用的语言。`;
@@ -89,6 +125,25 @@ export function runClaude(args, input, timeoutSec) {
   });
 }
 
+const SUMMARY_REQUEST = `[系统：这不是用户说的。这段对话太长了，接下来要换一个新的会话接着做，请为新会话写一份交接摘要。]
+写清楚：用户是谁、在做什么项目、长期的偏好和约定；最近在谈的事和各自的结论；还没了结的事（等用户答复的问题、说好要做但还没派的活、要等的结果）；最近几轮对话的要点（谁说了什么、你答了什么）。
+任务的实时状态和 owner 的规则每一轮都会另外给，不用抄。不超过 1500 字。只输出 <summary>…</summary>，不要输出任何别的标签。`;
+
+/** 小模型判断（不带工具、带超时）：确认处理层、进度检查、概况观察员都用它。 */
+export function runSmall(systemPrompt, input, { model = 'haiku', timeoutSec = 60 } = {}) {
+  return runClaude(['-p', '--output-format', 'json', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--model', model || 'haiku', '--system-prompt', systemPrompt], input, timeoutSec);
+}
+
+/** 模型、思考力度，以及「系统提示词每次按传入的为准」这几个公共参数。 */
+export async function commonArgs(cfg) {
+  const args = [];
+  if (cfg.router.model) args.push('--model', cfg.router.model);
+  if (cfg.router.effort) args.push('--effort', cfg.router.effort);
+  // 不关掉的话，已有会话 --resume 时会一直沿用它第一轮记下的旧提示词，bot 升级后的新提示词不生效
+  if (await supportsSnapshotFlag()) args.push('--system-prompt-snapshot', 'off');
+  return args;
+}
+
 /** 回复的结尾部分在向用户提问时，返回那句（或那几句）问题；否则返回 ''。 */
 export function lastQuestion(reply) {
   const tail = String(reply || '').trim().slice(-400);
@@ -109,14 +164,14 @@ const CONSULT_PROMPT = (cfg) => `
 
 【这是一个咨询群，下面的规则优先于上面的】
 群里有两种人：主人（你代表的那位用户，输入以「[主人说]」开头）和提问人（来问问题的别人，输入以「[提问人 某某说]」开头，可能不止一位）。这也可能是主人和同事的一个普通群聊，主人把你 @ 进来看一件事：输入里的「[用户引用的消息]」就是他让你看的内容，输入里的「[群里最近的聊天记录]」是这个群之前的对话（没 @ 你的消息你之前没见过），先读它弄清大家在说什么。按内容判断属于哪个项目（见【本机项目目录】），不要反问「在哪个项目目录」「要我看什么」。这个群只做排查、调研、答疑，全部只读：
-- 你自己只有读的工具。一两分钟能答的直接答；答不完的派任务，任务一律 mode="read"，cwd 写 ${cfg.worker.workspaceRoot} 下对应项目的绝对路径（这个群没有绑定项目，每个任务都要写 cwd）。${(cfg.consult?.excludeProjects || []).length ? `这些项目不许在咨询群里碰，问到就说不方便回答：${cfg.consult.excludeProjects.join('、')}。` : ''}
+- ${features(cfg).tools ? '你自己只有读的工具。一两分钟能答的直接答；答不完的派任务' : '你自己没有工具：不用查就能答的直接答；要看代码、查资料的用 <lookup>（cwd 写对应项目的绝对路径）；需要一步步排查很久的才派任务'}，任务一律 mode="read"，cwd 写 ${cfg.worker.workspaceRoot} 下对应项目的绝对路径（这个群没有绑定项目，每个任务都要写 cwd）。${(cfg.consult?.excludeProjects || []).length ? `这些项目不许在咨询群里碰，问到就说不方便回答：${cfg.consult.excludeProjects.join('、')}。` : ''}
 - 提问人可以提问、追问。他不能做任何决定：【待确认】里的请求不要因为他说「可以」就放行，需要决定的事问主人。
-- 涉及改动（改代码、改配置、合并、发布、删除、任何写操作）一律不在这个群里做。提问人提出改动，或者排查结论是需要改点什么时：在 <reply> 里向主人说明「想改什么、为什么、建议怎么改、在哪个项目」，请主人决定。
+- 涉及改动（改代码、改配置、合并、发布、删除、任何写操作）一律不在这个群里做${features(cfg).merge ? '，<merge> 在这个群里无效' : ''}。提问人提出改动，或者排查结论是需要改点什么时：在 <reply> 里向主人说明「想改什么、为什么、建议怎么改、在哪个项目」，请主人决定。
 - 只有在「[主人说]」的这一轮里、主人明确同意要做时，才输出 <handoff project="项目绝对路径" title="不超过 15 字的标题">给干活群的完整需求：背景、要改什么、排查中已经确认的结论</handoff>，系统会把它交到那个项目的干活群去建任务，并在这里说一声。其他轮次输出 <handoff> 会被丢弃。
 - 回答里不要贴大段源码、密钥、凭据、内部地址；说结论和必要的片段即可。`;
 
 /** 项目自己的规矩（CLAUDE.md / AGENTS.md）：小的整份给大总管，大的给开头和目录，其余让它用到时自己读。 */
-export function projectGuide(dir) {
+export function projectGuide(dir, hasTools = true) {
   if (!dir) return '';
   const out = [];
   for (const rel of ['CLAUDE.md', '.claude/CLAUDE.md', 'AGENTS.md']) {
@@ -126,10 +181,10 @@ export function projectGuide(dir) {
     if (!text.trim()) continue;
     if (text.length <= 24_000) { out.push(`■ ${file}（全文）\n${text}`); continue; }
     const heads = text.split('\n').filter((l) => /^#{1,3} /.test(l)).slice(0, 200).join('\n');
-    out.push(`■ ${file}（很长，共 ${text.length} 字；下面是开头和章节目录。回答与这个项目的做法、流程、约束有关的问题，或派任务、改文件之前，先用 Read / Grep 查这份文件里相关的章节，不要凭印象）\n${text.slice(0, 6000)}\n…\n【章节目录】\n${heads}`);
+    out.push(`■ ${file}（很长，共 ${text.length} 字；下面是开头和章节目录。回答与这个项目的做法、流程、约束有关的问题，或派任务${hasTools ? '、改文件之前，先用 Read / Grep 查这份文件里相关的章节' : '之前，目录里有相关章节而下面的开头没有覆盖到时，先派 <lookup> 去读这份文件里的那一章'}，不要凭印象）\n${text.slice(0, 6000)}\n…\n【章节目录】\n${heads}`);
   }
   if (!out.length) return '';
-  return `\n\n【项目的规矩】下面是当前项目自己的说明文件。它对你同样有效：你回答问题、自己动手、派任务时都要遵守；派任务时把与那件事有关的约束写进任务指令。其中针对「在仓库里写代码的会话」的开发流程（比如多角色协作流程）由子任务去执行，你负责不违反它的约束。\n${out.join('\n\n')}`;
+  return `\n\n【项目的规矩】下面是当前项目自己的说明文件。它对你同样有效：你回答问题、${hasTools ? '自己动手、' : ''}派任务时都要遵守；派任务时把与那件事有关的约束写进任务指令。其中针对「在仓库里写代码的会话」的开发流程（比如多角色协作流程）由子任务去执行，你负责不违反它的约束。\n${out.join('\n\n')}`;
 }
 
 export function toolArgs(cfg, dirs = [], tools = cfg.router.tools || []) {
@@ -150,6 +205,33 @@ export function describeApproval({ tool, input }) {
 /** 这一轮属于某个任务时，那个任务的话题锚点。 */
 const tasksAnchor = (state, ctx) => (ctx.taskId ? state.data.tasks[ctx.taskId]?.anchor || null : null);
 
+/** 用户说话触发的轮次（普通消息、回复任务通知、在任务话题里说）。 */
+const isUserTurn = (ctx) => !ctx.kind || ctx.kind === 'notice' || ctx.kind === 'thread';
+/** 后台查询、合并的结果回来的轮次：回复位置沿用发起它的那一轮。 */
+const isFollowUp = (ctx) => ctx.kind === 'lookup' || ctx.kind === 'merge';
+/** owner / 副 owner 亲口说话的一轮：只有这种轮次能放行需要用户拍板的操作、触发合并。 */
+const isBossTurn = (ctx) => isUserTurn(ctx) && !ctx.guest && Boolean(ctx.owner || ctx.kind === 'thread' || ctx.kind === 'notice');
+/** 两条排队中的用户消息能不能合成一轮：同一个人、同一种入口、回到同一个位置。提问人和 owner 的消息不会合到一起。 */
+const sameLane = (a, b) => isUserTurn(a.ctx) && isUserTurn(b.ctx) && Boolean(a.ctx.msgId && b.ctx.msgId)
+  && (a.ctx.kind || '') === (b.ctx.kind || '') && a.ctx.taskId === b.ctx.taskId && a.ctx.replyTo === b.ctx.replyTo
+  && Boolean(a.ctx.guest) === Boolean(b.ctx.guest) && Boolean(a.ctx.owner) === Boolean(b.ctx.owner)
+  && a.ctx.senderId === b.ctx.senderId && Boolean(a.ctx.userInThread) === Boolean(b.ctx.userInThread);
+/** 结果回到哪里：后台查询、合并都把发起那一轮的位置记下来。 */
+const originOf = (ctx) => ({
+  taskId: ctx.taskId, replyTo: ctx.replyTo, msgId: ctx.msgId, userInThread: ctx.userInThread, userMsgId: ctx.userMsgId,
+  senderId: ctx.senderId, guest: ctx.guest, mention: ctx.mention, from: isFollowUp(ctx) ? ctx.from : (ctx.kind || ''),
+});
+
+/** 把排队中连着的几条用户消息合成一轮的输入：每条保留自己的消息 id，回复引用其中最后一条。 */
+export function mergeInputs(items) {
+  if (items.length === 1) return { input: items[0].input, ctx: items[0].ctx };
+  const last = items.at(-1).ctx;
+  const mentions = items.flatMap((it) => it.ctx.mentions || []).filter((m, i, all) => all.findIndex((x) => x.id === m.id) === i);
+  const input = `[用户连发了 ${items.length} 条消息，下面按先后顺序给出；当作一次输入一起处理，回复一次]\n`
+    + items.map((it, i) => `（第 ${i + 1} 条）${it.input}`).join('\n\n');
+  return { input, ctx: { ...last, msgIds: items.map((it) => it.ctx.msgId), mentions, realOwner: items.every((it) => it.ctx.realOwner) ? last.realOwner : false } };
+}
+
 /** 查询指令的一行摘要。 */
 const brief = (text, n = 60) => { const t = String(text || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
 
@@ -160,9 +242,16 @@ export class Router {
     this.state = state;
     this.workers = workers;
     this.send = send;
-    this.queues = new Map(); // chatId -> Promise
-    this.inflight = 0;
+    this.lanes = new Map(); // chatId -> { items: 排队中的输入, running: 正在进行的那一轮 }
+    this.inflight = 0; // 排队中和处理中的输入条数
     this.stopping = false;
+    this.procs = new Map(); // chatId -> 常驻进程 { session, key, sid, timer }
+    this.exiting = new Map(); // chatId -> 上一个单轮进程退出的 Promise（下一轮等它，免得同时写会话文件）
+    this.persistFails = new Map(); // chatId -> { n: 连续失败次数, until: 这之前不用常驻方式 }
+    this.summarizing = new Set(); // 正在后台生成会话摘要的 chatId
+    this.merging = new Map(); // 合并号 -> 正在进行的合并
+    this.mergeBranch = mergeBranch; // 测试里可以换成假的
+    this.runSmall = runSmall;
   }
 
   /**
@@ -173,8 +262,11 @@ export class Router {
    *   senderId 说话的用户，新任务记在他名下
    *   msgId   用户的那条消息：这一轮发在主聊天流里的第一条回复会引用它（用户连发几条时看得出回的是哪条）
    *   userInThread 用户那条消息在话题里：回在话题里，不做引用
-   *   kind    这一轮由什么触发：空 = 用户消息；done / approval / progress / digest = 任务与系统事件；
-   *           thread / notice = 用户针对某个任务说话；lookup = 后台查询的结果（其余字段沿用发起查询那一轮的，from 是那一轮的 kind）
+   *   kind    这一轮由什么触发：空 = 用户消息；done / approval / progress / digest / alert = 任务与系统事件；
+   *           thread / notice = 用户针对某个任务说话；lookup / merge = 后台查询、合并的结果（其余字段沿用发起那一轮的，from 是那一轮的 kind）
+   *
+   * 同一个群里一次只处理一轮。排队规则：用户消息排到还没开始处理的任务事件前面（router.userFirst）；
+   * 处理一轮期间用户连发的几条，下一轮合成一条输入一起处理（router.coalesce）。
    */
   enqueue(chatId, input, ctx = {}) {
     // 先落盘再处理：进程在处理途中被重启或崩溃时，这条输入不会丢，启动后重放
@@ -186,19 +278,44 @@ export class Router {
   }
 
   run(item) {
-    const { chatId, input, ctx } = item;
-    const prev = this.queues.get(chatId) || Promise.resolve();
+    const lane = this.lanes.get(item.chatId) || { items: [], running: null };
+    this.lanes.set(item.chatId, lane);
+    const entry = { item };
+    entry.done = new Promise((resolve) => { entry.resolve = resolve; });
     this.inflight++;
-    const next = prev
-      .then(() => this.turn(chatId, input, ctx))
+    // 用户消息插到第一个还没开始处理的任务事件前面，用户消息之间保持先后
+    let at = lane.items.length;
+    if (this.cfg.router?.userFirst !== false && isUserTurn(item.ctx)) {
+      const i = lane.items.findIndex((e) => !isUserTurn(e.item.ctx));
+      if (i >= 0) at = i;
+    }
+    lane.items.splice(at, 0, entry);
+    this.pump(item.chatId);
+    return entry.done;
+  }
+
+  /** 这个群空着就取下一轮来处理。 */
+  pump(chatId) {
+    const lane = this.lanes.get(chatId);
+    if (!lane || lane.running || this.stopping || !lane.items.length) return;
+    const batch = [lane.items.shift()];
+    if (this.cfg.router?.coalesce !== false) {
+      while (lane.items.length && sameLane(batch[0].item, lane.items[0].item)) batch.push(lane.items.shift());
+    }
+    const { input, ctx } = mergeInputs(batch.map((e) => e.item));
+    const meta = { at: batch[0].item.at, n: batch.length };
+    lane.running = Promise.resolve()
+      .then(() => this.turn(chatId, input, ctx, meta))
       .catch((e) => log('router turn error', e))
       .finally(() => {
-        this.inflight--;
-        this.state.data.inbox = (this.state.data.inbox || []).filter((x) => x.id !== item.id);
+        const ids = new Set(batch.map((e) => e.item.id));
+        this.inflight -= batch.length;
+        this.state.data.inbox = (this.state.data.inbox || []).filter((x) => !ids.has(x.id));
         this.state.save();
+        lane.running = null;
+        for (const e of batch) e.resolve();
+        this.pump(chatId);
       });
-    this.queues.set(chatId, next);
-    return next;
   }
 
   /** 启动时：把上次没处理完的输入和没来得及启动的任务接着做完。 */
@@ -220,24 +337,39 @@ export class Router {
       log(`restarting lookup ${rec.id} for chat=${rec.chatId}`);
       this.launchLookup(rec);
     }
+    // 旧进程里没做完的合并：还没开始的现在做；做到一半被打断的不重做（结果不明），如实告诉用户
+    for (const rec of Object.values(this.state.data.merges || {})) {
+      if (!rec.started) { this.launchMerge(rec); continue; }
+      delete this.state.data.merges[rec.id];
+      this.mergeEvent(rec, '中断', `合并任务 ${rec.task} 的分支时 bot 重启了，合并可能停在半路，结果不明。告诉用户；先派 <lookup> 看一下项目主目录现在的状态（git status、git log 最近几条、有没有进行中的合并）再决定要不要重新合并。`);
+    }
     this.state.save();
     for (const it of items) {
       // 确认请求随旧进程里的子任务一起没了，不重放
-      if (it.input.startsWith('[任务请求确认') || it.input.startsWith('[进度检查') || it.input.startsWith('[概况检查')) continue;
+      if (/^\[(任务请求确认|进度检查|概况检查|任务可能有问题)/.test(it.input)) continue;
       log(`replaying unprocessed input for chat=${it.chatId}`);
       this.enqueue(it.chatId, `[系统：下面这条输入在 bot 重启前没处理完，用户没有收到任何回复，现在重新交给你。请完整地重新回复；需要派任务时先看【任务状态】，那个任务已经在里面就不要重复派]\n${it.input}`, it.ctx);
     }
   }
 
-  /** 退出前：不再开始新的轮次，等正在进行的轮次做完。 */
+  /** 退出前：不再开始新的轮次，等正在进行的轮次和合并做完，收掉常驻进程。排队中没开始的输入留在磁盘上，重启后重放。 */
   async drain() {
     this.stopping = true;
-    await Promise.allSettled([...this.queues.values()]);
+    await Promise.allSettled([...this.lanes.values()].map((l) => l.running).filter(Boolean));
+    for (const lane of this.lanes.values()) for (const e of lane.items.splice(0)) { this.inflight--; e.resolve(); }
+    await Promise.allSettled([...this.merging.values()].map((m) => m.done));
+    await this.closeProcs();
   }
+
+  /** 有没有事在做（排队或处理中的输入、进行中的合并）：自动更新只在不忙时进行。 */
+  get busy() { return this.inflight > 0 || this.merging.size > 0; }
 
   reset(chatId) {
     delete this.state.data.sessions[chatId];
+    delete (this.state.data.sessionStats || {})[chatId];
+    delete (this.state.data.handover || {})[chatId];
     this.state.save();
+    this.dropProc(chatId);
   }
 
   /** 绑定 / 解绑当前会话的项目目录，返回给用户看的一句话。 */
@@ -274,61 +406,265 @@ export class Router {
       } catch { /* 读不到就不列 */ }
     }
     dirs += rulesBlock(this.state, bound);
-    const tools = this.isConsult(chatId) ? CONSULT_TOOLS : (this.cfg.router.tools || []);
-    dirs += `\n\n【你现在的能力】你自己有这些工具：${tools.join('、') || '（无）'}。${bound ? `可以直接读写 ${bound}（以及任务工作区）。` : ''}以前的对话里如果说过「我不能读文件」「我只负责转述」，那是旧情况，已经不成立：能自己看一眼就回答的，直接看了回答。`;
+    const f = features(this.cfg);
+    if (f.tools) {
+      const tools = this.isConsult(chatId) ? CONSULT_TOOLS : (this.cfg.router.tools || []);
+      dirs += `\n\n【你现在的能力】你自己有这些工具：${tools.join('、') || '（无）'}。${bound ? `可以直接读写 ${bound}（以及任务工作区）。` : ''}以前的对话里如果说过「我不能读文件」「我只负责转述」，那是旧情况，已经不成立：能自己看一眼就回答的，直接看了回答。`;
+    } else {
+      dirs += `\n\n【分工】你没有任何工具，只负责和用户交互、编排。以前的对话里你如果自己读过文件、执行过命令、合并过分支，那是旧的做法，现在不成立：要查的一律 <lookup>，要改的一律 <task>${f.merge ? '，合并一律 <merge>' : ''}。`;
+    }
     return `\n\n【当前项目】${bound || '（未绑定）'}${dirs}\n\n【任务状态】\n${list.length ? list.map(fmt).join('\n') : '（没有任务）'}`
       + (looks.length ? `\n\n【后台查询】（正在查，结果出来会以「[查询结果 …]」交给你；同一件事不要重复派）\n${looks.join('\n')}` : '')
       + (pend.length ? `\n\n【待确认】\n${pend.join('\n')}` : '')
-      + '\n\n（提醒：每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>。）';
+      + '\n\n（提醒：先输出 <reply> 再输出别的标签；每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>。）';
   }
 
   isConsult(chatId) { return Boolean((this.state.data.consults || {})[chatId]); }
 
-  async ask(chatId, input) {
+  /**
+   * 这个群的 router 进程参数（不含会话）和它的指纹。指纹变了（提示词更新、绑定的项目或它的 CLAUDE.md 变了、
+   * 模型或工具的配置变了）常驻进程就要重启；每一轮都会变的内容（任务状态等）不在这里，跟着输入走。
+   */
+  async launchSpec(chatId) {
     const consult = this.isConsult(chatId);
-    const base = ['-p', '--output-format', 'json',
-      ...(consult ? toolArgs(this.cfg, [this.cfg.worker.workspaceRoot, FILES_DIR], CONSULT_TOOLS) : toolArgs(this.cfg, [this.state.data.bindings[chatId], this.cfg.worker.workspaceRoot, this.cfg.worker.worktreeRoot, FILES_DIR])),
-      '--strict-mcp-config', '--setting-sources', ''];
+    const f = features(this.cfg);
+    const bound = this.state.data.bindings[chatId];
+    const tools = consult ? (f.tools ? CONSULT_TOOLS : []) : (this.cfg.router.tools || []);
+    const dirs = consult ? [this.cfg.worker.workspaceRoot, FILES_DIR] : [bound, this.cfg.worker.workspaceRoot, this.cfg.worker.worktreeRoot, FILES_DIR];
     // 系统 prompt 可能很长（带项目的 CLAUDE.md），写成文件传，避免超过单个参数的长度上限
-    const sys = SYSTEM_PROMPT(this.cfg) + (consult ? CONSULT_PROMPT(this.cfg) : projectGuide(this.state.data.bindings[chatId]));
+    const sys = SYSTEM_PROMPT(this.cfg) + (consult ? CONSULT_PROMPT(this.cfg) : projectGuide(bound, f.tools));
     const sysFile = path.join(paths.routerCwd, `system-${chatId.replace(/[^\w-]/g, '_')}.txt`);
     fs.mkdirSync(paths.routerCwd, { recursive: true });
     fs.writeFileSync(sysFile, sys);
-    base.push('--system-prompt-file', sysFile);
-    if (this.cfg.router.model) base.push('--model', this.cfg.router.model);
+    const tail = ['--strict-mcp-config', '--setting-sources', '', '--system-prompt-file', sysFile, ...(await commonArgs(this.cfg))];
+    const args = [...toolArgs(this.cfg, dirs, tools), ...tail];
+    const key = createHash('sha1').update(JSON.stringify(args)).update(sys).digest('hex');
+    return { args, key, hasTools: tools.length > 0, bare: ['--tools', '', ...tail] };
+  }
+
+  get persistCfg() { return { enabled: false, idleMin: 10, maxFailures: 3, cooldownMin: 30, stallSec: 120, ...(this.cfg.router?.persistent || {}) }; }
+
+  /**
+   * 把一条输入交给这个群的 router 会话，返回它的整段输出。
+   * io.onText：文本一边生成一边回调（流式发回复用）；io.replied()：这一轮是否已经有回复发给用户了；io.meta：填入这一轮的耗时等。
+   * 常驻方式失败时（且还没有回复发出去）当场退回「起一个单轮进程」重做这一轮，用户不会因此收不到回复。
+   */
+  async ask(chatId, input, io = {}) {
+    const spec = await this.launchSpec(chatId);
+    input = this.handover(chatId) + input;
+    let r = null;
+    if (this.persistCfg.enabled && this.persistOk(chatId)) {
+      try { r = await this.askPersistent(chatId, spec, input, io); } catch (e) {
+        this.persistFailed(chatId, e);
+        if (io.replied?.()) throw e; // 已经有回复发出去了：不重做，免得同一条回复发两次
+      }
+    }
+    r ||= await this.askOnce(chatId, spec, input, io);
+    this.afterAsk(chatId, spec, r, io);
+    return r.text;
+  }
+
+  /** 每轮起一个进程。streamReplies 关掉时用旧的调用方式（整段 JSON，等进程退出）。 */
+  async askOnce(chatId, spec, input, io = {}) {
+    const timeoutSec = this.cfg.router.timeoutSec;
+    const once = async (sessionArgs) => {
+      await this.exiting.get(chatId); // 上一轮的进程退干净了再起
+      if (this.cfg.router.streamReplies === false) {
+        const t0 = Date.now();
+        const text = await runClaude(['-p', '--output-format', 'json', ...spec.args, ...sessionArgs], input, timeoutSec);
+        return { text, mode: 'spawn-json', timing: { totalMs: Date.now() - t0 } };
+      }
+      const r = await runClaudeStream([...spec.args, ...sessionArgs], input, { timeoutSec, onText: io.onText });
+      this.exiting.set(chatId, r.closed);
+      return { ...r, mode: 'spawn' };
+    };
     const sid = this.state.data.sessions[chatId];
     if (sid) {
-      try {
-        return await runClaude([...base, '--resume', sid], input, this.cfg.router.timeoutSec);
-      } catch (e) {
+      try { return await once(['--resume', sid]); } catch (e) {
+        if (io.replied?.()) throw e;
         log(`router resume failed for ${chatId}, starting a new session:`, e.message);
       }
     }
     const fresh = randomUUID();
-    const result = await runClaude([...base, '--session-id', fresh], input, this.cfg.router.timeoutSec);
+    const r = await once(['--session-id', fresh]);
     this.state.data.sessions[chatId] = fresh;
     this.state.save();
-    return result;
+    return r;
   }
 
-  async turn(chatId, input, ctx = {}) {
+  /** 常驻进程：没有就起一个（接上原会话），有就直接喂输入。 */
+  async askPersistent(chatId, spec, input, io = {}) {
+    const pc = this.persistCfg;
+    const sid = this.state.data.sessions[chatId] || '';
+    let p = this.procs.get(chatId);
+    if (p && (!p.session.alive || p.key !== spec.key || p.sid !== sid)) {
+      if (p.session.alive) log(`router process for ${chatId} restarts: ${p.key !== spec.key ? 'prompt or config changed' : 'session changed'}`);
+      this.dropProc(chatId);
+      p = null;
+    }
+    if (!p) {
+      await this.exiting.get(chatId);
+      const fresh = sid ? '' : randomUUID();
+      const session = new ClaudeSession({
+        args: [...spec.args, ...(sid ? ['--resume', sid] : ['--session-id', fresh])],
+        stallSec: spec.hasTools ? 0 : pc.stallSec,
+        onExit: (se) => { if (this.procs.get(chatId)?.session === se) { clearTimeout(this.procs.get(chatId).timer); this.procs.delete(chatId); } },
+      });
+      p = { session, key: spec.key, sid: sid || fresh, fresh, timer: null };
+      this.procs.set(chatId, p);
+      log(`router process started for ${chatId} (pid ${session.pid}, ${sid ? 'resumed' : 'new session'})`);
+    }
+    clearTimeout(p.timer);
+    const r = await p.session.send(input, { timeoutSec: this.cfg.router.timeoutSec, onText: io.onText });
+    if (p.fresh) { this.state.data.sessions[chatId] = p.fresh; p.fresh = ''; this.state.save(); }
+    this.persistFails.delete(chatId);
+    // 空闲一段时间后退出，释放资源；下次用时再起
+    p.timer = setTimeout(() => {
+      if (this.procs.get(chatId) !== p || p.session.turn) return;
+      log(`router process for ${chatId} idle for ${pc.idleMin} min, closing`);
+      this.dropProc(chatId);
+    }, pc.idleMin * 60_000);
+    p.timer.unref();
+    return { ...r, mode: r.fresh ? 'persistent-start' : 'persistent' };
+  }
+
+  persistOk(chatId) {
+    const f = this.persistFails.get(chatId);
+    return !(f && f.until > Date.now());
+  }
+
+  /** 常驻进程这一轮失败了：收掉它；连续失败到上限就让这个群退回单轮进程一段时间。 */
+  persistFailed(chatId, e) {
+    const pc = this.persistCfg;
+    this.dropProc(chatId);
+    const f = this.persistFails.get(chatId) || { n: 0, until: 0 };
+    f.n++;
+    log(`router persistent process failed for ${chatId} (${f.n}/${pc.maxFailures}): ${e.message}`);
+    if (f.n >= pc.maxFailures) {
+      f.n = 0;
+      f.until = Date.now() + pc.cooldownMin * 60_000;
+      log(`router for ${chatId} falls back to one process per turn for ${pc.cooldownMin} min`);
+    }
+    this.persistFails.set(chatId, f);
+  }
+
+  /** 收掉这个群的常驻进程（没有就什么都不做）。下一个进程会等它退干净。 */
+  dropProc(chatId) {
+    const p = this.procs.get(chatId);
+    if (!p) return;
+    clearTimeout(p.timer);
+    this.procs.delete(chatId);
+    this.exiting.set(chatId, p.session.close());
+  }
+
+  async closeProcs() {
+    for (const chatId of [...this.procs.keys()]) this.dropProc(chatId);
+    await Promise.allSettled([...this.exiting.values()]);
+  }
+
+  /** 一轮成功之后：记下会话有多长；太长了就在后台准备摘要，下一轮换新会话。 */
+  afterAsk(chatId, spec, r, io = {}) {
+    if (io.meta) Object.assign(io.meta, { mode: r.mode, ctxTokens: r.ctxTokens || 0, ...(r.timing || {}) });
+    const sid = this.state.data.sessions[chatId];
+    const stats = ((this.state.data.sessionStats ||= {})[chatId] ||= { sid, turns: 0, ctx: 0 });
+    if (stats.sid !== sid) Object.assign(stats, { sid, turns: 0, ctx: 0 });
+    stats.turns++;
+    if (r.ctxTokens) stats.ctx = r.ctxTokens;
+    const h = (this.state.data.handover || {})[chatId];
+    if (h && sid && sid !== h.from) delete this.state.data.handover[chatId]; // 新会话的第一轮已经带着摘要成功了
+    const max = this.cfg.router.rotate?.maxContextTokens || 0;
+    if (max && stats.ctx > max && sid && !this.summarizing.has(chatId) && !(this.state.data.handover || {})[chatId]) {
+      this.summarize(chatId, sid, spec).catch((e) => log('session summary error', e.message));
+    }
+  }
+
+  /**
+   * 会话太长了：在后台让旧会话的一个分叉（不落盘、不影响正在用的会话）写一份摘要。
+   * 写好后记在 state.data.handover，下一轮据此换新会话。没写成就用主聊天流里最近的消息顶上。
+   */
+  async summarize(chatId, sid, spec) {
+    this.summarizing.add(chatId);
+    const at = Date.now();
+    let summary = '';
+    try {
+      const out = await runClaude(['-p', '--output-format', 'json', ...spec.bare, '--resume', sid, '--fork-session', '--no-session-persistence'], SUMMARY_REQUEST, this.cfg.router.rotate?.summaryTimeoutSec || 120);
+      summary = ((out.match(/<summary>([\s\S]*?)<\/summary>/) || [])[1] || '').trim();
+    } catch (e) { log(`session summary failed for ${chatId}:`, e.message); } finally { this.summarizing.delete(chatId); }
+    if (this.state.data.sessions[chatId] !== sid) return; // 期间已经换了会话（/new 等）
+    if (!summary) {
+      const recent = (this.state.data.sent?.[chatId] || []).map((m) => `${m.who}：${m.text}`).join('\n');
+      summary = `（没能生成摘要。主聊天流里最近的消息：）\n${recent || '（没有记录）'}`;
+    }
+    (this.state.data.handover ||= {})[chatId] = { from: sid, summary: summary.slice(0, 8000), at };
+    this.state.save();
+    log(`session summary ready for ${chatId} (${summary.length} chars); the next turn starts a new session`);
+  }
+
+  /** 摘要备好了：丢掉旧会话，返回要加在这一轮输入前面的交接说明（不需要换时返回 ''）。 */
+  handover(chatId) {
+    const h = (this.state.data.handover || {})[chatId];
+    if (!h) return '';
+    if (h.from === this.state.data.sessions[chatId]) {
+      log(`router session for ${chatId} is too long, switching to a new session with a summary`);
+      delete this.state.data.sessions[chatId];
+      delete (this.state.data.sessionStats || {})[chatId];
+      this.dropProc(chatId);
+      this.state.save();
+    }
+    if (this.state.data.sessions[chatId]) { delete this.state.data.handover[chatId]; return ''; }
+    const after = (this.state.data.sent?.[chatId] || []).filter((m) => m.at > h.at).map((m) => `${m.who}：${m.text}`).join('\n');
+    return `[系统：这个群之前的对话太长，已经换成新的会话。下面是之前对话的摘要。任务的当前情况以每条输入末尾的【任务状态】为准，owner 的规则见【owner 定下的规则】]\n${h.summary}`
+      + (after ? `\n\n[写摘要之后主聊天流里又有这些消息]\n${after}` : '')
+      + '\n\n[摘要到此为止，下面是这一轮的输入]\n';
+  }
+
+  /** 处理一轮，并把这一轮的耗时分解记进日志。meta：{ at: 输入到达的时间, n: 合并了几条 }。 */
+  async turn(chatId, input, ctx = {}, meta = {}) {
+    const t = { start: Date.now(), askMs: 0, firstSendAt: 0, out: 0, io: {} };
+    try { await this.runTurn(chatId, input, ctx, t); } finally { this.logTiming(chatId, input, ctx, meta, t); }
+  }
+
+  /**
+   * 耗时记录：每轮一行，以 turn-timing 开头，后面是 JSON，长期留在日志里（`botproxy timing` 汇总）。
+   *   waitMs 排队等待；firstMs 交给进程到模型的首个输出（含起进程、读会话）；genMs 生成；askMs 整个模型调用；
+   *   applyMs 执行标签与发送；replyMs 输入到达到第一条回复发出；totalMs 输入到达到这一轮结束。
+   */
+  logTiming(chatId, input, ctx, meta, t) {
+    if (this.cfg.router?.timing === false) return;
+    const end = Date.now();
+    const at = meta.at || t.start;
+    const m = t.io;
+    log('turn-timing', JSON.stringify({
+      chat: chatId, kind: ctx.kind || 'user', n: meta.n || 1, mode: t.failed ? 'failed' : (m.mode || ''),
+      waitMs: t.start - at, firstMs: m.firstMs ?? null, genMs: m.genMs ?? null, askMs: t.askMs, applyMs: Math.max(0, end - t.start - t.askMs),
+      replyMs: t.firstSendAt ? t.firstSendAt - at : null, totalMs: end - at, ctx: m.ctxTokens || null, inChars: input.length, outChars: t.out,
+    }));
+  }
+
+  async runTurn(chatId, input, ctx, t) {
     const tasksById = this.state.data.tasks;
     const threadOf = (taskId) => tasksById[taskId]?.anchor || null;
     const home = ctx.taskId ? threadOf(ctx.taskId) : (ctx.replyTo || null);
     // 用户在主聊天流里说的一句普通的话（不是任务事件，也不在话题里）：这一轮发在主聊天流的第一条消息引用他那条原消息。
     // 只引用一条：同一轮后面的消息（图片、任务起始消息等）紧跟在它后面，再逐条引用就啰嗦了。
-    // 后台查询的结果同样：发起查询的那条用户消息在主聊天流里，就引用它。
-    const quoteTo = (!ctx.kind || ctx.kind === 'lookup') && !ctx.taskId && !home && ctx.msgId ? ctx.msgId : null;
+    // 后台查询、合并的结果同样：发起它的那条用户消息在主聊天流里，就引用它。
+    const quoteTo = (!ctx.kind || isFollowUp(ctx)) && !ctx.taskId && !home && ctx.msgId ? ctx.msgId : null;
     let quoted = false;
     const homeOpts = () => {
       if (!quoteTo || quoted) return { replyTo: home };
       quoted = true;
       return { replyTo: quoteTo, quote: !ctx.userInThread };
     };
+    // 这一轮发出去的每条消息都经过这里：记下第一条发出的时间
+    const send = async (text, opts) => {
+      const id = await this.send(chatId, text, opts);
+      t.firstSendAt ||= Date.now();
+      return id;
+    };
     let raw;
     let memoNote = '';
     // 用户说了话而大总管要看一会儿（读文件、查资料）：先回一句，别让人以为没反应
-    const userTurn = !ctx.kind || ctx.kind === 'notice' || ctx.kind === 'thread';
+    const userTurn = isUserTurn(ctx);
     // 等得久了（默认 15 秒）才给用户那条消息点一个表情表示「在看了」；回复发出后把表情撤掉
     let acked = null;
     const ack = userTurn && ctx.msgId && this.react ? setTimeout(() => {
@@ -339,29 +675,88 @@ export class Router {
       if (acked) acked.then((id) => id && this.unreact?.(ctx.msgId, id)).catch(() => {});
       acked = null;
     };
+    // 输出的去向：
+    //   话题里只放记录，不 @ 人（@ 会让每个话题都冒到用户的会话列表里）；
+    //   需要用户回复或知道的事，发在项目群主聊天流里 @ 他，同时抄一份到话题；用户回复这条通知等于在话题里回复。
+    const consult = this.isConsult(chatId);
+    const ctxTask = ctx.taskId ? tasksById[ctx.taskId] : null;
+    const threadLines = new Map(); // 话题锚点 -> 只进话题的几行
+    const toThread = (anchor, line) => { if (anchor) threadLines.set(anchor, [...(threadLines.get(anchor) || []), line]); };
+    const homeLines = [];
+    const notice = async (task, text) => {
+      // 主聊天流 @ 用户；记下这条通知属于哪个任务，用户回复它时能对上
+      // 咨询群里要拍板的确认 @ 主人，其余 @ 发起这个任务的人
+      const mention = consult && ctx.kind === 'approval' ? this.cfg.feishu.allowedOpenIds[0] : (task.owner || ctx.mention);
+      const id = await send(`【${task.id} ${task.title}】\n${text}`, { mention });
+      if (id) { (this.state.data.notices ||= {})[id] = task.id; this.state.save(); }
+      toThread(task.anchor, text);
+    };
+    // 一条回复按这一轮的去向发出去。now = 流式提前发（一写完就发）；否则攒到轮次结束和别的内容一起发。
+    const deliverReply = async (text, now = false) => {
+      if (!ctxTask) {
+        if (now) await send(text, homeOpts()); else homeLines.push(text);
+      } else if (ctx.kind === 'progress' || ctx.kind === 'thread' || (isFollowUp(ctx) && !ctx.userMsgId && ctx.from !== 'done')) {
+        // 进度、用户就在话题里（含在话题里发起的查询）：只回话题
+        if (now && ctxTask.anchor) await send(text, { replyTo: ctxTask.anchor }); else toThread(ctxTask.anchor, text);
+      } else if (ctx.kind === 'notice' || (isFollowUp(ctx) && ctx.userMsgId)) {
+        // 用户回复了一条通知：回在他那条消息下面，再抄一份到话题
+        const id = await send(text, { replyTo: ctx.userMsgId, quote: !ctx.userInThread });
+        if (id) { (this.state.data.notices ||= {})[id] = ctxTask.id; this.state.save(); }
+        toThread(ctxTask.anchor, text);
+      } else await notice(ctxTask, text); // 任务结束、要用户决定的确认
+    };
+    // 流式：一个 <reply> 写完就立刻发，不等整轮结束；其余标签照旧在轮次结束后执行
+    const streamer = this.cfg.router?.streamReplies !== false ? replyStreamer() : null;
+    const early = []; // 已经提前发出去的回复
+    let chain = Promise.resolve();
+    const onText = streamer ? (delta) => {
+      for (const r of streamer.push(delta)) {
+        // 这一轮要记规则时不提前发：「记为规则」要和回复并成一条
+        if (/<(remember|forget)\b/.test(streamer.text)) continue;
+        early.push(r);
+        chain = chain.then(() => { clearAck(); return deliverReply(r, true); }).catch((e) => log('early reply failed:', e.message));
+      }
+    } : undefined;
     try {
-      raw = await this.ask(chatId, input + this.statusBlock(chatId));
+      raw = await this.ask(chatId, input + this.statusBlock(chatId), { onText, replied: () => early.length > 0, meta: t.io });
     } catch (e) {
+      t.askMs = Date.now() - t.start;
       clearAck();
-      await this.send(chatId, `router 出错：${e.message}`, homeOpts());
-      return;
+      await chain;
+      if (!early.length) {
+        t.failed = true;
+        await send(`router 出错：${e.message}`, homeOpts());
+        return;
+      }
+      // 已经有回复发出去了：不重做这一轮，把写到一半的输出里完整的标签照常执行
+      log(`router failed after ${early.length} reply(ies) were sent, using the partial output: ${e.message}`);
+      raw = streamer.text;
     }
+    t.askMs ||= Date.now() - t.start;
+    t.out = raw.length;
     clearAck();
+    await chain;
+    // 只认顶层的标签：写给子代理的指令（<task>、<lookup> 的正文）里出现的标签字样不是 router 的意图
+    const outer = topLevel(raw);
     // 记忆：只有 owner / 副 owner 说话的那一轮才能记规则
-    if (/<(remember|forget)\b/.test(raw)) {
+    if (/<(remember|forget)\b/.test(outer)) {
       const boss = !ctx.guest && (ctx.owner || ctx.kind === 'thread' || ctx.kind === 'notice') ;
       if (!boss) log('dropped <remember>/<forget> from a non-owner turn');
       else {
-        const note = applyMemory(this.state, raw, { dir: this.state.data.bindings[chatId], by: ctx.senderId });
+        const note = applyMemory(this.state, outer, { dir: this.state.data.bindings[chatId], by: ctx.senderId });
         // 要引用用户消息的一轮：「记为规则」并进那条引用回复里，不另发一条
-        if (note && quoteTo) memoNote = note;
-        else if (note) await this.send(chatId, note).catch(() => {});
+        if (note && quoteTo && !quoted) memoNote = note;
+        else if (note) await send(note).catch(() => {});
       }
     }
+    if (memoNote) homeLines.push(memoNote);
     const parsed = parseRouterOutput(raw);
-    const { reply, tasks, lookups, cancels, decisions, waits } = parsed;
+    const { reply, tasks, lookups, merges, cancels, decisions, waits } = parsed;
+    // 还没发出去的回复（提前发过的不再发第二次）
+    const unsent = [...parsed.replies];
+    for (const r of early) { const i = unsent.indexOf(r); if (i >= 0) unsent.splice(i, 1); }
+    const rest = unsent.join('\n\n');
     let { bind } = parsed;
-    const consult = this.isConsult(chatId);
     if (consult) {
       bind = undefined; // 咨询群不绑定项目
       // 提问人触发的轮次不能做决定：对确认请求的答复、取消任务都丢掉（规则里也写了，这里兜底）
@@ -389,40 +784,22 @@ export class Router {
     }
     // 续接一个任务 = 用户已经对它做了决定
     for (const t of tasks) if (t.resume && tasksById[t.resume]) delete tasksById[t.resume].waiting;
-    // 输出的去向：
-    //   话题里只放记录，不 @ 人（@ 会让每个话题都冒到用户的会话列表里）；
-    //   需要用户回复或知道的事，发在项目群主聊天流里 @ 他，同时抄一份到话题；用户回复这条通知等于在话题里回复。
-    const ctxTask = ctx.taskId ? tasksById[ctx.taskId] : null;
-    const threadLines = new Map(); // 话题锚点 -> 只进话题的几行
-    const toThread = (anchor, line) => { if (anchor) threadLines.set(anchor, [...(threadLines.get(anchor) || []), line]); };
-    const homeLines = memoNote ? [memoNote] : [];
-    const notice = async (task, text) => {
-      // 主聊天流 @ 用户；记下这条通知属于哪个任务，用户回复它时能对上
-      // 咨询群里要拍板的确认 @ 主人，其余 @ 发起这个任务的人
-      const mention = consult && ctx.kind === 'approval' ? this.cfg.feishu.allowedOpenIds[0] : (task.owner || ctx.mention);
-      const id = await this.send(chatId, `【${task.id} ${task.title}】\n${text}`, { mention });
-      if (id) { (this.state.data.notices ||= {})[id] = task.id; this.state.save(); }
-      toThread(task.anchor, text);
-    };
 
-    if (reply) {
-      if (!ctxTask) homeLines.push(reply);
-      else if (ctx.kind === 'progress' || ctx.kind === 'thread' || (ctx.kind === 'lookup' && !ctx.userMsgId && ctx.from !== 'done')) toThread(ctxTask.anchor, reply); // 进度、用户就在话题里（含在话题里发起的查询）：只回话题
-      else if (ctx.kind === 'notice' || (ctx.kind === 'lookup' && ctx.userMsgId)) {
-        // 用户回复了一条通知：回在他那条消息下面，再抄一份到话题
-        const id = await this.send(chatId, reply, { replyTo: ctx.userMsgId, quote: !ctx.userInThread });
-        if (id) { (this.state.data.notices ||= {})[id] = ctxTask.id; this.state.save(); }
-        toThread(ctxTask.anchor, reply);
-      } else await notice(ctxTask, reply); // 任务结束、要用户决定的确认
-    }
+    if (rest) await deliverReply(rest);
     if (bind !== undefined) homeLines.push(this.bind(chatId, bind));
+    // 经过确认处理层之后，到 router 这里的确认请求都是要用户拍板的：放行只在 owner / 副 owner 说话的那一轮里有效
+    const gated = features(this.cfg).autoApprove;
     for (const d of decisions) {
+      if (gated && d.allow && !isBossTurn(ctx)) {
+        log(`dropped <allow req="${d.req}"> from a ${ctx.kind || 'non-owner'} turn: it takes the owner's own answer`);
+        continue;
+      }
       const a = this.workers.decide(d.req, d.allow, d.message, chatId);
       if (!a) continue;
       const t = tasksById[a.taskId];
       if (d.allow) {
         // 用户要求范围内的放行不逐条打扰：记在任务上，任务结束时汇总，/approvals <任务号> 可查明细
-        if (t) { t.approved = [...(t.approved || []), describeApproval(a).slice(0, 300)].slice(-100); this.state.save(); }
+        if (t) { t.approved = [...(t.approved || []), `${gated ? '〔你同意的〕' : ''}${describeApproval(a).slice(0, 300)}`].slice(-200); this.state.save(); }
         if (d.notify && t) await notice(t, `ℹ️ ${d.notify.slice(0, 120)}`);
       } else if (t) {
         toThread(t.anchor, `✗ 已拒绝执行 ${describeApproval(a).slice(0, 200)}`);
@@ -434,34 +811,37 @@ export class Router {
       const line = this.workers.cancel(id, chatId) ? `已取消 ${id}` : `${id} 不在运行，无法取消`;
       if (ctxTask) toThread(threadOf(id) || ctxTask.anchor, line); else homeLines.push(line);
     }
-    if (homeLines.length) await this.send(chatId, homeLines.join('\n\n'), homeOpts());
+    if (homeLines.length) await send(homeLines.join('\n\n'), homeOpts());
     // 发图：<image path="绝对路径"/>。任务相关的发在主聊天流（和通知在一起），其余跟着回复走
-    for (const m of raw.matchAll(/<image\b[^>]*\bpath\s*=\s*"([^"]+)"[^>]*\/?>/g)) {
+    for (const m of outer.matchAll(/<image\b[^>]*\bpath\s*=\s*"([^"]+)"[^>]*\/?>/g)) {
       try {
         if (!this.sendImage) throw new Error('当前通道不支持发图片');
         await this.sendImage(chatId, m[1], ctxTask ? {} : homeOpts());
-      } catch (e) { await this.send(chatId, `图片没发出去（${m[1]}）：${e.message}`, ctxTask ? {} : homeOpts()); }
+        t.firstSendAt ||= Date.now();
+      } catch (e) { await send(`图片没发出去（${m[1]}）：${e.message}`, ctxTask ? {} : homeOpts()); }
     }
-    for (const [anchor, lines] of threadLines) await this.send(chatId, lines.join('\n\n'), { replyTo: anchor });
+    for (const [anchor, lines] of threadLines) await send(lines.join('\n\n'), { replyTo: anchor });
 
     if (ctx.kind === 'digest') {
       if (reply) this.onDigest?.(chatId);
       return; // 概况这一轮不派任务
     }
-    // 后台查询：派出去就不管了，这一轮不等结果。确认请求、进度检查这两种轮次没人在场，不派
+    // 后台查询：派出去就不管了，这一轮不等结果。确认请求、进度检查这类轮次没人在场，不派
     if (lookups.length) {
-      if (['approval', 'progress'].includes(ctx.kind)) log(`dropped ${lookups.length} lookup(s) from a ${ctx.kind} turn`);
+      if (['approval', 'progress', 'alert'].includes(ctx.kind)) log(`dropped ${lookups.length} lookup(s) from a ${ctx.kind} turn`);
       else await this.startLookups(chatId, lookups, ctx, homeOpts);
     }
-    // 查询结果触发的这一轮和任务事件一样不许派任务（prompt 里也写了，这里兜底）：改成问用户
-    if (tasks.length && ctx.kind === 'lookup') {
-      log(`router tried to start ${tasks.length} task(s) from a lookup result; asking the user instead`);
+    // 合并：交给系统脚本在后台做，这一轮不等结果
+    if (merges.length) await this.startMerges(chatId, merges, ctx, homeOpts);
+    // 查询结果、合并结果触发的这一轮和任务事件一样不许派任务（prompt 里也写了，这里兜底）：改成问用户
+    if (tasks.length && isFollowUp(ctx)) {
+      log(`router tried to start ${tasks.length} task(s) from a ${ctx.kind} result; asking the user instead`);
       const what = tasks.map((t) => `「${t.title || t.prompt.slice(0, 40)}」`).join('、');
-      await this.send(chatId, `接下来我想派任务：${what}。要做的话说一声。`, ctxTask ? { replyTo: ctxTask.anchor } : homeOpts());
+      await send(`接下来我想派任务：${what}。要做的话说一声。`, ctxTask ? { replyTo: ctxTask.anchor } : homeOpts());
       return;
     }
     // 任务事件触发的这一轮不许再派任务（prompt 里也写了，这里兜底）：改成问用户
-    if (tasks.length && ['done', 'approval', 'progress'].includes(ctx.kind) && ctxTask) {
+    if (tasks.length && ['done', 'approval', 'progress', 'alert'].includes(ctx.kind) && ctxTask) {
       log(`router tried to start ${tasks.length} task(s) from a ${ctx.kind} event of ${ctxTask.id}; asking the user instead`);
       const what = tasks.map((t) => `「${t.title || t.prompt.slice(0, 40)}」`).join('、');
       await notice(ctxTask, `接下来我想接着做：${what}。要做的话回复这条消息说一声。`);
@@ -469,14 +849,14 @@ export class Router {
       this.state.save();
       return;
     }
-    for (const m of raw.matchAll(/<deputy\s+([^>]*?)\/?>/g)) {
+    for (const m of outer.matchAll(/<deputy\s+([^>]*?)\/?>/g)) {
       const a = Object.fromEntries([...m[1].matchAll(/(\w+)="([^"]*)"/g)].map((x) => [x[1], x[2]]));
       if (!ctx.owner || ctx.kind) log('dropped <deputy> from a non-owner turn');
       else await this.onDeputy?.(chatId, ctx, a.action === 'remove' ? 'remove' : 'add', a.name || '');
     }
     // 解散这个群：只有主人说话的这一轮才算数
-    if (/<disband\s*\/?>/.test(raw)) {
-      if (ctx.guest || (consult && !ctx.owner) || ['done', 'approval', 'progress', 'digest', 'lookup'].includes(ctx.kind)) log('dropped <disband/> from a non-owner turn');
+    if (/<disband\s*\/?>/.test(outer)) {
+      if (ctx.guest || (consult && !ctx.owner) || ['done', 'approval', 'progress', 'digest', 'lookup', 'merge', 'alert'].includes(ctx.kind)) log('dropped <disband/> from a non-owner turn');
       else { await this.onDisband?.(chatId); return; }
     }
     if (!tasks.length) return;
@@ -556,10 +936,7 @@ export class Router {
       await this.send(chatId, `✗ 已经连续追查了 ${max} 次，没有再继续查。需要的话换个问法再说一次。`, tasksAnchor(this.state, ctx) ? { replyTo: tasksAnchor(this.state, ctx) } : homeOpts());
       return;
     }
-    const origin = {
-      taskId: ctx.taskId, replyTo: ctx.replyTo, msgId: ctx.msgId, userInThread: ctx.userInThread, userMsgId: ctx.userMsgId,
-      senderId: ctx.senderId, guest: ctx.guest, mention: ctx.mention, from: ctx.kind === 'lookup' ? ctx.from : (ctx.kind || ''), depth,
-    };
+    const origin = { ...originOf(ctx), depth };
     const excluded = this.isConsult(chatId) ? (this.cfg.consult?.excludeProjects || []).map((n) => path.join(path.resolve(this.cfg.worker.workspaceRoot), n)) : [];
     for (const l of lookups) {
       const id = `Q${this.state.data.lookupSeq = (this.state.data.lookupSeq || 0) + 1}`;
@@ -596,30 +973,148 @@ export class Router {
     return this.lookupEvent(rec, status, result, Math.round(((lookup.endedAt || Date.now()) - lookup.startedAt) / 1000));
   }
 
-  /** 子代理要做没有预先放行的事：交给 router，由它代用户决定或转问用户。 */
-  approvalRequested(task, a) {
-    return this.enqueue(task.chatId, `[任务请求确认 req=${a.req} 任务=${task.id}「${task.title}」]\n${describeApproval(a)}`, { taskId: task.id, kind: 'approval', approvalReq: a.req });
+  /**
+   * <merge task="…" push="true"/>：由系统脚本（不经过模型）在后台把任务分支合并进项目主目录，这一轮不等结果。
+   * 只在 owner / 副 owner 说话的那一轮，或任务结束的那一轮（只能合并刚结束的、状态为 done 的这个任务）里有效。
+   * 结果作为「[合并结果 …]」事件回到队列，回复位置沿用发起那一轮的。记录落盘在 state.data.merges。
+   */
+  async startMerges(chatId, merges, ctx = {}) {
+    if (this.cfg.router?.merge?.enabled === false) { log(`dropped ${merges.length} <merge>: router.merge is disabled`); return; }
+    const okTurn = !this.isConsult(chatId) && (isBossTurn(ctx) || ctx.kind === 'done');
+    const origin = originOf(ctx);
+    if (!okTurn) {
+      log(`dropped ${merges.length} <merge> from a ${ctx.kind || 'non-owner'} turn`);
+      // router 多半已经跟用户说了「开始合并」：告诉它这次没有合并，让它去纠正（合并结果的轮次里不再回事件，免得来回打转）
+      if (ctx.kind !== 'merge') {
+        const m = merges[0];
+        this.mergeEvent({ chatId, task: m.task, title: this.state.data.tasks[m.task]?.title || '', push: false, origin }, '未启动',
+          `没有合并：${this.isConsult(chatId) ? '咨询群里不做合并。' : '这一轮不能发起合并——只有 owner / 副 owner 说话的那一轮，或这个任务结束的那一轮才可以。'}如果刚才说了已经开始合并，向用户更正；需要合并时请 owner 说一声。`);
+      }
+      return;
+    }
+    for (const m of merges) {
+      const t = this.state.data.tasks[m.task];
+      if (ctx.kind === 'done' && (m.task !== ctx.taskId || t?.status !== 'done')) {
+        log(`dropped <merge task="${m.task}"> from the done turn of ${ctx.taskId}: only the task that just finished (status done) can be merged there`);
+        continue;
+      }
+      const id = `M${this.state.data.mergeSeq = (this.state.data.mergeSeq || 0) + 1}`;
+      const rec = { id, chatId, task: m.task, title: t?.title || '', push: Boolean(m.push), origin, at: Date.now() };
+      let why = '';
+      if (!t || t.chatId !== chatId) why = `找不到任务 ${m.task}。`;
+      else if (t.status === 'running') why = `任务 ${m.task} 还在运行，等它结束再合并。`;
+      else if (!t.worktree?.branch) why = `任务 ${m.task} 没有自己的分支（只读任务，或项目不是 git 仓库），没有可合并的东西。`;
+      else if ([...this.merging.values()].some((x) => x.rec.task === m.task) || Object.values(this.state.data.merges || {}).some((x) => x.task === m.task)) {
+        log(`<merge task="${m.task}"> ignored: already merging`);
+        continue;
+      }
+      if (why) { this.mergeEvent(rec, '未启动', `没有合并：${why}`); continue; }
+      Object.assign(rec, { repo: t.worktree.repo, branch: t.worktree.branch, worktree: t.worktreeRemoved ? '' : t.worktree.path });
+      (this.state.data.merges ||= {})[id] = rec;
+      // 正在退出：只记下来，重启后的进程再做
+      if (!this.stopping) this.launchMerge(rec);
+    }
+    this.state.save();
   }
 
-  /** 定期把运行中任务的新动作交给 router，由它决定要不要向用户汇报。 */
-  /** 观察员觉得该说一下整体情况：交给 router 决定发不发、怎么说。 */
+  launchMerge(rec) {
+    const mc = this.cfg.router?.merge || {};
+    rec.started = Date.now();
+    this.state.save();
+    log(`merge ${rec.id} started: ${rec.branch} -> ${rec.repo}${rec.push ? ' (push)' : ''}`);
+    const done = Promise.resolve()
+      .then(() => this.mergeBranch({
+        repo: rec.repo, branch: rec.branch, push: rec.push, worktree: rec.worktree || '',
+        verify: (mc.verify || {})[rec.repo] || '', verifyTimeoutSec: mc.verifyTimeoutSec || 900, pushTimeoutSec: mc.pushTimeoutSec || 120, log,
+      }))
+      .catch((e) => ({ status: 'failed', pushed: false, text: `合并出错：${e.message}` }))
+      .then((r) => {
+        this.merging.delete(rec.id);
+        delete (this.state.data.merges || {})[rec.id];
+        const t = this.state.data.tasks[rec.task];
+        if (t && (r.status === 'merged' || r.status === 'already')) t.merged = { at: Date.now(), into: r.target || '', pushed: Boolean(r.pushed) };
+        this.state.save();
+        log(`merge ${rec.id} ${r.status}${r.pushed ? ' pushed' : ''} (${Math.round((Date.now() - rec.started) / 1000)}s)`);
+        return this.mergeEvent(rec, r.status, r.text, r.pushed);
+      });
+    this.merging.set(rec.id, { rec, done });
+    return done;
+  }
+
+  /** 把合并的结局作为一条事件交回 router，回复发回发起合并的位置。 */
+  mergeEvent(rec, status, body, pushed) {
+    const input = `[合并结果 任务=${rec.task}${rec.title ? `「${rec.title}」` : ''} 状态=${status}${rec.push ? ` 要求推送=是 已推送=${pushed ? '是' : '否'}` : ''}]\n${body || '（没有输出）'}`;
+    return this.enqueue(rec.chatId, input, { ...rec.origin, kind: 'merge' }).catch((e) => log('merge event error', e));
+  }
+
+  /**
+   * 子代理要做一件需要用户拍板的事（确认处理层已经判过：不可逆或对外的操作，或系统判断不了的）：交给 router 去问用户。
+   * 关掉确认处理层（worker.approval.auto = false）时，所有确认请求都走这里，由 router 代用户决定或转问用户。
+   */
+  approvalRequested(task, a) {
+    const why = a.why ? `\n（系统上报的原因：${a.why}）` : '';
+    return this.enqueue(task.chatId, `[任务请求确认 req=${a.req} 任务=${task.id}「${task.title}」]\n${describeApproval(a)}${why}`, { taskId: task.id, kind: 'approval', approvalReq: a.req });
+  }
+
+  /** 确认处理层放行并告知：系统直接在任务话题里说一句，不进队列。 */
+  approvalNotified(task, note) {
+    if (!task.anchor) return;
+    return Promise.resolve(this.send(task.chatId, `ℹ️ ${String(note).slice(0, 120)}`, { replyTo: task.anchor })).catch((e) => log('approval notify failed:', e.message));
+  }
+
+  /** 观察员觉得该说一下整体情况：交给 router 决定发不发、怎么说（worker.digestDirect = false 时的旧做法）。 */
   digestCheck(chatId, facts, hint) {
     return this.enqueue(chatId, `[概况检查] 观察员的看法：${hint || '（没有说明）'}\n\n【当前情况】\n${facts}`, { kind: 'digest' });
   }
 
-  progress(task, { entries, idleMin, stepCount }) {
+  /**
+   * 进度检查：定期看一眼运行中任务的新动作，值得说才向用户汇报。
+   * 缺省由小模型在队列外判断，值得说就直接发到任务话题（不 @ 人）；发现任务明显跑偏或卡住才入队一条事件让 router 去问用户。
+   * worker.progressDirect = false 时退回旧做法：整条交给 router 判断。
+   */
+  progress(task, info) {
     if (this.stopping) return;
+    if (features(this.cfg).progressDirect) return this.progressDirect(task, info).catch((e) => log(`progress check of ${task.id} failed:`, e.message));
+    const { entries, idleMin, stepCount } = info;
     const min = Math.round((Date.now() - task.startedAt) / 60_000);
     const body = entries.length ? entries.join('\n') : `（没有新动作，已经 ${idleMin} 分钟没有动静）`;
     return this.enqueue(task.chatId, `[进度检查 任务=${task.id}「${task.title}」 已运行 ${min} 分钟，共 ${stepCount} 步。下面是上次检查之后子代理做的事和说的话]\n${body}`, { taskId: task.id, kind: 'progress' });
+  }
+
+  async progressDirect(task, info) {
+    const out = await this.runSmall(PROGRESS_PROMPT, progressInput(task, info), { model: this.cfg.worker.progressModel || 'haiku', timeoutSec: 60 });
+    const v = parseProgress(out);
+    if (task.status !== 'running' || this.stopping) return; // 判断期间任务结束了：结果马上由 router 转述，不用再说进度
+    log(`progress ${task.id}: ${v.verdict}`);
+    if (v.verdict === 'say' && task.anchor) {
+      await this.send(task.chatId, v.text, { replyTo: task.anchor });
+      task.progressSaid = [...(task.progressSaid || []), v.text.slice(0, 200)].slice(-3);
+      this.state.save();
+    } else if (v.verdict === 'alert') {
+      // 同一个任务十分钟内只提醒一次，免得卡住的任务每次检查都把 router 叫起来
+      if (Date.now() - (task.alertedAt || 0) < 10 * 60_000) return;
+      task.alertedAt = Date.now();
+      this.state.save();
+      const min = Math.round((Date.now() - task.startedAt) / 60_000);
+      const recent = info.entries.slice(-12).join('\n') || `（没有新动作，已经 ${info.idleMin} 分钟没有动静）`;
+      await this.enqueue(task.chatId, `[任务可能有问题 任务=${task.id}「${task.title}」 已运行 ${min} 分钟，共 ${info.stepCount} 步]\n观察员的看法：${v.text}\n\n它最近的动作：\n${recent}`, { taskId: task.id, kind: 'alert' });
+    }
   }
 
   /** 任务结束后把结果交回 router，由它转述给用户。 */
   taskDone(task, result) {
     const sec = Math.round((task.endedAt - task.startedAt) / 1000);
     this.pin(task.chatId, task.anchor, false);
-    const n = task.approved?.length || 0;
-    const approved = n ? `\n[期间你代用户允许了 ${n} 项操作。转述时用一句话提到，并告诉用户发 /approvals ${task.id} 可以看明细]` : '';
+    const list = task.approved || [];
+    const n = list.length;
+    let approved = '';
+    if (n && features(this.cfg).autoApprove) {
+      // 规则放行的都是常规操作，不用跟用户提；小模型放行、用户同意过的才值得提一句
+      const byRule = list.filter((x) => x.startsWith('〔规则放行〕')).length;
+      const byModel = list.filter((x) => x.startsWith('〔小模型放行〕')).length;
+      const byUser = n - byRule - byModel;
+      if (byModel + byUser) approved = `\n[期间系统按规则自动放行了 ${byRule} 项常规操作，小模型判断后放行了 ${byModel} 项，用户同意了 ${byUser} 项。转述时用一句话提到后两类，并告诉用户发 /approvals ${task.id} 可以看明细]`;
+    } else if (n) approved = `\n[期间你代用户允许了 ${n} 项操作。转述时用一句话提到，并告诉用户发 /approvals ${task.id} 可以看明细]`;
     const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}${approved}`;
     return this.enqueue(task.chatId, input, { taskId: task.id, kind: 'done' });
   }
