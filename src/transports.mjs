@@ -102,7 +102,15 @@ export async function feishuTransport(cfg) {
           data: { name, user_id_list: [userOpenId], chat_mode: 'group', chat_type: 'private' },
         });
       } catch (e) {
-        throw new Error(e?.response?.data?.msg || e.message);
+        const d = e?.response?.data || {};
+        const err = new Error(d.msg || e.message);
+        if (d.code === 99991672 || /scopes? is required/i.test(d.msg || '')) {
+          // 缺权限：给出能直接开通的后台链接
+          const host = cfg.feishu.domain === 'lark' ? 'open.larksuite.com' : 'open.feishu.cn';
+          err.permissionUrl = d.helps?.[0]?.url || d.error?.helps?.[0]?.url
+            || `https://${host}/app/${appId}/auth?q=im:chat&op_from=openapi&token_type=tenant`;
+        }
+        throw err;
       }
       if (!res?.data?.chat_id) throw new Error(res?.msg || '飞书没有返回群号');
       return res.data.chat_id;

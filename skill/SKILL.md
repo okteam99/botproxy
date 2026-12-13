@@ -36,13 +36,29 @@ botproxy 是一个本机常驻进程：飞书长连接收消息 → router（无
 0. **先问用户用的是飞书还是 Lark**（国内版是飞书，国际版是 Lark，两者的应用和账号不通用）。用 Lark 时在 `init` 之后把配置里的 `feishu.domain` 改成 `"lark"`；下面的步骤两边相同，只是网址不同、界面是英文。
 1. **建应用**：打开开发者后台——飞书 https://open.feishu.cn/app ，Lark https://open.larksuite.com/app ——点「创建企业自建应用」（Create Custom App），名称随意（比如「我的 Claude」）。
 2. **开机器人**：进入应用 →「添加应用能力」→ 添加「机器人」。
-3. **开权限**：「权限管理」里搜索并开通三项：`im:message`、`im:message:send_as_bot`、`im:chat`。
+3. **开权限**：「权限管理」（Permissions & Scopes）里开通下面五项，缺任何一项都会有功能用不了。页面上有「批量导入」（Batch import）时，把这段 JSON 贴进去一次开完；没有就逐个搜索开通。
+
+   ```json
+   {"scopes":{"tenant":["im:message","im:message:send_as_bot","im:message.p2p_msg:readonly","im:message.group_at_msg:readonly","im:chat"],"user":[]}}
+   ```
+
+   | 权限 | 没有它会怎样 |
+   |---|---|
+   | `im:message` | 收发消息的基础权限 |
+   | `im:message:send_as_bot` | bot 发不出消息 |
+   | `im:message.p2p_msg:readonly` | 收不到私聊消息 |
+   | `im:message.group_at_msg:readonly` | 收不到群里 @ bot 的消息 |
+   | `im:chat` | 不能自动建项目群（bot 会回「Access denied … im:chat」） |
+
+   🔴 权限是随版本生效的：之后任何时候补开权限，都要再「创建版本 → 发布」一次，否则不生效。
 4. **拿凭据**：「凭证与基础信息」页有 App ID 和 App Secret。运行 `init`，请用户自己把这两项填进 `~/.config/botproxy/config.json` 的 `feishu.appId` / `feishu.appSecret`，填好告诉你。不要让用户把 Secret 贴进对话；如果已经贴了，由你写进配置文件，不要回显。
 5. **启动**：运行 `start`。这一步要先于下一步：飞书保存「长连接」方式时要求应用已经有在线的连接。
 6. **订阅事件**：「事件与回调」→ 订阅方式选「使用长连接接收事件」→ 添加事件 `im.message.receive_v1`（接收消息）。
 7. **发布**：「版本管理与发布」→ 创建版本 → 发布。企业有审核的话等管理员通过。
 8. **登记本人**：请用户在飞书里搜到这个 bot，随便发一条消息。bot 会回复他的 open_id（`ou_` 开头）。请用户把它发给你，你写进配置的 `feishu.allowedOpenIds`，然后 `restart`。在这之前 bot 不执行任何东西。
 9. **完成**：告诉用户现在私聊 bot，说想处理哪个项目（本机目录或 GitHub 地址），bot 会建好项目群并发群名片，之后在群里说要做什么。
+
+bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步补开那一项，再发布一个新版本，不需要重启 botproxy。
 
 哪一步之后收不到消息或没有回复：运行 `logs 60` 看原因，对照上面的步骤检查（最常见的是没发布版本、没订阅事件、权限没开）。
 

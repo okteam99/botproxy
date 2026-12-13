@@ -161,6 +161,9 @@ export class Lobby {
       groupId = await this.transport.createGroup({ name, userOpenId: senderId });
     } catch (e) {
       log('createGroup failed:', e.message);
+      if (e.permissionUrl) {
+        return `项目目录已就绪：${project}\n只差一步：应用还没有「建群」权限（im:chat）。\n1. 打开 ${e.permissionUrl} 开通它\n2. 到「版本管理与发布」创建并发布一个新版本（不发布不生效）\n3. 回来再把项目名发我一次，我就建群\n\n不想开这个权限也行：手动建一个群把我拉进去，在群里发 /bind ${project}`;
+      }
       return `项目目录已就绪：${project}\n但我没能自动建群（${e.message}）。请手动建一个群把我拉进去，在群里发：/bind ${project}`;
     }
     this.state.data.bindings[groupId] = project;
