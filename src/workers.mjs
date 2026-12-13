@@ -54,6 +54,15 @@ export function askRules(bin, timeoutMs, configFile = paths.config) {
 
 /** 后台查询（lookup）的缺省配置，可在配置文件的 worker.lookup 里改。 */
 export const LOOKUP_DEFAULTS = { timeoutSec: 300, maxConcurrent: 4, maxChain: 3, model: '' };
+/** 后台动手小兵（run）的缺省配置，可在配置文件的 worker.run 里改。 */
+export const RUN_DEFAULTS = { timeoutSec: 900, maxConcurrent: 4, model: '' };
+const RUN_NOTE = '\n\n[执行说明] 你是大总管派出的动手小兵：权限是完整的，可以读写文件、执行任何命令，直接在当前目录里干活（不是 worktree，改动立刻生效）。'
+  + '只做指令里写的事，做完就停，不顺手扩大范围；成块的代码开发不属于这里。'
+  + '指令里没有写明、但不可逆或对外可见的事（删除无法恢复的数据、git push、发布或部署、花钱、对外发消息、改线上或生产配置、读真正的密钥文件）不要做：停下来，在结果里说明想做什么、为什么，等确认后会再派。'
+  + `你是 botproxy 守护进程的子进程，直接停止或重启它会把你自己一起杀掉、结果也报不回去。指令要求重启 bot 时这样做：先用 \`node ${BIN} status\` 确认没有任务在跑（有就不重启，照实汇报），`
+  + `然后执行 \`setsid nohup sh -c 'sleep 15; node ${BIN} restart' >/dev/null 2>&1 &\` 安排一个脱离你的延时重启，接着立刻结束并汇报「已安排约 15 秒后重启」；不要等它、不要自己直接执行 restart 或 stop。`
+  + '需要并行或分工时可以用自己的 subagent（Agent 工具）。项目根目录如果有 CLAUDE.md / AGENTS.md，按里面的约定做。'
+  + '做完汇报：做了什么、结果如何、怎么验证的；没做成或只做了一半的照实说。';
 
 // 附加给 claude 任务的分工说明。worker.tokenTips 打开时用省 token 的写法：子代理用独立上下文和便宜模型、看文件和输出只取需要的部分
 const SPLIT_LEGACY = '\n\n[分工说明] 在这一个任务里把事情做完，不要建议另开任务。需要并行或分工时用你自己的 subagent（Agent 工具），并按活的难度给 subagent 选模型以节省成本：'
@@ -309,7 +318,6 @@ export class Workers {
       if (!prev || prev.chatId !== chatId) throw new Error(`找不到可续接的任务 ${resume}`);
       if (prev.status === 'running') throw new Error(`任务 ${resume} 还在运行`);
       if (prev.status === 'queued') throw new Error(`任务 ${resume} 还在排队，还没开始`);
-      if (!prev.sessionId) throw new Error(`任务 ${resume} 没有可续接的会话`);
     }
     const eng = prev ? prev.engine : (engine || this.cfg.defaultEngine);
     if (eng !== 'claude' && eng !== 'codex') throw new Error(`不支持的引擎：${eng}`);
@@ -344,7 +352,8 @@ export class Workers {
     // 续接前看旧会话：太大、空闲太久，或会话前缀（模型、启动参数）变了且旧会话不小，就不接，开新会话并在指令前面带上交接内容
     const argModel = stripModelArg(this.cfg.claudeArgs).model;
     const resumeFp = prev && eng === 'claude' ? this.prefixFp(chooseModel({ model, mode: taskMode, prev, fresh: false, models: this.cfg.models, argModel }), taskMode) : '';
-    const freshReason = prev && eng === 'claude' ? this.resumeCheck(prev, Date.now(), resumeFp) : '';
+    // 上一次没留下会话（刚起来就中断、被重启打断）：不算失败，开新会话带上交接内容接着做
+    const freshReason = prev && !prev.sessionId ? '上一次没有留下可续接的会话' : prev && eng === 'claude' ? this.resumeCheck(prev, Date.now(), resumeFp) : '';
     if (freshReason && prev.prefixFp && resumeFp && prev.prefixFp !== resumeFp) log(`task ${prev.id} session prefix changed (${prev.prefixFp} -> ${resumeFp}), old session ~${prev.contextTokens || 0} tokens`);
     if (freshReason) prompt = this.carryOver(prev, { dir, worktree }) + prompt;
     const newSession = !prev || !!freshReason;
@@ -394,7 +403,7 @@ export class Workers {
     } else {
       cmd = 'codex';
       const codexArgs = taskMode === 'read' ? ['--sandbox', 'read-only'] : this.cfg.codexArgs;
-      args = prev
+      args = prev && !freshReason
         ? ['exec', 'resume', prev.sessionId, '--skip-git-repo-check', '-o', outFile, ...codexArgs, '-']
         : ['exec', '--skip-git-repo-check', '--json', '-o', outFile, ...codexArgs, '-'];
     }
@@ -663,6 +672,15 @@ export class Workers {
   }
 
   get lookupCfg() { return { ...LOOKUP_DEFAULTS, ...(this.cfg.lookup || {}) }; }
+  get runCfg() { return { ...RUN_DEFAULTS, ...(this.cfg.run || {}) }; }
+
+  /** 动手小兵的启动参数：和改代码的任务一样整个放行（root 不能用 bypassPermissions）；resume = 接着之前那次的会话。 */
+  runArgs(resume) {
+    const args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits',
+      '--allowedTools', OPEN_TOOLS.join(','), '--add-dir', path.join(HOME, 'files')];
+    if (resume) args.push('--resume', resume);
+    return args;
+  }
 
   lookupsRunning(chatId) {
     return [...this.lookups.values()].filter((l) => !chatId || l.chatId === chatId);
@@ -672,19 +690,22 @@ export class Workers {
    * 后台查询小兵：一个只读的 `claude -p`，在原目录里跑，不建 worktree、不进任务记录。
    * 结束（完成 / 失败 / 超时）时调用 onLookupDone(lookup, { status, result })。参数不合法或超过并发上限时抛错。
    */
-  startLookup({ id, chatId, prompt, cwd }) {
-    const lc = this.lookupCfg;
+  startLookup({ id, chatId, prompt, cwd, kind, resume, model }) {
+    const isRun = kind === 'run';
+    const what = isRun ? '执行' : '查询';
+    const lc = isRun ? this.runCfg : this.lookupCfg;
     if (this.stopped) throw new Error('bot 正在退出');
-    if (this.lookups.size >= lc.maxConcurrent) throw new Error(`同时运行的查询已达上限 ${lc.maxConcurrent}，等前面的查完再派`);
+    const same = [...this.lookups.values()].filter((l) => (l.kind === 'run') === isRun).length;
+    if (same >= lc.maxConcurrent) throw new Error(`同时运行的${what}已达上限 ${lc.maxConcurrent}，等前面的${isRun ? '做完' : '查完'}再派`);
     const dir = this.resolveCwd(cwd);
-    const lookup = { id, chatId, prompt, cwd: dir, startedAt: Date.now(), steps: [], stepCount: 0 };
-    const input = prompt
+    const lookup = { id, chatId, prompt, cwd: dir, kind: isRun ? 'run' : 'lookup', startedAt: Date.now(), steps: [], stepCount: 0 };
+    const input = isRun ? prompt + RUN_NOTE + rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || dir) : prompt
       + '\n\n[查询说明] 这是一次只读查询：可以读文件、搜索、上网查资料、执行查看类命令；不能修改任何文件，也不要跑测试、构建或安装依赖。'
       + '会改东西的命令系统会直接拒绝，不要换写法绕过去；也不要读密钥文件（.env、私钥、bot 的 config.json 这类），需要它们才能回答时在结论里照实说。'
       + '项目根目录如果有 CLAUDE.md / AGENTS.md，需要了解项目约定时自己去读。查完直接给出结论和依据（文件路径、行号、链接），没查到的地方照实说。'
       + rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || dir);
-    const args = this.lookupArgs();
-    if (lc.model) args.push('--model', lc.model);
+    const args = isRun ? this.runArgs(resume) : this.lookupArgs();
+    if ((isRun && model) || lc.model) args.push('--model', (isRun && model) || lc.model);
     const child = spawn('claude', args, { cwd: dir, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: this.lookupEnv() });
     this.lookups.set(id, lookup);
     this.procs.set(id, child);
@@ -718,22 +739,23 @@ export class Workers {
       if (this.stopped) return;
       reader.flush();
       lookup.endedAt = Date.now();
+      lookup.sessionId = final?.session_id || '';
       let result = final?.result || '';
       const okay = !timedOut && !err && code === 0 && final && !final.is_error;
       const status = timedOut ? 'timeout' : okay ? 'done' : 'failed';
       if (status === 'timeout') {
-        result = `查询超过 ${lc.timeoutSec} 秒被中止，没有拿到结论。已执行 ${lookup.stepCount} 步${lookup.steps.length ? `，最后几步：${lookup.steps.join(' → ')}` : ''}。`;
+        result = `${what}超过 ${lc.timeoutSec} 秒被中止，${isRun ? '可能只做了一半，现场是什么状态需要先查清楚' : '没有拿到结论'}。已执行 ${lookup.stepCount} 步${lookup.steps.length ? `，最后几步：${lookup.steps.join(' → ')}` : ''}。`;
       } else if (status === 'failed' && !result) {
         result = (err ? String(err.message || err) : stderr.trim()) || `claude 退出码 ${code}，没有输出`;
       }
       const max = this.cfg.resultMaxChars || 6000;
       if (result.length > max) result = result.slice(0, max) + `\n…（已截断，共 ${result.length} 字）`;
-      log(`lookup ${id} ${status} (${Math.round((lookup.endedAt - lookup.startedAt) / 1000)}s)`);
+      log(`${lookup.kind} ${id} ${status} (${Math.round((lookup.endedAt - lookup.startedAt) / 1000)}s)`);
       this.onLookupDone(lookup, { status, result });
     };
     child.on('error', (e) => finish(1, e));
     child.on('close', (code) => finish(code ?? 1));
-    log(`lookup ${id} started cwd=${dir}`);
+    log(`${lookup.kind} ${id} started cwd=${dir}${resume ? ' (resumed)' : ''}`);
     return lookup;
   }
 

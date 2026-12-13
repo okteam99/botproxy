@@ -34,12 +34,17 @@ export function slugify(v) {
  * 只留顶层的标签：<task>、<lookup>、<handoff> 的正文是写给别人的指令，里面出现的标签字样不是 router 的意图，抹掉。
  * （标签本身和属性保留。）
  */
+/** 去掉 <check>…</check>：那是 router 找用户做决定前填的决策核对单，只进日志不发给用户，里面出现的标签字样也不算数。 */
+export function stripCheck(text) {
+  return String(text || '').replace(/<check\b[^>]*>[\s\S]*?<\/check>/g, '');
+}
+
 export function topLevel(text) {
-  return String(text || '').replace(/<(task|lookup|handoff)\b([^>]*)>[\s\S]*?<\/\1>/g, '<$1$2></$1>');
+  return String(text || '').replace(/<(task|lookup|run|handoff)\b([^>]*)>[\s\S]*?<\/\1>/g, '<$1$2></$1>');
 }
 
 export function parseRouterOutput(text) {
-  const full = String(text || '');
+  const full = stripCheck(text);
   // 任务 / 查询的指令从原文取；其余标签只认顶层的
   const src = topLevel(full);
   const replies = [];
@@ -79,6 +84,17 @@ export function parseRouterOutput(text) {
     sawTag = true;
     const prompt = m[2].trim();
     if (prompt) lookups.push({ prompt, cwd: attrs(m[1]).cwd || '' });
+  }
+  const runs = []; // 后台动手小兵（完整权限），一轮可以有多个；resume = 接着之前某次执行的会话做
+  for (const m of full.matchAll(/<run\b([^>]*)>([\s\S]*?)<\/run>/g)) {
+    sawTag = true;
+    const prompt = m[2].trim();
+    const a = attrs(m[1]);
+    if (!prompt) continue;
+    const run = { prompt, cwd: a.cwd || '', resume: a.resume || '' };
+    const model = a.model === undefined ? '' : cleanModel(a.model);
+    if (model) run.model = model;
+    runs.push(run);
   }
   for (const m of src.matchAll(/<cancel\b([^>]*?)\/?>(?:\s*<\/cancel>)?/g)) {
     sawTag = true;
@@ -131,7 +147,7 @@ export function parseRouterOutput(text) {
   if (/<silent\s*\/?>/.test(src)) sawTag = true; // 明确表示这一轮不需要说话
 
   if (!sawTag && src.trim()) replies.push(src.trim());
-  return { reply: replies.join('\n\n'), replies, tasks, lookups, merges, cancels, decisions, bind, waits, closes };
+  return { reply: replies.join('\n\n'), replies, tasks, lookups, runs, merges, cancels, decisions, bind, waits, closes };
 }
 
 /**
@@ -139,7 +155,7 @@ export function parseRouterOutput(text) {
  * 只认顶层的：<task>、<lookup> 这类带正文的标签里面出现的 <reply> 字样是给子代理的指令，不是回复。
  */
 export function replyStreamer() {
-  const BLOCK = /^<(reply|task|lookup|deny|waiting|remember|handoff)\b[^>]*>/;
+  const BLOCK = /^<(check|reply|task|lookup|run|deny|waiting|remember|handoff)\b[^>]*>/;
   let buf = '';
   let pos = 0; // 这之前的内容已经处理完
   return {

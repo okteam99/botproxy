@@ -554,7 +554,7 @@ test('<merge>：这一轮立刻结束，后台合并，结果作为事件回来�
   await router.drain();
   assert.match(asked[2], /^\[合并结果 任务=t1「修登录」 状态=merged 要求推送=是 已推送=是\]\n已把分支 botproxy\/t1 合并进 main/);
   assert.deepEqual(sent[2], { text: '合并并推送好了', replyTo: 'u1', quote: true });
-  assert.match(sent[3].text, /^接下来我想派任务：「多余」/); // 合并结果这一轮不许派任务
+  assert.match(sent[3].text, /^▶ x 多余/); // owner 交代的合并，结果这一轮接着派什么由 router 判断
   assert.equal(seen.length, 1); // 也不许再合并
   assert.deepEqual(state.data.merges, {});
   assert.equal(state.data.tasks.t1.merged.pushed, true);

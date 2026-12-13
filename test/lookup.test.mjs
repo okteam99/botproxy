@@ -155,17 +155,17 @@ test('cwd 不合法（未启动）同样有事件', async () => {
   assert.match(asked[1], /状态=未启动[^\n]*\n没有启动：工作目录必须在/);
 });
 
-test('查询结果的这一轮：可以再派 lookup，不许派 task；连续追查有上限', async () => {
+test('提问人起头的查询，结果的这一轮：可以再派 lookup，不许派 task；连续追查有上限', async () => {
   const again = '<reply>再查一下</reply><lookup>追查</lookup><task slug="fix-it" mode="write" title="修掉">改</task>';
   const { router, sent, started, finish } = setup(['<lookup>查</lookup>', again, '<lookup>追查2</lookup>', '<lookup>追查3</lookup>'], { maxChain: 1 });
-  await router.enqueue('c1', '[用户消息]\n查', { msgId: 'u1', senderId: 'owner', owner: true });
+  await router.enqueue('c1', '[提问人 小王说]\n查', { msgId: 'u1', senderId: 'g1', guest: true });
   await finish('Q1');
   assert.deepEqual(started.map((l) => l.id), ['Q1', 'Q2']); // 追查派出去了
   assert.deepEqual(sent[0], { text: '再查一下', replyTo: 'u1', quote: true });
   assert.match(sent[1].text, /^接下来我想派任务：「修掉」/); // 任务没派（workers.start 会抛错），改成问用户
   await finish('Q2'); // 第 2 次追查超过上限 1：不派，直接告诉用户
   assert.equal(started.length, 2);
-  assert.match(sent[2].text, /^✗ 已经连续追查了 1 次/);
+  assert.match(sent[2].text, /^✗ 已经连续接着查 \/ 做了 1 次/);
   assert.equal(sent[2].replyTo, 'u1');
 });
 
@@ -285,4 +285,90 @@ test('小兵：并发上限、cwd 限制；查询小兵请求确认一律拒绝�
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(done.length, 0);
   assert.equal(pids.length, 2);
+});
+
+// ---------- 动手小兵（<run>） ----------
+test('解析 <run>：cwd / resume / model 可选；正文里的标签字样不算', () => {
+  const r = parseRouterOutput('<reply>我去处理</reply><run cwd="/workspace/a">清理 /tmp/x\n<reply>不是回复</reply></run><run resume="R3" model="sonnet">接着做</run><run> </run>');
+  assert.equal(r.reply, '我去处理');
+  assert.deepEqual(r.runs, [{ prompt: '清理 /tmp/x\n<reply>不是回复</reply>', cwd: '/workspace/a', resume: '' }, { prompt: '接着做', cwd: '', resume: 'R3', model: 'sonnet' }]);
+  assert.deepEqual(r.lookups, []);
+});
+
+test('派 run：owner 说话的一轮才派，编号 R 开头，结果以「执行结果」回来；会话号留着能 resume', async () => {
+  const { router, state, sent, asked, started, finish, workers } = setup(['<reply>我去处理</reply><run>清理临时目录</run>', '<reply>清完了</reply>', '<reply>接着弄</reply><run resume="R1">再删一个</run><run resume="R9">没有这次</run>', '<reply>没找到</reply>']);
+  await router.enqueue('c1', '[用户消息]\n清一下', { msgId: 'u1', senderId: 'owner', owner: true });
+  assert.deepEqual({ id: started[0].id, kind: started[0].kind, cwd: started[0].cwd }, { id: 'R1', kind: 'run', cwd: path.join(root, 'proj') });
+  assert.equal(state.data.lookups.R1.kind, 'run');
+  const lk = [...workers.lookupsRunning('c1')][0];
+  await router.lookupDone({ ...lk, sessionId: 'sess-1', endedAt: lk.startedAt + 42_000 }, { status: 'done', result: '删了 3 个目录' });
+  assert.match(asked[1], /^\[执行结果 id=R1 状态=done 用时=42s 指令=「清理临时目录」\]\n删了 3 个目录/);
+  assert.deepEqual(sent[1], { text: '清完了', replyTo: 'u1', quote: true });
+  assert.equal(state.data.runSessions.R1.sid, 'sess-1');
+  // 接着做：带上那次的会话号和目录；找不到的那次回「未启动」事件
+  await router.enqueue('c1', '[用户消息]\n再删一个', { msgId: 'u2', senderId: 'owner', owner: true });
+  assert.deepEqual({ id: started[1].id, resume: started[1].resume, cwd: started[1].cwd }, { id: 'R2', resume: 'sess-1', cwd: path.join(root, 'proj') });
+  assert.equal(started.length, 2);
+  await router.drain();
+  assert.match(asked[3], /^\[执行结果 id=R3 状态=未启动[\s\S]*找不到可以接着做的执行 R9/);
+});
+
+test('run 只认 owner / 副 owner 交代的事：提问人丢弃；owner 交代的事，查询结果回来的那一轮可以接着派 run 和 task', async () => {
+  const a = setup(['<reply>好</reply><run>删库</run>']);
+  await a.router.enqueue('c1', '[提问人 小王说]\n帮我删一下', { msgId: 'u1', senderId: 'g1', guest: true });
+  assert.equal(a.started.length, 0);
+  assert.deepEqual(a.sent.map((s) => s.text), ['好']);
+  const b = setup(['<reply>查一下</reply><lookup>查</lookup>', '<reply>查到了，我去改配置</reply><run>改配置</run>']);
+  await b.router.enqueue('c1', '[用户消息]\n看看为什么挂了，修好', { msgId: 'u1', senderId: 'owner', owner: true });
+  await b.finish('Q1');
+  assert.deepEqual(b.started.map((l) => [l.id, l.kind || 'lookup']), [['Q1', 'lookup'], ['R2', 'run']]);
+  assert.deepEqual(b.sent.map((x) => x.text), ['查一下', '查到了，我去改配置']);
+  // 提问人起头的查询，结果回来想动手：不派
+  const c = setup(['<reply>查一下</reply><lookup>查</lookup>', '<reply>查到了</reply><run>改配置</run>']);
+  await c.router.enqueue('c1', '[提问人 小王说]\n看看', { msgId: 'u1', senderId: 'g1', guest: true });
+  await c.finish('Q1');
+  assert.equal(c.started.length, 1);
+});
+
+test('重启：被打断的 run 不重做，告诉 router 可能只做了一半', async () => {
+  const { router, state, asked, started } = setup(['<reply>知道了</reply>']);
+  state.data.lookups.R5 = { id: 'R5', kind: 'run', chatId: 'c1', prompt: '装依赖', cwd: root, origin: { msgId: 'u1' }, at: 1 };
+  await router.recover();
+  await router.drain();
+  assert.equal(started.length, 0);
+  assert.match(asked[0], /^\[执行结果 id=R5 状态=中断[\s\S]*可能只做了一半/);
+  assert.deepEqual(state.data.lookups, {});
+});
+
+test('动手小兵：整个放行的参数、能 resume、指定模型；并发和查询分开算', async () => {
+  const { w, next } = realWorkers({ maxConcurrent: 1 });
+  w.startLookup({ id: 'Q1', chatId: 'c1', prompt: 'HANG', cwd: root });
+  const lk = w.startLookup({ id: 'R1', chatId: 'c1', kind: 'run', prompt: '建个目录', cwd: path.join(root, 'proj'), resume: 'sess-9', model: 'sonnet' });
+  assert.equal(lk.kind, 'run');
+  const [r] = await next();
+  assert.deepEqual(r, { id: 'R1', status: 'done', result: '答案：建个目录' });
+  assert.equal(lk.sessionId, 's1');
+  w.killAll(); // 那个还挂着的查询
+  // 两个进程写日志的先后不定：按指令找到动手小兵的那一行
+  const { args, input } = fs.readFileSync(argLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.input.startsWith('建个目录')).pop();
+  assert.equal(args[args.indexOf('--permission-mode') + 1], 'acceptEdits');
+  assert.match(args[args.indexOf('--allowedTools') + 1], /^Bash,Read,Edit,Write/);
+  assert.equal(args[args.indexOf('--resume') + 1], 'sess-9');
+  assert.equal(args[args.indexOf('--model') + 1], 'sonnet');
+  assert.ok(!args.includes('--tools') && !args.includes('--setting-sources'));
+  assert.match(input, /\[执行说明\] 你是大总管派出的动手小兵/);
+  assert.doesNotMatch(input, /只读查询/);
+});
+
+test('续接的任务上一次没留下会话：不算失败，开新会话带上交接内容接着做', async () => {
+  const prev = { id: 'old', slug: 'old', chatId: 'c1', status: 'lost', engine: 'claude', mode: 'read', project: root, cwd: root, title: '删备份分支', ask: '删掉备份分支' };
+  const state = { data: { tasks: { old: prev }, bindings: {}, seq: 0 }, save() {} };
+  let ended = () => {};
+  const w = new Workers({ worker: { workspaceRoot: root, defaultCwd: root, approvalTimeoutMin: 1, timeoutMin: 5, resultMaxChars: 6000, maxConcurrent: 6, maxPerProject: 6 } }, state, () => ended(), () => {}, () => {}, () => {});
+  const t = w.start({ chatId: 'c1', prompt: '接着删完', resume: 'old', title: '续删' });
+  assert.equal(t.freshReason, '上一次没有留下可续接的会话');
+  await new Promise((r) => { ended = r; });
+  const { args, input } = fs.readFileSync(argLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.input.includes('接着删完')).pop();
+  assert.ok(!args.includes('--resume'));
+  assert.match(input, /^\[接续说明\][\s\S]*\[原任务最初的指令\]\n删掉备份分支[\s\S]*\[这次的指令\]\n接着删完/);
 });

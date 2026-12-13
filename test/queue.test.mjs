@@ -225,10 +225,11 @@ test('排队中的任务可以取消：从排队里拿掉、直接关闭、取�
 });
 
 // ---------- 没启动成功一律告诉 router ----------
-test('排队也满了：任务不启动，群里说一句，并作为「[任务没有启动 …]」事件交给 router；那一轮 router 不能重派', async () => {
+test('排队也满了：任务不启动，群里说一句，并作为「[任务没有启动 …]」事件交给 router；那一轮 router 可以调整后重派一次，再没启动就不许再派', async () => {
   const r = rig({ worker: { maxPerProject: 1, maxQueued: 1 }, raws: [
     `<reply>派了</reply>${TASK('f-a', hold('f-a'))}${TASK('f-b', hold('f-b'))}${TASK('f-c', '第三件')}`,
     `<reply>f-c 没启动，排队已满</reply>${TASK('f-d', '重试')}`,
+    `<reply>还是排满</reply>${TASK('f-e', '再试')}`,
   ] });
   await r.user('做三件事');
   assert.equal(r.T('f-b').status, 'queued');
@@ -238,9 +239,12 @@ test('排队也满了：任务不启动，群里说一句，并作为「[任务�
   const ev = r.asked[1];
   assert.match(ev, /^\[任务没有启动 标题=「标题f-c」\]\n原因：项目 .* 同时运行的任务已达上限 1 个，排队的任务也已满 1 个\n（系统已经在群里发了/);
   assert.match(ev, /这件事一点都没做，也没有排队/);
-  // 这一轮 router 想重派：不启动，改成问用户
+  // 这一轮 router 重派了一次（系统放行），还是排满；再下一轮想再派：不启动，改成问用户
+  await until(() => r.asked.length >= 3 && r.router.inflight === 0, 'router 收到重派也没启动的事件');
+  assert.match(r.asked[2], /^\[任务没有启动 标题=「标题f-d」\]/);
   assert.equal(r.T('f-d'), undefined);
-  assert.ok(r.sent.some((m) => m.text.includes('接下来我想派任务：「标题f-d」')));
+  assert.equal(r.T('f-e'), undefined);
+  assert.ok(r.sent.some((m) => m.text.includes('接下来我想派任务：「标题f-e」')));
   assert.ok(r.sent.some((m) => m.text === 'f-c 没启动，排队已满'), 'router 照实告诉用户');
   release('f-a'); release('f-b');
   await r.idle();

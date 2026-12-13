@@ -118,6 +118,13 @@ export const DEFAULT_CONFIG = {
       maxChain: 3, // 查询结果不够时 router 可以接着再查，最多连续追查几次
       model: '', // 空 = claude 默认模型
     },
+    // 后台动手小兵（router 的 <run>）：完整权限的 claude -p，直接在指定目录里干活，不建 worktree、不开话题、不算任务。
+    // 只有 owner / 副 owner 说话的那一轮能派。
+    run: {
+      timeoutSec: 900, // 单次执行最长跑多久，超时会中止并告诉 router
+      maxConcurrent: 4, // 同时最多跑几个（所有群合计）
+      model: '', // 空 = claude 默认模型
+    },
     // 给子任务 claude 的额外启动参数。工具权限由 bot 统一定（改代码的任务整个放开，只读任务不给写的工具），
     // 这里写的 --permission-mode / --allowedTools / --permission-prompt-tool 会被忽略（旧配置文件里留着的也一样）。
     claudeArgs: [],

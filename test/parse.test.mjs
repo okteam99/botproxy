@@ -5,7 +5,7 @@ import { topLevel as topLevelTags, parseRouterOutput, chunkText, slugify } from 
 test('plain text is a reply', () => {
   const { merges, replies, ...rest } = parseRouterOutput('你好');
   assert.deepEqual([merges, replies], [[], ['你好']]);
-  assert.deepEqual(rest, { reply: '你好', tasks: [], lookups: [], cancels: [], decisions: [], bind: undefined, waits: [], closes: [] });
+  assert.deepEqual(rest, { reply: '你好', tasks: [], lookups: [], runs: [], cancels: [], decisions: [], bind: undefined, waits: [], closes: [] });
 });
 
 test('reply + task + cancel', () => {
@@ -90,4 +90,14 @@ test('写给子代理的指令里出现的标签字样不算 router 的意图', 
   assert.match(r.tasks[0].prompt, /<merge task="y" push="true"\/>/); // 指令原文保留
   assert.match(r.lookups[0].prompt, /<allow req="r1"\/>/);
   assert.doesNotMatch(topLevelTags('<task slug="x">a <disband/> b</task><reply>c</reply>'), /disband/);
+});
+
+test('<check> 是决策核对单：不当回复，里面的标签字样不算，流式时也不提前发', async () => {
+  const { replyStreamer } = await import('../src/parse.mjs');
+  const out = '<check>他已经说过要删。<reply>不是回复</reply> 直接重派。</check><reply>换成新开任务去删</reply>';
+  const r = parseRouterOutput(out);
+  assert.deepEqual(r.replies, ['换成新开任务去删']);
+  assert.equal(parseRouterOutput('<check>想一下</check>你好').reply, '你好');
+  const s = replyStreamer();
+  assert.deepEqual(s.push(out), ['换成新开任务去删']);
 });
