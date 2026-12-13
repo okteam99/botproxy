@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import { parseRouterOutput, slugify, replyStreamer, topLevel } from './parse.mjs';
 import { findTranscript, transcriptTail, promptChangeMin } from './session-prefix.mjs';
 import { rulesBlock, applyMemory, MEMORY_PROMPT } from './memory.mjs';
+import { tagSent, reactionCovers } from './sent.mjs';
 import { runClaudeStream, ClaudeSession, supportsSnapshotFlag } from './claude-proc.mjs';
 import { mergeBranch } from './merge.mjs';
 import { PROGRESS_PROMPT, progressInput, parseProgress } from './observer.mjs';
@@ -1007,12 +1008,14 @@ export class Router {
     const threadLines = new Map(); // 话题锚点 -> 只进话题的几行
     const toThread = (anchor, line) => { if (anchor) threadLines.set(anchor, [...(threadLines.get(anchor) || []), line]); };
     const homeLines = [];
-    const notice = async (task, text) => {
+    // 确认请求触发的这一轮里问用户的那条通知（和它在话题里的那份）就是在问这个请求：点在上面的表情只算对它的答复
+    const askReq = ctx.kind === 'approval' ? ctx.approvalReq : undefined;
+    const notice = async (task, text, req) => {
       // 主聊天流 @ 用户；记下这条通知属于哪个任务，用户回复它时能对上
       // 咨询群里要拍板的确认 @ 主人，其余 @ 发起这个任务的人
       const mention = consult && ctx.kind === 'approval' ? this.cfg.feishu.allowedOpenIds[0] : (task.owner || ctx.mention);
       const id = await send(`【${task.id} ${task.title}】\n${text}`, { mention });
-      if (id) { (this.state.data.notices ||= {})[id] = task.id; this.state.save(); }
+      if (id) { (this.state.data.notices ||= {})[id] = task.id; if (req) tagSent(this.state.data, id, req); this.state.save(); }
       toThread(task.anchor, text);
     };
     // 一条回复按这一轮的去向发出去。now = 流式提前发（一写完就发）；否则攒到轮次结束和别的内容一起发。
@@ -1027,7 +1030,7 @@ export class Router {
         const id = await send(text, { replyTo: ctx.userMsgId, quote: !ctx.userInThread });
         if (id) { (this.state.data.notices ||= {})[id] = ctxTask.id; this.state.save(); }
         toThread(ctxTask.anchor, text);
-      } else await notice(ctxTask, text); // 任务结束、要用户决定的确认
+      } else await notice(ctxTask, text, askReq); // 任务结束、要用户决定的确认
     };
     // 流式：一个 <reply> 写完就立刻发，不等整轮结束；其余标签照旧在轮次结束后执行
     const streamer = this.cfg.router?.streamReplies !== false ? replyStreamer() : null;
@@ -1122,6 +1125,11 @@ export class Router {
         log(`dropped <allow req="${d.req}"> from a ${ctx.kind || 'non-owner'} turn: it takes the owner's own answer`);
         continue;
       }
+      // 表情只算对被点的那条消息的答复：不扩散到那条消息没问的确认请求
+      if (ctx.reaction && !reactionCovers(ctx.reaction, d.req, this.workers.approvals?.get?.(d.req)?.taskId, tasksById)) {
+        log(`dropped <${d.allow ? 'allow' : 'deny'} req="${d.req}"> from a reaction turn: the reacted message ${ctx.reaction.msgId} did not ask about it`);
+        continue;
+      }
       const a = this.workers.decide(d.req, d.allow, d.message, chatId);
       if (!a) continue;
       const t = tasksById[a.taskId];
@@ -1173,7 +1181,10 @@ export class Router {
         t.firstSendAt ||= Date.now();
       } catch (e) { await send(`图片没发出去（${m[1]}）：${e.message}`, ctxTask ? {} : homeOpts()); }
     }
-    for (const [anchor, lines] of threadLines) await send(lines.join('\n\n'), { replyTo: anchor });
+    for (const [anchor, lines] of threadLines) {
+      const id = await send(lines.join('\n\n'), { replyTo: anchor });
+      if (id && askReq && anchor === ctxTask?.anchor) tagSent(this.state.data, id, askReq);
+    }
 
     if (ctx.kind === 'digest') {
       if (reply) this.onDigest?.(chatId);
@@ -1494,6 +1505,8 @@ export class Router {
       task.progressSaid = [...(task.progressSaid || []), v.text.slice(0, 200)].slice(-3);
       this.state.save();
     } else if (v.verdict === 'alert') {
+      // 判断期间任务停下来等用户确认了：停着是在等答复，不报「卡住 / 跑偏」（等确认的提醒由守护进程另外定时发）
+      if (this.workers.waitingApproval?.(task.id)) return;
       // 同一个任务十分钟内只提醒一次，免得卡住的任务每次检查都把 router 叫起来
       if (Date.now() - (task.alertedAt || 0) < 10 * 60_000) return;
       task.alertedAt = Date.now();

@@ -102,9 +102,11 @@ bot 回复里出现 `Access denied` 或「还没有 … 权限」：按第 3 步
   - 待关闭超过 `worker.closeRemindHours` 小时（默认 24，0 关闭提醒）还没关的，在任务概况里提醒一次，不重复提醒。升级到这个版本之前就结束的任务一律视为已关闭。
 - 任务概况：每隔 `worker.digestMin` 分钟（默认 5），情况和上次看时不同、群里又安静了一会儿的话，由一个便宜的观察员模型（`worker.digestModel`，默认 haiku）看当前任务情况和群里最近说过的话（含 bot 自己最近发的，避免重复），觉得值得说就自己写一句开头、由系统直接在主聊天流发出概况，不占 router 的轮次（`worker.digestDirect: false` 退回「观察员只提出来，发不发由 router 定」）。有事等用户超过半小时会再看一次。概况里统计进行中、等你回复、待关闭、最近完成。`/status` 随时可看固定格式的概况（任务号可点进话题）。
 - 进度汇报：任务运行 2、5、10 分钟（之后每 10 分钟）时，由小模型（`worker.progressModel`，默认 haiku）在 router 的队列之外看一眼子代理的新动作：有阶段性进展就在任务话题里说一两句（不 @ 人），没有新信息就不说；明显跑偏或卡住时才作为一条事件交给 router，由它去问用户（同一个任务 10 分钟内最多一次）。间隔在配置的 `worker.progressMin`，设成 `[]` 关闭；`worker.progressDirect: false` 退回由 router 判断的旧做法。
+- 等确认：任务停下来等用户确认时，观察员不把它报成「卡住 / 跑偏」，这期间不做进度检查；改成定时提醒——等了 5 分钟在主聊天流 @ 用户提醒一次，之后隔 10、20 分钟，再往后每 20 分钟（`worker.approvalRemindMin`，默认 `[5, 10, 20]`，`[]` 关闭），提醒里写明是哪个任务、在等哪条确认、多久后没答复按拒绝处理（`worker.approvalTimeoutMin`）。回复提醒就等于在任务话题里回复；答复后重新计时，进度检查的空闲时间也从答复时算起。
 - 子代理遇到没有预先放行的操作时，先过系统的确认处理层，只有需要用户拍板的才进 router 的队列：
-  - 硬规则（代码写死，任何模型都放行不了，宁可多报）：git push（含强推、删远端分支）、删自己 worktree 之外的东西、`rm -rf`、发布 / 部署（npm publish、docker push、kubectl、terraform apply 等）、改生产配置、花钱、对外发消息或邮件、读写密钥文件（.env、凭据、私钥）、sudo、改主目录或别的 worktree 的 git 状态等，一律上报给 router，由它问用户。
-  - 规则直接放行：读文件、搜索、查看类命令（和后台查询同一套只读名单）、构建和测试、在自己的 worktree 或临时目录里写文件、提交到自己的任务分支、`node …/botproxy.mjs preview …`。
+  - 硬规则（代码写死，任何模型都放行不了，宁可多报）：git push（含强推、删远端分支）、删自己 worktree 之外的东西、`rm -rf`、发布 / 部署（npm publish、docker push、kubectl、terraform apply 等）、改生产配置、花钱、对外发消息或邮件、读写密钥文件、sudo、改主目录或别的 worktree 的 git 状态等，一律上报给 router，由它问用户。
+  - 密钥文件只认真正装密钥的：`.env` / `.env.*`（示例文件除外）、名字就叫 credentials / secrets / token / api_key 的数据文件（如 credentials.json、secrets.yaml）和这类目录、`*.pem` / `*.key` / `id_rsa` 等私钥、`~/.ssh`、`~/.aws`、`~/.config` 下的凭据文件、botproxy 自己的 `config.json`（含备份）和 `state.json`。不按 token、key 这类单词匹配文件名：源码和测试（如 `test/tokens.test.mjs`）不算。命令里的相对路径按 `cd` 之后的目录解析；递归读取（`grep -r`、`rg`、`cp -r`、`tar`、`find -exec`、Grep 工具）覆盖到这些目录、或通配符会展开到其中的文件时同样上报。
+  - 规则直接放行：读文件、搜索、查看类命令（和后台查询同一套只读名单，含按语法确认只读的 `awk`、不带 `-i` 的 `sed`；只读任务里每一段都是纯读、没有重定向写文件的管道也放行）、构建和测试、在自己的 worktree 或临时目录里写文件、改名、提交到自己的任务分支（提交说明里提到 git push、.env 之类的文字不算）、`node …/botproxy.mjs preview …`、`git push --help` 这类只看帮助的命令（文件名带 publish / release / deploy 的测试也照常放行）、`for` / `while read` 循环和 `$(…)` 里都是放行命令的（如循环查看 `gh pr view`）。awk 带 `system()`、管道、重定向写文件，sed 带 `w` / `e`，都不自动放行。
   - 拿不准的交给小模型（`worker.approval.model`，默认 haiku，不带工具，`timeoutSec` 默认 30 秒）：放行；放行并告知（装依赖、改项目外的文件、改配置、调用写类的外部接口——系统在任务话题里说一句）；上报。小模型出错或超时一律上报。
   - 放行的都记在任务上，`/approvals <任务号>` 能看，标明是「规则放行」「小模型放行」还是「你同意的」。
   - 开关：`worker.approval.auto: false` 整层关掉，全部交给 router（旧做法）；`worker.approval.judge: false` 只关小模型，规则拿不准的都上报。`allowRmRfInWorktree`（默认 false）决定 worktree 里的 `rm -rf` 是否不用上报。
