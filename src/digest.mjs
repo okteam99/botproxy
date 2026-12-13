@@ -15,19 +15,21 @@ const MARK = { done: '✓', failed: '✗ 失败', cancelled: '⊘ 已取消', ti
  * 返回 { text, hash, items, running, waiting, pending, finished, remind }；remind 是待关闭太久、还没提醒过的任务号；
  * items 是按 1. 2. 3. 编号的等 owner 回复的事（确认请求、等他决定的事、待关闭太久该提醒的），owner 可以直接回「1 同意 2 按建议」。
  */
-export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now(), linkOf = () => '', remindAfterMs = 0, queueAhead = null, suggest = {} }) {
+export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now(), linkOf = () => '', remindAfterMs = 0, queueAhead = null, suggest = {}, staleAsItems = true }) {
   const running = tasks.filter((t) => t.status === 'running');
   // 排队中：超过并发上限，等名额自动启动（queueAhead(t) = 前面还有几个，全 bot 合计；不给就不写）
   const queued = tasks.filter((t) => t.status === 'queued').sort((a, b) => (a.queuedAt || 0) - (b.queuedAt || 0));
   const active = (t) => t.status === 'running' || t.status === 'queued';
+  const gone = (t) => Boolean(t) && (Boolean(t.closedAt) || t.status === 'cancelled'); // 已关闭 / 已取消：不再等谁回复
   const waiting = [];
   for (const a of approvals) {
     if (!a.asked) continue; // router 还在自己判断的不算等用户
     const t = tasks.find((x) => x.id === a.taskId);
+    if (gone(t)) continue;
     waiting.push({ id: a.taskId, req: a.req, title: t?.title || '', what: `要执行 ${a.text}` });
   }
   for (const t of tasks) {
-    if (t.waiting && !active(t)) waiting.push({ id: t.id, title: t.title, what: t.waiting });
+    if (t.waiting && !active(t) && !gone(t)) waiting.push({ id: t.id, title: t.title, what: t.waiting });
   }
   // 待关闭：跑完了但用户还没确认关闭（还有事等他回复的已经列在上面，不重复）。
   // 待关闭太久（remindAfterMs）且还没提醒过的记在 remind 里，守护进程据此提醒一次。
@@ -41,17 +43,21 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
   const finished = [...latest.values()].filter((t) => !active(t) && t.endedAt && t.endedAt > since);
   // 编号的待回复事项：等他回复的，加上这次要提醒的待关闭太久的任务
   // （文字里不放精确时长：它是建议缓存的 key 的一部分，要在观察员返回后重新生成时保持不变）
-  const stale = remind.filter((id) => !waitingIds.has(id)).map((id) => ({
+  // staleAsItems = false（旧做法，概况交给 router）：不编号，留在「待关闭」里
+  const stale = remind.filter((id) => staleAsItems && !waitingIds.has(id)).map((id) => ({
     id, title: tasks.find((x) => x.id === id).title, what: `结束超过 ${Math.round(remindAfterMs / 3600_000)} 小时还没关闭`,
   }));
   const items = [...waiting, ...stale].map((w, i) => {
     const key = `${w.id}|${w.req || ''}|${w.what}`;
     return { ...w, n: i + 1, key, suggest: suggest[key] || '' };
   });
+  // 已经编进「等你回复」的待关闭太久的任务，「待关闭」里不再列一遍（计数照旧含它们，守护进程据此判断有没有事）
+  const staleIds = new Set(stale.map((w) => w.id));
+  const pendingShown = pending.filter((t) => !staleIds.has(t.id));
 
   // 每行是若干段文字，带 href 的段在飞书里是可点的链接（点任务号进它的话题）
   const idSeg = (id) => { const href = linkOf(id); return href ? { text: id, href } : { text: id }; };
-  const rows = [[{ text: `进行中 ${running.length}${queued.length ? ` · 排队中 ${queued.length}` : ''} · 等你回复 ${waiting.length} · 待关闭 ${pending.length} · 最近完成 ${finished.length}` }]];
+  const rows = [[{ text: `进行中 ${running.length}${queued.length ? ` · 排队中 ${queued.length}` : ''} · 等你回复 ${items.length} · 待关闭 ${pendingShown.length} · 最近完成 ${finished.length}` }]];
   if (running.length) {
     rows.push([{ text: '' }], [{ text: '进行中' }]);
     for (const t of running) rows.push([{ text: '· ' }, idSeg(t.id), { text: `  ${t.title}（${t.model ? `${t.model}，` : ''}${mins(now - t.startedAt)}）` }]);
@@ -70,9 +76,9 @@ export function buildDigest({ tasks, approvals = [], since = 0, now = Date.now()
       rows.push([{ text: `    建议：${w.suggest || '进话题看详情再定'}` }]);
     }
   }
-  if (pending.length) {
+  if (pendingShown.length) {
     rows.push([{ text: '' }], [{ text: '待关闭（不要了可以发 /close 任务号）' }]);
-    for (const t of pending) rows.push([{ text: '· ' }, idSeg(t.id), { text: `  ${t.title}（${MARK[t.status] || t.status}，已结束 ${mins(now - (t.endedAt || now))}${overdue(t) ? '，一直没关' : ''}）` }]);
+    for (const t of pendingShown) rows.push([{ text: '· ' }, idSeg(t.id), { text: `  ${t.title}（${MARK[t.status] || t.status}，已结束 ${mins(now - (t.endedAt || now))}${overdue(t) ? '，一直没关' : ''}）` }]);
   }
   if (finished.length) {
     rows.push([{ text: '' }], [{ text: '最近完成' }]);

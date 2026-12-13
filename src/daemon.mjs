@@ -147,6 +147,8 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       remindAfterMs: (cfg.worker.closeRemindHours ?? 24) * 3600_000,
       queueAhead: (t) => workers.queueAhead(t),
       suggest,
+      // 旧做法里概况交给 router：待关闭太久的留在「待关闭」里（带「一直没关」），关不关由它判断，不编成等 owner 回复的事
+      staleAsItems: features(cfg).digestDirect,
     });
   };
   // 观察员给「等你回复」各项写的建议：并进缓存（只留还在列表里的），再按它重新生成概况
@@ -175,7 +177,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   const JUDGE_PROMPT = `你替一个飞书项目群里的 bot 判断：现在要不要主动给用户发一条「任务概况」。
 你会看到当前的任务情况，以及群主聊天流里最近的消息（bot 发的通知、用户说的话，带距今多久）。
 该发的情况：有事在等用户回复、而最近的消息没提到或已经过了一阵没人理；一批任务都结束了、用户还没看到合起来的结论；有任务跑了很久、期间群里一直没有消息。
-不该发的情况：最近的消息已经把这些情况告诉用户了——每个任务结束时 bot 都会单独 @ 用户说结果和要他决定的事，所以「某个任务完成了」「某件事在等他」如果最近的消息里已经有，就不要再说一遍；只有一件事而且刚通知过；用户正在和 bot 对话；任务只是「待关闭」（跑完了、等用户确认关闭）而没有别的变化——关闭的事任务结束时已经问过，拖得太久系统会另外提醒，不用你提；和上一次概况相比没有值得说的变化。
+不该发的情况：最近的消息已经把这些情况告诉用户了——每个任务结束时 bot 都会单独 @ 用户说结果和要他决定的事，所以「某个任务完成了」「某件事在等他」如果最近的消息里已经有，就不要再说一遍；只有一件事而且刚通知过；用户正在和 bot 对话；任务只是「待关闭」（跑完了还没关闭）而没有别的变化——关不关由总管自己判断，拖得太久系统会另外提醒，不用你提；和上一次概况相比没有值得说的变化。
 拿不准就不发，宁可少打扰。
 你只是提出来，最后发不发由总管决定。只输出一行：觉得该说就输出 <post>一句话，说明为什么现在该说、最该让用户知道什么</post>；不该就输出 <skip/>。`;
   // 缺省由观察员直接生成并发送概况（worker.digestDirect）；关掉后退回「观察员只提出来，由 router 决定发不发」
@@ -216,7 +218,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
             // 待关闭太久的任务：不用观察员判断发不发，一定提醒一次（它们在编号事项里，建议仍由观察员写）；记下已提醒，之后不再为它们提
             // 直接发概况时这句话就是给用户看的；旧做法里它是给 router 的提示
             const stale = `有任务结束超过 ${cfg.worker.closeRemindHours ?? 24} 小时还没关闭：${d.remind.join('、')}。`;
-            lead = digestDirect ? `${stale}见下面的编号，按编号答复即可。` : `${stale}提醒用户一次：是关闭，还是还有事要接着做。`;
+            lead = digestDirect ? `${stale}见下面的编号，按编号答复即可。` : `${stale}你自己判断：没有要 owner 拍板的遗留就直接关闭；有的话把那件事连同建议放进待决定清单（不问是否关闭）。`;
             if (digestDirect) try { ({ suggest } = await judge(chatId, d, true)); } catch (e) { log('digest suggestions failed:', e.message); }
           } else try { ({ lead, suggest } = await judge(chatId, d)); } catch (e) {
             log('digest judge failed, falling back to the fixed rule:', e.message);
@@ -232,7 +234,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
             state.save();
           }
           if (lead !== null && digestDirect) await postDigest(chatId, full, {}, lead);
-          else if (lead !== null) await router.digestCheck(chatId, d.text, lead);
+          else if (lead !== null) await router.digestCheck(chatId, d.text, lead, d.remind);
           state.data.digests[chatId].running = d.running;
         } catch (e) { log('digest error', e.message); }
       }

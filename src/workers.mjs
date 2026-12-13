@@ -8,7 +8,7 @@ import { paths, log, HOME, MODEL_DEFAULTS, RESUME_CHECK_DEFAULTS } from './confi
 const BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
 import { repoInfo, createWorktree, summarize, removeWorktree } from './worktree.mjs';
 import { prefixFingerprint, promptChangeMin } from './session-prefix.mjs';
-import { isOpen, isActive, closeBlockers, migrateClosed } from './close.mjs';
+import { isOpen, isActive, closeBlockers, migrateClosed, clearClosedWaiting } from './close.mjs';
 
 /**
  * 查询小兵能用的工具。只读靠工具范围保证：没有 Edit / Write / NotebookEdit；Bash 不预先放行、也不接确认通道，
@@ -145,8 +145,11 @@ export class Workers {
     for (const t of Object.values(state.data.tasks)) {
       if (t.status !== 'running') continue;
       t.status = 'lost'; t.endedAt = Date.now();
-      if (t.mode === 'read') { t.closedAt = t.endedAt; t.closedBy = 'auto'; this.closedAtStart.push(t); }
+      if (t.mode === 'read') { t.closedAt = t.endedAt; t.closedBy = 'auto'; delete t.waiting; this.closedAtStart.push(t); }
     }
+    // 以前关闭后又被设上的 waiting（关闭后那一轮回复以提问收尾、对已关闭任务的 <waiting>）：清掉，否则一直挂在「等你回复」里
+    const stale = clearClosedWaiting(state);
+    if (stale) log(`close: cleared leftover waiting on ${stale} closed task(s)`);
     state.save();
   }
 
@@ -375,7 +378,10 @@ export class Workers {
     this.state.data.tasks[id] = task;
     try { fs.writeFileSync(path.join(paths.tasks, `${id}.prompt.txt`), instruction); } catch (e) { log(`task ${id} prompt not saved: ${e.message}`); }
     // 续接：这件事回到进行中，由新的这一次接手；原来那次不再单独等关闭
-    if (prev && !prev.closedAt) this.markClosed(prev, 'resumed', [], { quiet: true });
+    const tookOver = Boolean(prev && !prev.closedAt);
+    if (tookOver) this.markClosed(prev, 'resumed', [], { quiet: true });
+    // 这一次根本没起来、或被用户取消：原来那次回到待关闭（它的遗留不能跟着消失，话题的 Pin 也就留着）
+    const giveBack = () => { if (tookOver && prev.closedBy === 'resumed') { delete prev.closedAt; delete prev.closedBy; } };
     this.state.save();
 
     const outFile = path.join(paths.tasks, `${id}.out`);
@@ -402,6 +408,7 @@ export class Workers {
     } catch (e) {
       // 进程当场就起不来：记为没有启动、直接关闭（什么都没做），由调用方告诉 router
       Object.assign(task, { status: 'failed', endedAt: Date.now(), startError: e.message });
+      giveBack();
       this.markClosed(task, 'auto', [], { quiet: true });
       throw e;
     }
@@ -501,6 +508,8 @@ export class Workers {
       if (result.length > max) result = result.slice(0, max) + `\n…（已截断，共 ${result.length} 字）`;
       if (worktree) result += this.worktreeNote(task);
       // 用户自己取消的任务、进程根本没起来的任务不需要再确认，直接关闭
+      // 没起来、或被用户取消：原来那次回到待关闭（它没合并的分支等遗留不能跟着消失）；先还回去，关闭时 Pin 才不会被取消
+      if (task.startError || task.status === 'cancelled') giveBack();
       if (task.status === 'cancelled' || task.startError) this.markClosed(task, 'auto');
       fs.writeFileSync(path.join(paths.tasks, `${id}.result.txt`), result);
       this.state.save();
@@ -743,7 +752,8 @@ export class Workers {
   /** 续接链上最新的那一次（x → x-2 → x-3）：关闭、清理都以它为准。 */
   latestOf(t) {
     const all = Object.values(this.state.data.tasks);
-    for (let next; (next = all.find((o) => o.resumeOf === t.id && o.chatId === t.chatId)); ) t = next;
+    // 根本没起来的、被取消的那次不算接手（原来那次已经还回待关闭）
+    for (let next; (next = all.find((o) => o.resumeOf === t.id && o.chatId === t.chatId && !o.startError && o.status !== 'cancelled')); ) t = next;
     return t;
   }
 

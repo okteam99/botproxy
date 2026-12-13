@@ -21,9 +21,18 @@ export function migrateClosed(state, now = Date.now()) {
     if (isActive(t) || t.closedAt) continue;
     t.closedAt = t.endedAt || now;
     t.closedBy = 'legacy';
+    delete t.waiting;
     n++;
   }
   state.data.closeSince = now;
+  return n;
+}
+
+/** 已关闭（或已取消）的任务不再等谁决定：给它设 waiting 的路径都拦掉了，这里只在加载时清掉以前留下的。返回清掉了几条。 */
+export const isGone = (t) => Boolean(t) && (Boolean(t.closedAt) || t.status === 'cancelled');
+export function clearClosedWaiting(state) {
+  let n = 0;
+  for (const t of Object.values(state.data.tasks || {})) if (t.waiting && isGone(t)) { delete t.waiting; n++; }
   return n;
 }
 
