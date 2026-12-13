@@ -153,6 +153,8 @@ export async function feishuTransport(cfg) {
             return;
           }
           let text = got.text.replace(/@_user_\d+/g, '').replace(/@_all/g, '').trim();
+          // 只 @ 了 bot、没说话：也要响应（让它看上下文判断要做什么）
+          if (!text && !got.files.length && mentioned) text = '（只 @ 了你，没有说别的。看引用的消息和群里最近的聊天记录，判断大家想让你做什么，然后去做或回答）';
           if (!text && !got.files.length) return;
           setImmediate(async () => {
             // 图片和文件先下载到本机，把路径告诉大总管
