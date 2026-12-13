@@ -133,9 +133,9 @@ test('chooseModel：<task model> > 续接沿用 > 按 mode 的缺省 > claudeArg
   assert.equal(chooseModel({ mode: 'read', prev: {}, fresh: true, models, argModel: 'opus' }), 'sonnet');
 });
 
-test('缺省配置：read 用 sonnet、write 用 opus，续接检查 100k token / 60 分钟，带省 token 说明', () => {
+test('缺省配置：read 用 sonnet、write 用 opus，续接检查 100k token / 60 分钟 / 前缀变了 30k，带省 token 说明', () => {
   assert.deepEqual(DEFAULT_CONFIG.worker.models, { read: 'sonnet', write: 'opus' });
-  assert.deepEqual(DEFAULT_CONFIG.worker.resumeCheck, { maxContextTokens: 100000, maxIdleMin: 60, carryMaxChars: 6000 });
+  assert.deepEqual(DEFAULT_CONFIG.worker.resumeCheck, { maxContextTokens: 100000, maxIdleMin: 60, carryMaxChars: 6000, promptChangeMinContext: 30000 });
   assert.equal(DEFAULT_CONFIG.worker.tokenTips, true);
 });
 
@@ -260,6 +260,36 @@ test('续接检查：阈值为 0 时不检查；上下文没记录按未知，�
   const idleOnly = rig({ resumeCheck: { maxContextTokens: 0, maxIdleMin: 60 } });
   const c = await idleOnly.run({ mode: 'read', prompt: '大 CTX=900000' });
   assert.ok((await idleOnly.run({ resume: c.task.id, prompt: '接着' })).call.args.includes('--resume'));
+});
+
+test('续接检查：启动参数变了（会话前缀指纹不同）且旧会话超过 3 万 token 时开新会话；指纹相同或旧会话小照旧接', async () => {
+  const r = rig();
+  const a = await r.run({ slug: 'fp-job', mode: 'read', prompt: '第一次 CTX=40000' });
+  assert.match(a.task.prefixFp, /^[0-9a-f]{16}$/);
+  const b = await r.run({ resume: 'fp-job', prompt: '接着 CTX=40000' });
+  assert.ok(b.call.args.includes('--resume'), '指纹相同：照旧接');
+  assert.equal(b.task.prefixFp, a.task.prefixFp);
+  r.cfg.claudeArgs = [...r.cfg.claudeArgs, '--effort', 'high']; // 比如升级后配置的启动参数变了
+  const c = await r.run({ resume: b.task.id, prompt: '再接着 CTX=10000' });
+  assert.ok(!c.call.args.includes('--resume'));
+  assert.match(c.task.freshReason, /^模型或启动参数和旧会话上次用的不一样了（旧会话约 40k token/);
+  assert.match(c.call.input, /^\[接续说明\]/);
+  assert.notEqual(c.task.prefixFp, a.task.prefixFp);
+  assert.deepEqual(modelsIn(c.call.args), ['sonnet']);
+  r.cfg.claudeArgs = [...r.cfg.claudeArgs, '--verbose'];
+  const d = await r.run({ resume: c.task.id, prompt: '小会话' });
+  assert.ok(d.call.args.includes('--resume'), '旧会话只有 10k：照旧接');
+
+  const w = r.workers;
+  const prev = { contextTokens: 50000, prefixFp: 'aaa', endedAt: Date.now() };
+  assert.equal(w.resumeCheck(prev, Date.now(), 'aaa'), '');
+  assert.match(w.resumeCheck(prev, Date.now(), 'bbb'), /模型或启动参数/);
+  assert.equal(w.resumeCheck({ ...prev, prefixFp: undefined }, Date.now(), 'bbb'), '', '改版前的任务没记指纹：不比');
+  r.cfg.resumeCheck = { promptChangeMinContext: 0 };
+  assert.equal(w.resumeCheck(prev, Date.now(), 'bbb'), '');
+  assert.notEqual(w.prefixFp('opus', 'write'), w.prefixFp('sonnet', 'write'));
+  assert.notEqual(w.prefixFp('opus', 'write'), w.prefixFp('opus', 'read'));
+  assert.equal(w.prefixFp('opus', 'write'), w.prefixFp('opus', 'write'));
 });
 
 // ---------- 附加说明 ----------

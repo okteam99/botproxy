@@ -74,6 +74,7 @@ function makeCfg(over = {}) {
   cfg.worker.workspaceRoot = root;
   cfg.router.ackAfterSec = 999;
   cfg.router.timeoutSec = 5;
+  cfg.router.debounceMs = 0; // 用户消息先等一等另有测试（debounce.test.mjs）
   Object.assign(cfg.router, over.router || {});
   Object.assign(cfg.worker, over.worker || {});
   return cfg;

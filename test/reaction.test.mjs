@@ -115,10 +115,10 @@ test('飞书 send：长消息拆成几条时返回每一条的 id 和文字', as
   const long = ['a', 'b', 'c'].map((c) => c.repeat(3000)).join('\n');
   const r = await t.send('c1', long, { replyTo: 'u1', quote: true });
   assert.equal(r.id, 'om1');
-  assert.deepEqual(r.parts.map((p) => p.id), ['om1', 'om2', 'om3']);
-  assert.equal(r.parts.map((p) => p.text).join('\n'), long);
+  assert.deepEqual(r.msgs.map((p) => p.id), ['om1', 'om2', 'om3']);
+  assert.equal(r.msgs.map((p) => p.text).join('\n'), long);
   const short = await t.send('c1', '话题里', { replyTo: 'a1' });
-  assert.deepEqual([short.id, short.threadId, short.parts], ['om4', 'omt1', [{ id: 'om4', text: '话题里' }]]);
+  assert.deepEqual([short.id, short.threadId, short.msgs], ['om4', 'omt1', [{ id: 'om4', text: '话题里' }]]);
 });
 
 // ---- router：确认请求的通知标上请求号；表情那一轮只放行被点的那条消息问的请求 ----

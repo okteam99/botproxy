@@ -16,7 +16,9 @@ export const paths = {
 
 /** 任务按 mode 的缺省模型、续接前检查旧会话的缺省值（配置文件里的 worker.models / worker.resumeCheck 覆盖它们）。 */
 export const MODEL_DEFAULTS = { read: 'sonnet', write: 'opus' };
-export const RESUME_CHECK_DEFAULTS = { maxContextTokens: 100000, maxIdleMin: 60, carryMaxChars: 6000 };
+export const RESUME_CHECK_DEFAULTS = { maxContextTokens: 100000, maxIdleMin: 60, carryMaxChars: 6000, promptChangeMinContext: 30000 };
+/** router 换会话的缺省值（配置文件里的 router.rotate 覆盖它们）。 */
+export const ROTATE_DEFAULTS = { maxContextTokens: 120000, summaryTimeoutSec: 120, promptChangeMinContext: 30000, summaryModel: 'haiku' };
 
 export const DEFAULT_CONFIG = {
   feishu: {
@@ -28,14 +30,6 @@ export const DEFAULT_CONFIG = {
   },
   // 守护进程空闲时自己检查并升级到仓库远端的最新版本
   autoUpdate: { enabled: true, intervalMin: 10 },
-  // Claude 订阅的周额度：router 每轮的输入里带一行【周额度】（咨询群里不带）。取数用 claude 的本地命令 /usage，不调模型、不花额度。
-  // 不设定时器，只在有对话时按需刷新：数据超过 refreshMin 分钟就在后台刷新一次，供下一轮用。
-  usage: {
-    refreshMin: 5, // 0 = 关掉整个功能（不取数、不带那一行、不提醒）
-    alertAt: [75, 90], // 某项额度跨过这些百分比时给 owner 发一条提醒，同一阈值每个重置周期只提醒一次；[] = 不提醒
-    timeoutSec: 30, // 单次取数最长等多久
-    timeZone: '', // 显示时间用的时区，如 'Asia/Shanghai'；空 = 本机时区
-  },
   router: {
     model: '', // 空 = claude 默认模型
     effort: '', // 思考力度（low / medium / high …），空 = claude 默认；调低能更快回话
@@ -50,6 +44,10 @@ export const DEFAULT_CONFIG = {
     streamReplies: true, // 一个 <reply> 写完就立刻发给用户，不等整轮结束；false = 整轮结束后再发（并退回旧的进程调用方式）
     userFirst: true, // 用户消息排到还没开始处理的任务事件前面；false = 严格按到达顺序
     coalesce: true, // 正在处理一轮时用户连发的几条，下一轮合成一条输入一起处理；false = 一条一轮
+    // 用户发来消息先等这么久（毫秒）再交给 router：期间同一个人在同一个群里接着发的合成一轮、每来一条重新计时，
+    // 撤回的不处理，改过的按新内容处理。0 = 不等，立即处理。表情回应、/ 指令、任务与系统事件都不等
+    debounceMs: 2000,
+    debounceMaxMs: 8000, // 从第一条算起最多等这么久，一直有新消息也到点就处理
     // 常驻进程：每个群的 router 进程不退出，输入一条条喂进去，省掉每轮起进程和重读会话。
     persistent: {
       enabled: true, // false = 每轮起一个进程（旧做法）
@@ -59,7 +57,9 @@ export const DEFAULT_CONFIG = {
       stallSec: 120, // 一轮里连续这么久没有任何输出按卡死处理（只在大总管不带工具时检查）
     },
     // 会话过长会拖慢每一轮：上下文超过 maxContextTokens 后，后台生成摘要，下一轮换新会话并带上摘要。0 = 不换
-    rotate: { maxContextTokens: 120000, summaryTimeoutSec: 120 },
+    // bot 升级等原因让系统提示词、工具、模型这些会话前缀变了时，续接旧会话要把整段历史按新前缀重写一遍缓存：
+    // 这时旧会话第一轮之后积累的上下文（不算固定前缀）超过 promptChangeMinContext 就不再续接，由 summaryModel（便宜的小模型）读旧会话记录的末尾写摘要，换新会话带上。0 = 不因此换
+    rotate: { ...ROTATE_DEFAULTS },
     // <merge>：由系统脚本把任务分支合并进项目主目录（不经过模型）
     merge: {
       enabled: true, // false = 不认 <merge> 标签，提示词退回「派任务去合并」
@@ -91,6 +91,7 @@ export const DEFAULT_CONFIG = {
     models: { ...MODEL_DEFAULTS },
     // 续接前检查旧会话（只对 claude 引擎）：旧会话上下文超过 maxContextTokens，或离上次结束超过 maxIdleMin 分钟（缓存已过期），
     // 就不接旧会话，开新会话并带上原任务的指令和上次的结果（最多 carryMaxChars 字）。0 = 不检查这一项；两个都为 0 = 旧做法
+    // promptChangeMinContext：模型或影响提示缓存的启动参数和旧会话上次用的不一样了（续接要整段重写缓存），且旧会话上下文超过这么多时，同样换新会话。0 = 不检查
     resumeCheck: { ...RESUME_CHECK_DEFAULTS },
     // 附加给 claude 任务的省 token 做法：子代理用独立上下文和便宜模型、看文件和命令输出只取需要的部分。false = 退回旧的分工说明
     tokenTips: true,

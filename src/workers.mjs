@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { paths, log, HOME, MODEL_DEFAULTS, RESUME_CHECK_DEFAULTS } from './config.mjs';
 const PREVIEW_BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
 import { repoInfo, createWorktree, summarize, removeWorktree } from './worktree.mjs';
-import { rateLimitHit, describeRateLimit } from './usage.mjs';
+import { prefixFingerprint, fileDigest, promptChangeMin } from './session-prefix.mjs';
 import { LOOKUP_TOOLS, readOnlyViolation } from './readonly.mjs';
 import { isOpen, isActive, closeBlockers, migrateClosed } from './close.mjs';
 
@@ -275,13 +275,16 @@ export class Workers {
     // 用户交代的事的开头一段：确认处理层和进度检查的小模型据此判断「是不是在做用户说的事」
     const ask = String(prompt).replace(/\s+/g, ' ').slice(0, 600);
     const instruction = String(prompt); // router 给的指令原文，记下来供以后换新会话续接时交接
-    // 续接前看旧会话：太大或空闲太久就不接，开新会话并在指令前面带上交接内容
-    const freshReason = prev && eng === 'claude' ? this.resumeCheck(prev) : '';
+    // 续接前看旧会话：太大、空闲太久，或会话前缀（模型、启动参数）变了且旧会话不小，就不接，开新会话并在指令前面带上交接内容
+    const argModel = stripModelArg(this.cfg.claudeArgs).model;
+    const resumeFp = prev && eng === 'claude' ? this.prefixFp(chooseModel({ model, mode: taskMode, prev, fresh: false, models: this.cfg.models, argModel }), taskMode) : '';
+    const freshReason = prev && eng === 'claude' ? this.resumeCheck(prev, Date.now(), resumeFp) : '';
+    if (freshReason && prev.prefixFp && resumeFp && prev.prefixFp !== resumeFp) log(`task ${prev.id} session prefix changed (${prev.prefixFp} -> ${resumeFp}), old session ~${prev.contextTokens || 0} tokens`);
     if (freshReason) prompt = this.carryOver(prev, { dir, worktree }) + prompt;
     const newSession = !prev || !!freshReason;
     let taskModel;
     if (eng === 'claude') {
-      taskModel = chooseModel({ model, mode: taskMode, prev, fresh: !!freshReason, models: this.cfg.models, argModel: stripModelArg(this.cfg.claudeArgs).model });
+      taskModel = chooseModel({ model, mode: taskMode, prev, fresh: !!freshReason, models: this.cfg.models, argModel });
     } else if (model) {
       log(`task model "${model}" ignored: engine ${eng}`);
     }
@@ -303,6 +306,7 @@ export class Workers {
     const task = Object.assign(queued || {}, { id, slug: base, chatId, owner: owner || prev?.owner || '', title, ask, engine: eng, mode: taskMode, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined });
     delete task.pending;
     if (taskModel !== undefined) task.model = taskModel;
+    if (eng === 'claude') task.prefixFp = this.prefixFp(taskModel, taskMode); // 下次续接时和它比
     if (freshReason) task.freshReason = freshReason;
     this.state.data.tasks[id] = task;
     try { fs.writeFileSync(path.join(paths.tasks, `${id}.prompt.txt`), instruction); } catch (e) { log(`task ${id} prompt not saved: ${e.message}`); }
@@ -315,11 +319,8 @@ export class Workers {
     if (eng === 'claude') {
       cmd = 'claude';
       // --model 只出现一次：claudeArgs 里原有的拿掉，按上面选出的模型放一个
-      args = ['-p', '--output-format', 'stream-json', '--verbose', ...stripModelArg(this.cfg.claudeArgs).args];
-      if (taskModel) args.push('--model', taskModel);
-      args.push('--add-dir', path.join(HOME, 'files')); // 用户发来的图片和文件
+      args = ['-p', '--output-format', 'stream-json', '--verbose', ...this.prefixArgs(taskModel, taskMode)];
       if (prev && !freshReason) args.push('--resume', prev.sessionId);
-      if (taskMode === 'read') args.push('--disallowedTools', 'Edit,Write,NotebookEdit');
       // 没有预先放行的操作不直接拒绝，而是经这个工具交给 router 决定
       args.push(...this.approvalArgs(id));
     } else {
@@ -349,12 +350,10 @@ export class Workers {
     let lastEventAt = Date.now();
     let final = null; // claude 流式输出里的 result 行
     let lastUsage = null; // 主会话最后一次调用的 usage（子代理的消息带 parent_tool_use_id，不算）
-    let rateLimit = null; // 最近一次 rate_limit_event：撞限失败时在结果前说明是哪种额度、何时重置
     const onLine = (line) => {
       let ev;
       try { ev = JSON.parse(line); } catch { return; }
       if (ev.type === 'result') { final = ev; return; }
-      if (ev.type === 'rate_limit_event') { rateLimit = ev.rate_limit_info || null; return; }
       if (ev.type !== 'assistant') return;
       if (!ev.parent_tool_use_id && ev.message?.usage) lastUsage = ev.message.usage;
       for (const b of ev.message?.content || []) {
@@ -431,7 +430,6 @@ export class Workers {
       else if (task.timedOut) task.status = 'timeout';
       else task.status = code === 0 && !err ? 'done' : 'failed';
       if (task.status !== 'done' && !result) result = err ? String(err.message || err) : stderr.trim();
-      if (task.status === 'failed' && rateLimitHit(rateLimit)) result = `[${describeRateLimit(rateLimit)}]\n${result}`;
       // 子进程没能起来（找不到命令等）：router 转述时要说清楚这件事根本没开始
       if (err && !task.stepCount && !task.cancelled) task.startError = String(err.message || err);
       const max = this.cfg.resultMaxChars;
@@ -502,16 +500,40 @@ export class Workers {
     try { this.onQueueStart?.(t, waitedMs); } catch (err) { log('queue-start notify error', err.message); }
   }
 
-  /** 续接前看旧会话：上下文太大或离上次结束太久，返回原因（换新会话）；否则返回 ''（照旧接上）。上下文大小没记录的按未知，只看空闲时间。 */
-  resumeCheck(prev, now = Date.now()) {
+  /**
+   * 续接前看旧会话：上下文太大、离上次结束太久，或会话前缀的指纹（fp，见 prefixFp）和旧会话记下的不一样且旧会话已经不小，
+   * 返回原因（换新会话）；否则返回 ''（照旧接上）。上下文大小没记录的按未知，只看空闲时间；旧会话没记指纹（改版前的）不比。
+   */
+  resumeCheck(prev, now = Date.now(), fp = '') {
     const rc = { ...RESUME_CHECK_DEFAULTS, ...(this.cfg.resumeCheck || {}) };
     const maxTok = Number(rc.maxContextTokens) || 0;
     const maxIdle = Number(rc.maxIdleMin) || 0;
+    const minFp = promptChangeMin(rc, RESUME_CHECK_DEFAULTS.promptChangeMinContext);
     const why = [];
     if (maxTok > 0 && prev.contextTokens > maxTok) why.push(`旧会话过大（约 ${Math.round(prev.contextTokens / 1000)}k token，上限 ${Math.round(maxTok / 1000)}k）`);
     const idle = prev.endedAt ? now - prev.endedAt : 0;
     if (maxIdle > 0 && idle > maxIdle * 60_000) why.push(`旧会话空闲过久（${Math.round(idle / 60_000)} 分钟，上限 ${maxIdle} 分钟）`);
+    if (minFp > 0 && fp && prev.prefixFp && prev.prefixFp !== fp && prev.contextTokens > minFp) {
+      why.push(`模型或启动参数和旧会话上次用的不一样了（旧会话约 ${Math.round(prev.contextTokens / 1000)}k token，接着用要整段重写缓存）`);
+    }
     return why.join('、');
+  }
+
+  /** 子任务启动参数里影响提示缓存前缀的部分：claudeArgs（去掉 --model）、模型、可访问的目录、只读任务禁用的工具。--model 只出现一次。 */
+  prefixArgs(taskModel, taskMode) {
+    const args = [...stripModelArg(this.cfg.claudeArgs).args];
+    if (taskModel) args.push('--model', taskModel);
+    args.push('--add-dir', path.join(HOME, 'files')); // 用户发来的图片和文件
+    if (taskMode === 'read') args.push('--disallowedTools', 'Edit,Write,NotebookEdit');
+    return args;
+  }
+
+  /**
+   * 子任务会话前缀的指纹：上面那些参数，加上确认工具（approve-mcp，它的工具定义在前缀里）的名字和文件内容。
+   * 任务号、会话参数、node 的路径每次都可能不同但不进前缀，不算；系统提示词是 claude 自带的、不由 bot 传入（新版 claude 续接时沿用会话第一轮记下的），也不算。
+   */
+  prefixFp(taskModel, taskMode) {
+    return prefixFingerprint(this.prefixArgs(taskModel, taskMode), ['--permission-prompt-tool', 'mcp__botproxy__approve'], fileDigest(APPROVE_MCP));
   }
 
   /** 换新会话续接时放在指令前面的交接内容：原任务的标题和最初的指令、上一次的指令和结果、分支和 worktree。每段最多 carryMaxChars 字。 */
@@ -581,12 +603,10 @@ export class Workers {
     let final = null;
     let stderr = '';
     let timedOut = false;
-    let rateLimit = null;
     const reader = lineReader((line) => {
       let ev;
       try { ev = JSON.parse(line); } catch { return; }
       if (ev.type === 'result') { final = ev; return; }
-      if (ev.type === 'rate_limit_event') { rateLimit = ev.rate_limit_info || null; return; }
       if (ev.type !== 'assistant') return;
       for (const b of ev.message?.content || []) {
         if (b.type !== 'tool_use') continue;
@@ -618,7 +638,6 @@ export class Workers {
       } else if (status === 'failed' && !result) {
         result = (err ? String(err.message || err) : stderr.trim()) || `claude 退出码 ${code}，没有输出`;
       }
-      if (status === 'failed' && rateLimitHit(rateLimit)) result = `[${describeRateLimit(rateLimit)}]\n${result}`;
       const max = this.cfg.resultMaxChars || 6000;
       if (result.length > max) result = result.slice(0, max) + `\n…（已截断，共 ${result.length} 字）`;
       log(`lookup ${id} ${status} (${Math.round((lookup.endedAt - lookup.startedAt) / 1000)}s)`);

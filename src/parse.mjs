@@ -178,3 +178,9 @@ export function chunkText(text, max = 3500) {
   if (rest) out.push(rest);
   return out;
 }
+
+/** 内部记录用的截断：超过 max 字时截掉后面，并在截断处标上省略号和原文总长度。 */
+export function clipNote(text, max = 800) {
+  const s = String(text ?? '');
+  return s.length > max ? `${s.slice(0, max)}…（共 ${s.length} 字）` : s;
+}

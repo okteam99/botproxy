@@ -3,7 +3,6 @@
 // 不等进程退出。常驻进程另外用 `--input-format stream-json`，输入一条条从 stdin 喂进去。
 import { spawn, execFile } from 'node:child_process';
 import { paths } from './config.mjs';
-import { rateLimitHit, describeRateLimit } from './usage.mjs';
 
 /** 把子进程的标准输出按行切成 JSON 事件。 */
 function eventReader(onEvent) {
@@ -58,12 +57,12 @@ class Turn {
     }
     if (ev.type === 'assistant') {
       if (!this.firstAt) this.firstAt = Date.now();
+      // 上下文大小看主循环最后一次调用；result 里的 usage 是这一轮所有调用加起来的（带工具时远大于实际上下文）
+      if (!ev.parent_tool_use_id && ev.message?.usage) this.lastUsage = ev.message.usage;
       // 没有增量事件的 claude 版本：整条助手消息到了再交出去
       if (!this.sawDelta) for (const b of ev.message?.content || []) if (b.type === 'text') this.emit(b.text);
       return;
     }
-    // 撞限（status 为 rejected）时这一轮多半以错误结束：记下来，失败信息里说清是哪种额度、何时重置
-    if (ev.type === 'rate_limit_event') { this.rateLimit = ev.rate_limit_info || null; return; }
     if (ev.type !== 'result') return;
     const now = Date.now();
     if (ev.is_error || typeof ev.result !== 'string') {
@@ -72,18 +71,13 @@ class Turn {
     this.done({
       text: ev.result,
       sessionId: ev.session_id || '',
-      ctxTokens: contextTokens(ev.usage),
+      ctxTokens: contextTokens(this.lastUsage || ev.usage),
       timing: { firstMs: (this.firstAt || now) - this.t0, genMs: now - (this.firstAt || now), totalMs: now - this.t0 },
     });
   }
 
   done(v) { if (!this.settled) { this.settled = true; this.resolve(v); } }
-  fail(e) {
-    if (this.settled) return;
-    this.settled = true;
-    if (rateLimitHit(this.rateLimit) && e instanceof Error) e.message += `（${describeRateLimit(this.rateLimit)}）`;
-    this.reject(e);
-  }
+  fail(e) { if (!this.settled) { this.settled = true; this.reject(e); } }
 }
 
 const killHard = (child) => { try { child.kill('SIGKILL'); } catch { /* 已退出 */ } };
@@ -205,7 +199,11 @@ let snapshotFlag; // Promise<boolean>
  */
 export function supportsSnapshotFlag() {
   snapshotFlag ||= new Promise((resolve) => {
-    execFile('claude', ['--help'], { timeout: 15_000, maxBuffer: 4e6 }, (err, out) => resolve(!err && /--system-prompt-snapshot\b/.test(String(out))));
+    execFile('claude', ['--help'], { timeout: 15_000, maxBuffer: 4e6 }, (err, out) => {
+      // 没查成（超时、起不来）不记住，下次再查：这个参数在 router 会话前缀的指纹里，记错了会让各群无谓地换会话
+      if (err) snapshotFlag = undefined;
+      resolve(!err && /--system-prompt-snapshot\b/.test(String(out)));
+    });
   });
   return snapshotFlag;
 }
