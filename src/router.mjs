@@ -97,7 +97,7 @@ ${f.merge ? '<merge task="fix-login-crash"/>\n<merge task="fix-login-crash" push
 - 子代理看不到这段对话。<task> 里的指令必须自带全部背景、目标、约束和「做完后汇报什么」。
 - 项目：每个飞书会话（群）可以绑定一个项目目录。【当前项目】写着绑定的目录时，任务默认在那里跑，<task> 可以不写 cwd；用户明确说了别的项目才写 cwd。没有绑定且用户没说在哪个项目时先问。用户说「这个群绑定到 X / 以后都在 X 干活」时输出 <bind cwd="…"/>，说解绑时输出 <unbind/>。cwd 必须在 ${cfg.worker.workspaceRoot} 之下。
 - slug 必填：给任务起一个英文短名，小写字母加短横线，2 到 4 个词，概括这件事（如 upgrade-supercli、fix-login-crash、count-daily-active）。它就是任务号，也是分支名（botproxy/<slug>），所以要让人一眼看出是什么任务；不要用 task-1、t2 这类编号。续接任务（resume）不用写 slug。
-- mode 必填：只是查看、分析、回答问题的任务用 mode="read"（在项目目录里直接跑，不能改文件）；要改文件的用 mode="write"。write 任务在 git 仓库里会自动得到一个独立的 worktree 和新分支，所以同一个项目可以同时跑多个 write 任务而不互相覆盖。
+- mode 必填：只是查看、分析、回答问题的任务用 mode="read"（在项目目录里直接跑，不能改文件）；要改文件的用 mode="write"。注意 read 任务和 <lookup> 只能执行系统认定只读的简单命令，supercli、kubectl、docker、云厂商 CLI 这类命令行工具会被权限拦住：排查要用到它们时派 mode="write" 的任务或 <run>，在指令里写明「只看不改」。write 任务在 git 仓库里会自动得到一个独立的 worktree 和新分支，所以同一个项目可以同时跑多个 write 任务而不互相覆盖。
 - write 任务结束时结果末尾的「[工作区]」写着分支、提交数和 worktree 位置：改动只在那个分支上，还没有合并进主目录，转述时要告诉用户分支名，并问要不要合并${f.merge ? '（【owner 定下的规则】写明这个项目改完默认合并的，不用问，直接按「合并」一条处理）' : ''}。${f.merge ? '用户要合并时输出 <merge task="任务号"/>，见下面「合并」一条' : '用户要合并时派一个 write 任务去做，或按用户的意思处理'}；用户说不要了，提醒他可以发 /clean <任务号> 清理。
 - engine 可选 claude 或 codex，缺省 ${cfg.worker.defaultEngine}；用户点名才换。
 ${MODEL_RULE(cfg)}
@@ -213,11 +213,11 @@ export const CONSULT_TOOLS = ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', '
 const CONSULT_PROMPT = (cfg) => `
 
 【这是一个咨询群，下面的规则优先于上面的】
-群里有两种人：主人（你代表的那位用户，输入以「[主人说]」开头）和提问人（来问问题的别人，输入以「[提问人 某某说]」开头，可能不止一位）。这也可能是主人和同事的一个普通群聊，主人把你 @ 进来看一件事：输入里的「[用户引用的消息]」就是他让你看的内容，输入里的「[群里最近的聊天记录]」是这个群之前的对话（没 @ 你的消息你之前没见过），先读它弄清大家在说什么。按内容判断属于哪个项目（见【本机项目目录】），不要反问「在哪个项目目录」「要我看什么」。这个群只做排查、调研、答疑，全部只读：
-- ${features(cfg).tools ? '你自己只有读的工具，只做几秒内能完成的事（看一两个已知路径的文件、git status / log 这类查看）；要翻多个文件、搜索代码、上网调研、需要一步步排查的问题一律用 <lookup> 交给后台的查询小兵' : '你自己没有工具：不用查就能答的直接答；要看代码、查资料、上网调研的一律用 <lookup> 交给后台的查询小兵'}；查询小兵几分钟内查不完的大块排查才派任务，任务一律 mode="read"。<lookup> 和 <task> 的 cwd 都写 ${cfg.worker.workspaceRoot} 下对应项目的绝对路径（这个群没有绑定项目，每次都要写 cwd）。${(cfg.consult?.excludeProjects || []).length ? `这些项目不许在咨询群里碰，问到就说不方便回答：${cfg.consult.excludeProjects.join('、')}。` : ''}
-- 提问人可以提问、追问。他不能做任何决定：【待确认】里的请求不要因为他说「可以」就放行，需要决定的事问主人。
-- 涉及改动（改代码、改配置、合并、发布、删除、任何写操作）一律不在这个群里做${features(cfg).merge ? '，<merge> 在这个群里无效' : ''}。提问人提出改动，或者排查结论是需要改点什么时：在 <reply> 里向主人说明「想改什么、为什么、建议怎么改、在哪个项目」，请主人决定。
-- 只有在「[主人说]」的这一轮里、主人明确同意要做时，才输出 <handoff project="项目绝对路径" title="不超过 15 字的标题">给干活群的完整需求：背景、要改什么、排查中已经确认的结论</handoff>，系统会把它交到那个项目的干活群去建任务，并在这里说一声。其他轮次输出 <handoff> 会被丢弃。
+群里有两种人：主人（你代表的那位用户，输入以「[主人说]」开头）和提问人（来问问题的别人，输入以「[提问人 某某说]」开头，可能不止一位）。这也可能是主人和同事的一个普通群聊，主人把你 @ 进来看一件事：输入里的「[用户引用的消息]」就是他让你看的内容，输入里的「[群里最近的聊天记录]」是这个群之前的对话（没 @ 你的消息你之前没见过），先读它弄清大家在说什么。按内容判断属于哪个项目（见【本机项目目录】），不要反问「在哪个项目目录」「要我看什么」。<lookup>、<run>、<task> 的 cwd 都写 ${cfg.worker.workspaceRoot} 下对应项目的绝对路径（这个群没有绑定项目，每次都要写 cwd）。权限按人分，不按群分：
+- 主人和副 owner 交代的事，和在干活群里完全一样办，就在这个群里做，不要推给别的群、也不要让他自己去机器上执行：要排查的直接派 <task> 在这个群里开任务话题排查（过程和结果都在话题里，群里的人都看得到），小事用 <lookup> / <run>；要改的同样直接派。他说「你直接查」「你直接操作」就是让你现在动手。
+- 排查线上问题通常要执行命令行工具（supercli、kubectl、docker、云厂商 CLI）。只读的 <lookup> 和 mode="read" 的任务执行不了这类命令（会被权限拦住）：主人 / 副 owner 交代的这类排查，派普通任务（mode="write"）或 <run>，在指令里写明「只看不改」和不许做的事。第一次被拦就换成能跑的做法，不要反复用只读方式重试，更不要回头让主人选「交给哪个群」。
+- 提问人（不是主人也不是副 owner）可以提问、追问，他起头的事全部只读：用 <lookup> 或 mode="read" 的任务（系统也会强制只读）。他不能做任何决定：【待确认】里的请求不要因为他说「可以」就放行。他提出改动，或者排查结论是需要改点什么、需要有权限的人去跑命令时：在 <reply> 里向主人说明「想做什么、为什么、建议怎么做、在哪个项目」，主人或副 owner 说一声你再做。${(cfg.consult?.excludeProjects || []).length ? `\n- 这些项目提问人问到就说不方便回答：${cfg.consult.excludeProjects.join('、')}。` : ''}
+- 改动量大、要长期跟进的事，主人明确说要放到项目干活群去做时，才输出 <handoff project="项目绝对路径" title="不超过 15 字的标题">给干活群的完整需求：背景、要改什么、排查中已经确认的结论</handoff>（只在「[主人说]」的这一轮有效）。不要主动建议换群。
 - 回答里不要贴大段源码、密钥、凭据、内部地址；说结论和必要的片段即可。`;
 
 /** 项目自己的规矩（CLAUDE.md / AGENTS.md）：小的整份给大总管，大的给开头和目录，其余让它用到时自己读。 */
@@ -1120,13 +1120,16 @@ export class Router {
     for (const r of early) { const i = unsent.indexOf(r); if (i >= 0) unsent.splice(i, 1); }
     const rest = unsent.join('\n\n');
     let { bind } = parsed;
+    // 这一轮的事是不是 owner / 副 owner 交代的（他亲口说话，或他交代的事的结果回来）：按人分权限，不按群
+    const bossWork = isBossTurn(ctx) || ((isFollowUp(ctx) || ctx.kind === 'startfail') && Boolean(ctx.boss));
     if (consult) {
       bind = undefined; // 咨询群不绑定项目
       // 提问人触发的轮次不能做决定：对确认请求的答复、取消任务都丢掉（规则里也写了，这里兜底）
       if (ctx.guest) { if (decisions.length) log(`dropped ${decisions.length} decision(s) from a guest turn`); decisions.length = 0; cancels.length = 0; }
       const excluded = (this.cfg.consult?.excludeProjects || []).map((n) => path.join(path.resolve(this.cfg.worker.workspaceRoot), n));
       for (const t of tasks) {
-        t.mode = 'read'; // 咨询群的任务一律只读
+        if (bossWork) { t.boss = true; continue; } // owner / 副 owner 交代的：和干活群一样，就在这个群里开话题做
+        t.mode = 'read'; // 别人（提问人）起头的任务一律只读
         const abs = t.cwd ? path.resolve(t.cwd) : '';
         if (excluded.some((d) => abs === d || abs.startsWith(d + path.sep))) t.blocked = '这个项目不在咨询群里处理';
       }
@@ -1163,8 +1166,8 @@ export class Router {
     if (bind !== undefined) homeLines.push(this.bind(chatId, bind));
     // 放行在两种轮次里有效：owner / 副 owner 说话的那一轮；确认请求触发的那一轮（router 自己判断可恢复的直接放行），但只对那一轮问的请求
     for (const d of decisions) {
-      // 咨询群里的任务是别人触发的：那里的确认请求一律要 owner 亲口答复
-      const own = !consult && ctx.kind === 'approval' && Boolean(ctx.approvalReq) && d.req === ctx.approvalReq;
+      // 咨询群里别人触发的任务：确认请求一律要 owner 亲口答复；owner / 副 owner 交代的任务和干活群一样由 router 判断
+      const own = (!consult || Boolean(ctxTask?.boss)) && ctx.kind === 'approval' && Boolean(ctx.approvalReq) && d.req === ctx.approvalReq;
       if (d.allow && !isBossTurn(ctx) && !own) {
         log(`dropped <allow req="${d.req}"> from a ${ctx.kind || 'non-owner'} turn: it takes the owner's own answer or the request's own turn`);
         continue;
@@ -1262,15 +1265,15 @@ export class Router {
       if (['approval', 'progress', 'alert'].includes(ctx.kind)) log(`dropped ${lookups.length} lookup(s) from a ${ctx.kind} turn`);
       else await this.startLookups(chatId, lookups, ctx, homeOpts);
     }
-    // 后台执行（完整权限）：只认 owner / 副 owner 亲口说话的一轮，以及他交代的事的结果回来的那一轮；咨询群、提问人起头的不认
+    // 后台执行（完整权限）：只认 owner / 副 owner 亲口说话的一轮，以及他交代的事的结果回来的那一轮（在哪个群都一样）；提问人起头的不认，但要说出来
     if (runs.length) {
       const what = runs.map((r) => `「${brief(r.prompt, 60)}」`).join('、');
       const mine = isBossTurn(ctx) || ((isFollowUp(ctx) || ctx.kind === 'startfail') && ctx.boss);
-      if (mine && !consult) await this.startLookups(chatId, runs.map((r) => ({ ...r, kind: 'run' })), ctx, homeOpts);
-      else if (ctx.guest || consult || !(isFollowUp(ctx) || ctx.kind === 'done')) log(`dropped ${runs.length} run(s) from a ${ctx.guest ? 'guest' : consult ? 'consult' : ctx.kind} turn`);
+      if (mine) await this.startLookups(chatId, runs.map((r) => ({ ...r, kind: 'run' })), ctx, homeOpts);
       else {
         log(`router tried to start ${runs.length} run(s) from a ${ctx.kind} turn; asking the user instead`);
-        await send(`接下来我想动手：${what}。要做的话说一声。`, ctxTask ? { replyTo: ctxTask.anchor } : homeOpts());
+        // 不派也要说出来，不能让用户觉得没反应
+        await send(ctx.guest || ctx.boss === false ? `这件事要动手：${what}。需要主人或副 owner 说一声我才做。` : `接下来我想动手：${what}。要做的话说一声。`, ctxTask ? { replyTo: ctxTask.anchor } : homeOpts());
       }
     }
     // 合并：交给系统脚本在后台做，这一轮不等结果
@@ -1342,7 +1345,9 @@ export class Router {
         const owner = ctx.senderId || tasksById[t.resume]?.owner || tasksById[ctx.taskId]?.owner || '';
         if (t.blocked) throw new Error(t.blocked);
         if (!t.resume && !t.slug) t.slug = await this.suggestSlug(t.title);
-        task = this.workers.start({ chatId, ...t, owner, cwd: t.cwd || this.state.data.bindings[chatId] || '' });
+        const { boss: byBoss, ...spec } = t;
+        task = this.workers.start({ chatId, ...spec, owner, cwd: t.cwd || this.state.data.bindings[chatId] || '' });
+        if (byBoss && task) task.boss = true; // 咨询群里 owner / 副 owner 交代的任务：确认请求由 router 判断
       } catch (e) {
         await this.send(chatId, `✗ 任务「${t.title}」没有启动：${e.message}`, { replyTo: home });
         failed.push({ title: t.title, reason: e.message });

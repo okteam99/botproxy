@@ -504,7 +504,7 @@ test('缺省不给 router 任何工具；提示词按开关换说法；模型和
   // 咨询群同样不带工具
   const consult = await sysOf(makeCfg(), { consult: true });
   assert.equal(consult.args[consult.args.indexOf('--tools') + 1], '');
-  assert.match(consult.sys, /你自己没有工具：不用查就能答的直接答/);
+  assert.match(consult.sys, /权限按人分，不按群分/);
   // 配置改回来：旧的工具、旧的说法都回来
   const legacy = await sysOf(makeCfg({ router: { tools: ['Read', 'Bash'], model: 'sonnet', effort: 'low', merge: { enabled: false } }, worker: { progressDirect: false } }));
   assert.match(legacy.sys, /自己有工具/);
