@@ -669,6 +669,9 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
   // bot 建的群里 owner 已经退出（或群已经没了）：这个群没人用了，解散并清掉记录
   const sweepGroups = async () => {
     if (!transport.groupMembers) return;
+    // 每个群查一次算一次接口调用：Lark 免费版每月只有 1 万次，原来每 10 分钟查一遍，三四个群一个月就要 1.7 万次，会把配额耗尽
+    if (Date.now() - (state.data.sweptAt || 0) < 12 * 3600_000) return;
+    state.data.sweptAt = Date.now(); state.save();
     const ids = new Set([...Object.keys(state.data.groups || {}), ...Object.entries(state.data.consults || {}).filter(([, c]) => !c.adhoc).map(([id]) => id)]);
     for (const chatId of ids) {
       try {
@@ -684,7 +687,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
     }
   };
   sweepGroups();
-  setInterval(sweepGroups, 10 * 60_000).unref();
+  setInterval(sweepGroups, 60 * 60_000).unref();
 
   // 旧名字（「项目名 · bot」）的项目群统一改成「项目名 干活群」
   (async () => {
