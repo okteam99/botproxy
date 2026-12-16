@@ -29,6 +29,8 @@
 | `im:message.reactions:read` | 接收表情回复 | 在通知上点 OK 不算回复，要打字 |
 | `im:resource` | 把本机的图片发给你（logo、截图） | bot 发不了图，只能给路径或预览地址 |
 
+清单以 `src/scopes.mjs` 为准。bot 启动时会查应用已生效的权限：缺的项会在 owner 的私聊里说明，`botproxy status` 也会列出。
+
 事件（「事件与回调」→ 订阅方式选「使用长连接接收事件」；要先启动 botproxy 才能保存）：
 
 | 事件 | 用来做什么 |

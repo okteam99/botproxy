@@ -9,6 +9,7 @@ import { ROOT, version, headCommit, selfUpdate } from '../src/update.mjs';
 import { startPreview, runPreview, stopPreviews } from '../src/preview.mjs';
 import { askApproval, askResult } from '../src/ask.mjs';
 import { claimCode } from '../src/claim.mjs';
+import { checklistText, missingScopes, missingText } from '../src/scopes.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 
@@ -53,6 +54,7 @@ const commands = {
     const created = initConfig();
     console.log(created ? `已创建 ${paths.config}` : `配置已存在：${paths.config}`);
     console.log('填入 feishu.appId / feishu.appSecret（或用环境变量 FEISHU_APP_ID / FEISHU_APP_SECRET）。');
+    console.log('\n' + checklistText());
   },
 
   async run() { // 前台运行，连飞书
@@ -105,6 +107,7 @@ const commands = {
     console.log(`已启动（pid ${child.pid}，版本 ${version()}）。日志：${paths.log}`);
     if (cfg.feishu.allowedOpenIds.length === 0) {
       console.log(`还没有 owner。在飞书 / Lark 里把认领码 ${claimCode()} 发给 bot，发的人就成为 owner（不用改配置、不用重启）。认领码只给要当 owner 的人。`);
+      console.log('\n' + checklistText());
     }
   },
 
@@ -155,6 +158,8 @@ const commands = {
     try { if (loadConfig().feishu.allowedOpenIds.length === 0) console.log(p ? `还没有 owner。认领码：${claimCode()}（在飞书 / Lark 里把它发给 bot，发的人就成为 owner）` : '还没有 owner：启动后会给出认领码。'); } catch { /* 配置读不了 */ }
     try {
       const s = JSON.parse(fs.readFileSync(paths.state, 'utf8'));
+      if ((s.scopeMissing || []).length) console.log(missingText(missingScopes([]).filter((x) => s.scopeMissing.includes(x.scope))));
+      else if (p && s.scopeMissing) console.log('应用权限：齐全');
       const tasks = Object.values(s.tasks || {}).slice(-10);
       for (const t of tasks) console.log(`  ${t.id} [${t.status}${t.status !== 'running' && !t.closedAt && s.closeSince ? '·待关闭' : ''}] ${t.title}（${t.engine} · ${t.cwd}）`);
     } catch { /* 还没有状态 */ }

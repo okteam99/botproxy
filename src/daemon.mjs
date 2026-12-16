@@ -14,6 +14,7 @@ import { clipNote } from './parse.mjs';
 
 /** 把传输层（飞书 / 本地终端）、router、子任务接在一起。 */
 import { claimCode, clearClaim, saveOwner, tryClaim } from './claim.mjs';
+import { missingScopes, missingText } from './scopes.mjs';
 
 export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}) {
   let lastActivity = Date.now();
@@ -440,6 +441,29 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     await send(chatId, `已交到「${state.data.groups?.[workChat]?.name || abs}」去做：${title}。进展在那个群里。`);
   };
 
+  // ---- 应用权限自检：缺哪项直接告诉 owner（安装时漏开、开了没发布，表现都是「没反应」，用户自己查不出来）----
+  let scopeCheckedAt = 0;
+  const checkScopes = async () => {
+    if (!transport.scopes) return;
+    scopeCheckedAt = Date.now();
+    const granted = await transport.scopes();
+    if (!granted) return; // 查不了：保持上次的结论
+    const names = missingScopes(granted).map((s) => s.scope);
+    if (names.join() !== (state.data.scopeMissing || []).join()) {
+      state.data.scopeMissing = names; state.save();
+      log(names.length ? `应用权限缺：${names.join('、')}` : '应用权限齐全');
+    }
+  };
+  /** 在 owner 的私聊里说一次缺什么；缺的内容变了再说。 */
+  const warnScopes = async (chatId) => {
+    const names = state.data.scopeMissing || [];
+    const key = names.join();
+    if (!chatId || key === (state.data.scopeWarned || '')) return;
+    state.data.scopeWarned = key; state.save();
+    if (!names.length) { await send(chatId, '应用权限现在齐了。'); return; }
+    await send(chatId, missingText(missingScopes([]).filter((s) => names.includes(s.scope))));
+  };
+
   const onMessage = async ({ chatId, senderId, text, trusted, chatType, mentioned, rootId, parentId, messageId, inThread, threadTask, replyToNotice, reaction, recalled, quoted, mentions = [] }) => {
     let reacted; // 这次是表情：被点的消息、它问的确认请求（router 据此只放行那一个）
     try {
@@ -503,6 +527,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
           cfg.feishu.allowedOpenIds.push(senderId); ownerId = senderId; clearClaim();
           log(`claim: ${senderId} 成为 owner`);
           await send(chatId, '认领成功，你现在是这个 bot 的 owner。直接说要做的事就行。');
+          if (chatType === 'p2p') { state.data.ownerP2p = chatId; state.save(); await checkScopes(); await warnScopes(chatId); }
           return;
         }
         log(`rejected message from ${senderId}${r === 'wrong' ? '（认领码不对）' : ''}`);
@@ -510,6 +535,12 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
           ? '认领码不对。在运行 botproxy 的机器上执行 `botproxy status` 看当前的认领码（连续输错几次会换新的）。'
           : '这个 bot 还没有 owner，我现在什么都不会执行，也没法自己把你设成 owner——那样谁先发消息谁就能控制这台机器。\n认领方法：在运行 botproxy 的机器上执行 `botproxy status`（或让那边的 Claude 帮你看），把显示的 8 位认领码发给我，你就是 owner，不用改配置也不用重启。');
         return;
+      }
+      // owner 的私聊：记下来（缺权限时往这里说）；上次查到缺权限的，他再来时重查一遍（最多每分钟一次）
+      if (chatType === 'p2p' && senderId === ownerId && !trusted) {
+        if (state.data.ownerP2p !== chatId) { state.data.ownerP2p = chatId; state.save(); }
+        if ((state.data.scopeMissing || []).length && Date.now() - scopeCheckedAt > 60_000) await checkScopes();
+        await warnScopes(chatId).catch((e) => log('warnScopes failed:', e.message));
       }
       // 引用的消息：对不上任何任务通知时，把被引用的内容附上
       const known = (state.data.notices || {})[parentId] || (state.data.anchors || {})[parentId] || (state.data.consultAsk || {})[parentId];
@@ -610,6 +641,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
   }
 
   await transport.start(onMessage);
+  checkScopes().then(() => warnScopes(state.data.ownerP2p)).catch((e) => log('scope check failed:', e.message));
   // bot 建的群里 owner 已经退出（或群已经没了）：这个群没人用了，解散并清掉记录
   const sweepGroups = async () => {
     if (!transport.groupMembers) return;

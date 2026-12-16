@@ -344,6 +344,13 @@ export async function feishuTransport(cfg, lark) {
       }
     },
     /** 给一条消息点表情。 */
+    /** 应用当前已生效的权限名；查不了返回 null。 */
+    async scopes() {
+      try {
+        const r = await client.request({ method: 'GET', url: '/open-apis/application/v6/scopes' });
+        return (r?.data?.scopes || []).filter((x) => x.grant_status === 1).map((x) => x.scope_name);
+      } catch (e) { log('查应用权限失败:', e?.response?.data?.msg || e.message); return null; }
+    },
     async react(messageId, emoji) {
       const r = await client.im.v1.messageReaction.create({ path: { message_id: messageId }, data: { reaction_type: { emoji_type: emoji } } });
       return r?.data?.reaction_id;
