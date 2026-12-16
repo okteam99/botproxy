@@ -79,6 +79,15 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   const lobby = new Lobby(cfg, state, workers, Object.assign(Object.create(transport), {
     send: async (chatId, text, opts) => { const r = await transport.send(chatId, text, opts); keep(chatId, r, text, opts); return r; },
   }));
+  // 私聊里的排查：这个私聊按「只有主人的咨询会话」交给大总管，它就在私聊里开任务话题
+  lobby.onHere = async (chatId, senderId, text, ctx = {}) => {
+    if (!state.data.consults[chatId]) {
+      state.data.consults[chatId] = { adhoc: true, p2p: true, approved: true, name: '私聊', createdAt: Date.now(), pending: [] };
+      state.save();
+      log(`p2p ${chatId} now handles investigations in place`);
+    }
+    await router.enqueue(chatId, `[主人说]\n${text}\n（这是主人和你的私聊，只有他一个人。）`, { senderId, owner: true, msgId: ctx.msgId, realOwner: senderId === ownerId, userText: text });
+  };
   lobby.onNeed = (groupId, senderId, need) => { router.enqueue(groupId, `[用户消息]\n${need}`, { senderId, owner: true, relay: true }).catch((e) => log('hand-off error', e.message)); };
   // Pin / 取消 Pin；权限不够时在群里说一次，之后不再尝试
   let pinOff = false;
@@ -434,11 +443,23 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     let abs;
     try { abs = workers.resolveCwd(project); } catch (e) { await send(chatId, `没能转到干活群：${e.message}`); return; }
     const hit = Object.entries(state.data.bindings).find(([id, p]) => !state.data.consults[id] && (abs === p || abs.startsWith(p + path.sep)));
-    if (!hit) { await send(chatId, `「${abs}」还没有干活群。请主人私聊我说要处理这个项目，群开好后再在这里说一次。`); return; }
-    const [workChat] = hit;
-    await send(workChat, `（来自咨询群「${c.name || ''}」，你已同意要做）${title}`);
-    await router.enqueue(workChat, `[用户消息]\n${body}\n\n（背景：这件事由 ${c.name || '别人'} 在咨询群里提出，你已经在咨询群里同意要做。）`, { senderId: ownerId, owner: true, relay: true });
-    await send(chatId, `已交到「${state.data.groups?.[workChat]?.name || abs}」去做：${title}。进展在那个群里。`);
+    const from = c.p2p ? '从私聊转过来，你已同意要做' : `来自「${c.name || '咨询群'}」，你已同意要做`;
+    const need = `${body}\n\n（背景：这件事${c.p2p || c.adhoc ? '' : `由 ${c.name || '别人'} `}在${c.p2p ? '私聊' : '另一个群'}里提出，你已经同意要做，直接建任务。）`;
+    let workChat = hit?.[0];
+    if (!workChat) {
+      // 这个项目还没有干活群：现在建一个（建群、绑定、发群名片都由 lobby 做）
+      try {
+        const before = new Set(Object.keys(state.data.groups || {}));
+        const note = await lobby.open(chatId, ownerId, abs, { need: title, from, enqueue: false });
+        workChat = Object.keys(state.data.groups || {}).find((id) => !before.has(id)) || Object.entries(state.data.bindings).find(([id, p]) => !state.data.consults[id] && p === abs)?.[0];
+        if (!workChat) { await send(chatId, `没能转到干活群：${note}`); return; }
+      } catch (e) { await send(chatId, `没能转到干活群：${e.message}`); return; }
+    } else {
+      await send(workChat, `（${from}）${title}`);
+      await lobby.share(chatId, workChat);
+    }
+    await router.enqueue(workChat, `[用户消息]\n${need}`, { senderId: ownerId, owner: true, relay: true });
+    await send(chatId, `任务已交到「${state.data.groups?.[workChat]?.name || `${path.basename(abs)} 干活群`}」创建：${title}。请到那个群继续跟进（点上面的群名片）。`);
   };
 
   // ---- 应用权限自检：缺哪项直接告诉 owner（安装时漏开、开了没发布，表现都是「没反应」，用户自己查不出来）----
@@ -478,7 +499,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
         const hit = reactionTarget(state.data, parentId);
         const t = hit?.taskId && state.data.tasks[hit.taskId];
         // 表情事件里没有会话类型：项目群 / bot 建的群 / 咨询群算群，有私聊入口会话的算私聊，都不是就不猜
-        const kindOf = (id) => (state.data.bindings[id] || (state.data.groups || {})[id] || (state.data.consults || {})[id] ? 'group'
+        const kindOf = (id) => ((state.data.consults || {})[id]?.p2p ? 'p2p' : state.data.bindings[id] || (state.data.groups || {})[id] || (state.data.consults || {})[id] ? 'group'
           : state.data.sessions?.[`lobby:${id}`] ? 'p2p' : '');
         const why = !hit ? '不是我发的消息，或已经太久不记得了'
           : hit.via === 'ask' && !YES.has(reaction) && !NO.has(reaction) ? '「是否同意」那条只认同意 / 不同意的表情'
@@ -565,15 +586,18 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
         log(`group ${chatId} is now an ad-hoc consult group`);
       }
       if (chatType === 'group' && state.data.consults[chatId]?.adhoc && text.startsWith('/bind')) { delete state.data.consults[chatId]; state.save(); }
-      const consult = chatType === 'group' ? (state.data.consults || {})[chatId] : null;
+      const consult = chatType === 'group' || state.data.consults[chatId]?.p2p ? (state.data.consults || {})[chatId] : null;
       if (consult && !consult.approved) { await ownerDecides(chatId, consult, text); return; }
       if (consult && text.startsWith('/') && !text.startsWith('/status') && !text.startsWith('/cancel') && !text.startsWith('/close') && !text.startsWith('/approvals') && !text.startsWith('/disband') && !text.startsWith('/deputy') && !text.startsWith('/rules')) {
         await send(chatId, '咨询群里只做只读的排查和调研，这个指令请到项目的干活群里用。');
         return;
       }
       log(`message chat=${chatId} len=${text.length}`);
-      if (chatType === 'p2p') {
-        // 私聊是前台：不派任务，只负责把用户带到项目群
+      // 私聊里针对某个排查任务说的话（在它的话题里、回复它的通知、给它的消息点表情）直接走下面的任务通道；其余的先过前台
+      const p2pTask = chatType === 'p2p' && state.data.consults[chatId]?.p2p
+        && Boolean(replyToNotice || threadTask || (state.data.notices || {})[parentId] || (state.data.notices || {})[rootId] || (state.data.anchors || {})[rootId] || reacted);
+      if (chatType === 'p2p' && !p2pTask) {
+        // 私聊的前台：排查类交给大总管就地做（lobby.onHere），开发类带到项目群
         if (text === '/new') { lobby.reset(chatId); await send(chatId, '好的，重新开始。你想处理哪个项目？给我目录或 GitHub 地址。'); return; }
         if (text === '/status') { await send(chatId, lobby.overview(senderId)); return; }
         await lobby.enqueue(chatId, senderId, text, { msgId: messageId, inThread });
