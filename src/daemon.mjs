@@ -13,6 +13,8 @@ import { APPROVAL_REMIND_DEFAULT, dueReminders, markReminded, reminderText } fro
 import { clipNote } from './parse.mjs';
 
 /** 把传输层（飞书 / 本地终端）、router、子任务接在一起。 */
+import { claimCode, clearClaim, saveOwner, tryClaim } from './claim.mjs';
+
 export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}) {
   let lastActivity = Date.now();
   const state = new State();
@@ -331,7 +333,11 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   };
 
   // ---- 咨询群：owner 以外的人来问问题 ----
-  const ownerId = cfg.feishu.allowedOpenIds[0] || 'local';
+  let ownerId = cfg.feishu.allowedOpenIds[0] || 'local';
+  // 还没有 owner：生成认领码（只在本机能看到），谁把它发给 bot 谁就是 owner
+  const claimTries = { wrong: 0 };
+  if (cfg.feishu.allowedOpenIds.length === 0) log(`还没有 owner。认领码：${claimCode()}（把它发给 bot 即成为 owner；\`botproxy status\` 也能看到）`);
+  else clearClaim();
   if (cfg.feishu.allowedOpenIds.length > 1) log('allowedOpenIds 里有多个人：只有第一个是 owner，其余的人按「提问人」对待');
   state.data.consults ||= {}; state.data.guests ||= {}; state.data.consultAsk ||= {};
   // 副 owner：owner 指定的人，除了不能再指定 / 撤销副 owner，其余和 owner 一样
@@ -487,8 +493,22 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
       // 大总管只有一个 owner（allowedOpenIds 的第一个）。别人只能来问问题：进咨询群，只读
       const allowed = cfg.feishu.allowedOpenIds;
       if (!trusted && allowed.length === 0) {
-        log(`rejected message from ${senderId}`);
-        await send(chatId, `这个 bot 还没有设置 owner。\n你的 open_id：${senderId}\n把它填进配置文件的 feishu.allowedOpenIds 后重启 botproxy。`);
+        const r = tryClaim(userText, claimTries);
+        if (r === 'claimed') {
+          try { saveOwner(senderId); } catch (e) {
+            log(`claim: 写配置失败 ${e.message}`);
+            await send(chatId, `认领码是对的，但配置文件写不进去（${e.message}）。请在机器上把 ${senderId} 填进 feishu.allowedOpenIds 后重启 botproxy。`);
+            return;
+          }
+          cfg.feishu.allowedOpenIds.push(senderId); ownerId = senderId; clearClaim();
+          log(`claim: ${senderId} 成为 owner`);
+          await send(chatId, '认领成功，你现在是这个 bot 的 owner。直接说要做的事就行。');
+          return;
+        }
+        log(`rejected message from ${senderId}${r === 'wrong' ? '（认领码不对）' : ''}`);
+        await send(chatId, r === 'wrong'
+          ? '认领码不对。在运行 botproxy 的机器上执行 `botproxy status` 看当前的认领码（连续输错几次会换新的）。'
+          : '这个 bot 还没有 owner，我现在什么都不会执行，也没法自己把你设成 owner——那样谁先发消息谁就能控制这台机器。\n认领方法：在运行 botproxy 的机器上执行 `botproxy status`（或让那边的 Claude 帮你看），把显示的 8 位认领码发给我，你就是 owner，不用改配置也不用重启。');
         return;
       }
       // 引用的消息：对不上任何任务通知时，把被引用的内容附上

@@ -25,7 +25,7 @@ export const DEFAULT_CONFIG = {
     domain: 'feishu', // feishu（open.feishu.cn）| lark（open.larksuite.com）
     appId: '',
     appSecret: '',
-    // 只有这些 open_id 的消息会被处理。留空时 bot 只回显发送者的 open_id，不执行任何东西。
+    // 第一个是 owner。留空时 bot 不执行任何东西：把本机的认领码（botproxy status）发给 bot 的人成为 owner，自动写到这里。
     allowedOpenIds: [],
   },
   // 守护进程空闲时自己检查并升级到仓库远端的最新版本
