@@ -83,7 +83,39 @@ function looseText(node, out = []) {
 }
 
 /** 取出文字和附件。返回 { text, files: [{ type: 'image' | 'file', key, name }] }；认不出的消息类型返回 null。 */
-function extractContent(message) {
+/**
+ * 卡片消息（interactive）：报警、通知多是卡片。收到的内容有两种样子——飞书转成的简化结构（title + elements 二维数组），
+ * 或卡片原始 JSON（header / elements / body.elements，文字在 text.content、content 里）。不认结构，顺着走一遍把文字、链接、图片都取出来。
+ */
+function cardContent(card) {
+  const lines = []; const files = [];
+  const TEXT = new Set(['title', 'subtitle', 'text', 'content', 'plain_text', 'lark_md']);
+  const walk = (node, row) => {
+    if (node == null) return;
+    if (Array.isArray(node)) {
+      // 一行里的若干片段（简化结构的内层数组）拼成一行，其余各占一行
+      const inline = node.length && node.every((x) => x && typeof x === 'object' && !Array.isArray(x) && typeof x.tag === 'string' && (typeof x.text === 'string' || x.href));
+      if (inline) { const r = []; for (const x of node) walk(x, r); if (r.join('').trim()) lines.push(r.join('')); return; }
+      for (const x of node) walk(x, row);
+      return;
+    }
+    if (typeof node !== 'object') return;
+    const key = node.image_key || node.img_key;
+    if (key && (node.tag === 'img' || node.tag === 'image')) files.push({ type: 'image', key });
+    const out = row || lines;
+    for (const [k, v] of Object.entries(node)) {
+      if (typeof v === 'string') {
+        if (TEXT.has(k) && v.trim() && v !== node.tag) out.push(v);
+        else if ((k === 'href' || k === 'url') && /^https?:/.test(v)) out.push(node.text ? `（${v}）` : v);
+      } else if (v && typeof v === 'object') walk(v, row);
+    }
+  };
+  walk(card);
+  const text = lines.map((l) => l.trim()).filter(Boolean).join('\n').slice(0, 8000);
+  return text || files.length ? { text: text ? `[卡片消息]\n${text}` : '[卡片消息]', files } : null;
+}
+
+export function extractContent(message) {
   let content;
   try { content = JSON.parse(message.content); } catch { return null; }
   if (message.message_type === 'text') return { text: content.text || '', files: [] };
@@ -99,6 +131,7 @@ function extractContent(message) {
     }).join(''));
     return { text: [body.title, ...lines].filter(Boolean).join('\n'), files };
   }
+  if (message.message_type === 'interactive') return cardContent(content);
   return null;
 }
 
@@ -186,7 +219,7 @@ export async function feishuTransport(cfg, lark) {
           const mentioned = botId ? all.some((m) => m.id === botId) : all.length > 0;
           const got = extractContent(message);
           if (got === null) {
-            setImmediate(() => this.send(message.chat_id, '这种消息我还看不了：目前支持文字、图片、文件和图文混排。').catch(() => {}));
+            setImmediate(() => this.send(message.chat_id, '这种消息我还看不了：目前支持文字、图片、文件、图文混排和卡片。').catch(() => {}));
             return;
           }
           let text = clean(got.text);
