@@ -683,6 +683,9 @@ export class Router {
       } catch { /* 读不到就不列 */ }
     }
     dirs += rulesBlock(this.state, bound, chatId);
+    // 用户问「你是什么模型 / 你是不是 codex」时照这个答：大总管和干活的子代理是两层
+    { const w = this.cfg.worker; const m = w.models || {};
+      dirs += `\n\n【运行环境】你（大总管，负责接话和派活）由 Claude 运行${this.cfg.router.model ? `（模型配置：${this.cfg.router.model}）` : ''}，这一层目前只支持 Claude。干活的任务默认用 ${w.defaultEngine}${w.defaultEngine === 'claude' ? `（查看类 ${m.read || '默认模型'}，改代码 ${m.write || '默认模型'}）` : ''}，用户可以说「用 codex 做」「用 claude 做」逐个指定，或改配置 worker.defaultEngine。用户问你是什么模型、是不是 codex 时，把这两层分开说清楚，不要只报自己的模型。`; }
     const f = features(this.cfg);
     if (f.tools) {
       const tools = this.isConsult(chatId) ? CONSULT_TOOLS : (this.cfg.router.tools || []);
