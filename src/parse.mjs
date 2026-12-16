@@ -129,7 +129,7 @@ export function parseRouterOutput(text) {
   }
   if (/<unbind\s*\/?>/.test(src)) { sawTag = true; bind = ''; }
   // 这些标签由 router.mjs 直接从原文里处理；这里只要认得它们，免得只有它们时把原文当回复发出去
-  if (/<(image|deputy|remember|forget|handoff)\b[^>]*>|<disband\s*\/?>/.test(src)) sawTag = true;
+  if (/<(image|deputy|remember|forget|handoff|dm)\b[^>]*>|<disband\s*\/?>/.test(src)) sawTag = true;
 
   const waits = []; // 任务结束后还有事等用户决定；内容留空 = 这件事已有答复（由 router.mjs 判断算不算数）
   for (const m of src.matchAll(/<waiting\b([^>]*)>([\s\S]*?)<\/waiting>/g)) {

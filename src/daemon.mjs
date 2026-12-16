@@ -15,6 +15,7 @@ import { clipNote } from './parse.mjs';
 /** 把传输层（飞书 / 本地终端）、router、子任务接在一起。 */
 import { claimCode, clearClaim, saveOwner, tryClaim } from './claim.mjs';
 import { missingScopes, missingText } from './scopes.mjs';
+import { scopeLabel } from './memory.mjs';
 
 export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}) {
   let lastActivity = Date.now();
@@ -80,6 +81,14 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     send: async (chatId, text, opts) => { const r = await transport.send(chatId, text, opts); keep(chatId, r, text, opts); return r; },
   }));
   // 私聊里的排查：这个私聊按「只有主人的咨询会话」交给大总管，它就在私聊里开任务话题
+  // 大总管要私聊告诉主人：发到主人的私聊并注明来自哪个群；还不知道私聊在哪（他没私聊过 bot）就在群里 @ 他
+  router.onDm = async (chatId, text) => {
+    const c = state.data.consults[chatId];
+    const from = state.data.groups?.[chatId]?.name || (c?.p2p ? '' : c?.name) || '';
+    const p2p = state.data.ownerP2p;
+    if (!p2p || p2p === chatId) { await send(chatId, text, p2p ? {} : { mention: ownerId }); return; }
+    try { await send(p2p, `${from ? `（来自群「${from}」）` : ''}${text}`); } catch (e) { log('dm failed:', e.message); await send(chatId, text, { mention: ownerId }); }
+  };
   lobby.onHere = async (chatId, senderId, text, ctx = {}) => {
     if (!state.data.consults[chatId]) {
       state.data.consults[chatId] = { adhoc: true, p2p: true, approved: true, name: '私聊', createdAt: Date.now(), pending: [] };
@@ -292,7 +301,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     }
     if (cmd === '/rules') {
       const rs = state.data.rules || [];
-      await say(rs.length ? rs.map((r) => `#${r.id}（${r.scope === 'global' ? '所有项目' : path.basename(r.scope)}）${r.text}`).join('\n') : '还没有记下任何规则。对我说「以后都…」「记住…」这类话，我会记下来。');
+      await say(rs.length ? rs.map((r) => `#${r.id}（${scopeLabel(state, r.scope, chatId)}）${r.text}`).join('\n') : '还没有记下任何规则。对我说「以后都…」「记住…」这类话，我会记下来。');
       return true;
     }
     if (cmd === '/forget') {
