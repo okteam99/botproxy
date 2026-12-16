@@ -205,3 +205,12 @@ test('控制台：能区分「↩回复」和「↳话题」', async () => {
   assert.match(lines[3], /\[c1 ↩回复 u1\] 〔图片/);
   assert.match(lines[4], /\[c1 ↳话题 m1\] 〔图片/);
 });
+
+test('在任务话题里说的话要记规则：「记为规则」回在那个话题里，不发到主聊天流', async () => {
+  const { router, sent } = setup('<remember>话题里只谈这个话题的任务</remember><reply>明白</reply>', { tasks: { t1: { id: 't1', title: '查数', chatId: 'c1', anchor: 'a1', status: 'running' } } });
+  await router.enqueue('c1', '[用户在任务 t1「查数」的话题里说]\n只关心这个任务', { taskId: 't1', kind: 'thread', msgId: 'u1', senderId: 'owner', owner: true });
+  assert.ok(sent.length >= 1);
+  const memo = sent.find((m) => /记为规则 #1/.test(m.text || ''));
+  assert.ok(memo, '应当告诉用户记了什么');
+  for (const m of sent) assert.equal(m.replyTo, 'a1', `每条都应回在话题里：${m.text}`);
+});
