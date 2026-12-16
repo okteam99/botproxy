@@ -717,7 +717,7 @@ export class Workers {
       + '会改东西的命令系统会直接拒绝，不要换写法绕过去；也不要读密钥文件（.env、私钥、bot 的 config.json 这类），需要它们才能回答时在结论里照实说。'
       + '项目根目录如果有 CLAUDE.md / AGENTS.md，需要了解项目约定时自己去读。查完直接给出结论和依据（文件路径、行号、链接），没查到的地方照实说。'
       + rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || dir, chatId);
-    // open：工具不受限（和动手小兵一样），能跑 kubectl、supercli 这类命令；只有配置 consult.guestReadOnly 打开时提问人起头的查询才只读
+    // open：工具不受限（和动手小兵一样），能跑 kubectl 这类命令；只有配置 consult.guestReadOnly 打开时提问人起头的查询才只读
     const args = isRun ? this.runArgs(resume) : open ? this.runArgs(null) : this.lookupArgs();
     if ((isRun && model) || lc.model) args.push('--model', (isRun && model) || lc.model);
     const child = spawn('claude', args, { cwd: dir, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: this.lookupEnv() });
