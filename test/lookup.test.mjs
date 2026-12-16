@@ -260,7 +260,7 @@ test('小兵：并发上限、cwd 限制；查询小兵请求确认一律拒绝�
   w.startLookup({ id: 'Q1', chatId: 'c1', prompt: 'HANG', cwd: root });
   w.startLookup({ id: 'Q2', chatId: 'c2', prompt: 'HANG', cwd: root });
   assert.throws(() => w.startLookup({ id: 'Q3', chatId: 'c1', prompt: 'HANG', cwd: root }), /同时运行的查询已达上限 2/);
-  assert.throws(() => realWorkers().w.startLookup({ id: 'Q9', chatId: 'c1', prompt: 'x', cwd: '/etc' }), /工作目录必须在/);
+  assert.throws(() => realWorkers().w.startLookup({ id: 'Q9', chatId: 'c1', prompt: 'x', cwd: '/no/such/dir' }), /工作目录不存在/);
   assert.deepEqual(w.lookupsRunning('c1').map((l) => l.id), ['Q1']);
 
   w.listen();

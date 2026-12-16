@@ -248,9 +248,16 @@ test('确认规则写全了要先请求确认的事；旧配置里的权限参�
   assert.deepEqual(DEFAULT_CONFIG.worker.claudeArgs, []);
   assert.equal(DEFAULT_CONFIG.worker.approval, undefined);
   const { workers } = rig();
-  const read = workers.prefixArgs('', 'read');
+  // owner / 副 owner 交代的任务不管 mode：工具整个放开，bot 不加限制
+  const open = workers.prefixArgs('', 'read');
+  assert.equal(open[open.indexOf('--permission-mode') + 1], 'acceptEdits');
+  assert.ok(open[open.indexOf('--allowedTools') + 1].split(',').includes('Bash'));
+  assert.ok(!open.includes('--disallowedTools'));
+  assert.deepEqual(open, workers.prefixArgs('', 'write'));
+  // 提问人起头的任务（locked）才只读
+  const read = workers.prefixArgs('', 'read', true);
   assert.equal(read[read.indexOf('--disallowedTools') + 1], 'Edit,Write,NotebookEdit');
-  // 只读任务和查询小兵一样靠工具范围：Bash 不整个放行，只放行 botproxy ask / preview
+  // 靠工具范围保证只读：Bash 不整个放行，只放行 botproxy ask / preview
   assert.equal(read[read.indexOf('--permission-mode') + 1], 'default');
   const allowed = read[read.indexOf('--allowedTools') + 1].split(',');
   for (const t of ['Bash', 'Edit', 'Write', 'NotebookEdit']) assert.ok(!allowed.includes(t), t);
@@ -287,4 +294,12 @@ test('查询小兵仍然不能写文件：没有写文件的工具，Bash 不放
   assert.match(input, /\[查询说明\] 这是一次只读查询[\s\S]*会改东西的命令系统会直接拒绝/);
   assert.doesNotMatch(input, /\[确认规则\]/);
   assert.deepEqual(fs.readdirSync(r.dir), []); // 什么都没写
+});
+
+test('codex 任务缺省不加沙箱；旧配置里的 workspace-write 缺省值按没配处理；自己配了别的照用', async () => {
+  const { openCodexArgs } = await import('../src/workers.mjs');
+  assert.deepEqual(openCodexArgs([]), ['--sandbox', 'danger-full-access']);
+  assert.deepEqual(openCodexArgs(['--sandbox', 'workspace-write']), ['--sandbox', 'danger-full-access']);
+  assert.deepEqual(openCodexArgs(['--sandbox', 'read-only']), ['--sandbox', 'read-only']);
+  assert.deepEqual(DEFAULT_CONFIG.worker.codexArgs, []);
 });

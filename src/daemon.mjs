@@ -421,7 +421,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       c.pending.push(text);
       if (!c.asked) {
         c.asked = true;
-        const id = await send(groupId, `${c.name} 第一次来问问题。你回复「可以」或给这条消息点 OK，我就开始处理（只读地排查和调研，不改任何东西）；回复「不行」则不处理。同意之后他再来问就不用确认了。`, { mention: ownerId });
+        const id = await send(groupId, `${c.name} 第一次来问问题。你回复「可以」或给这条消息点 OK，我就开始处理（排查和调研可以直接做；要改东西的会先问你，同意后放到干活群）；回复「不行」则不处理。同意之后他再来问就不用确认了。`, { mention: ownerId });
         if (id) state.data.consultAsk[id] = groupId;
       }
       state.save();

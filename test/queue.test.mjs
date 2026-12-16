@@ -168,7 +168,7 @@ test('router 派的任务排队：群里说明排队中、前面还有几个；�
   await r.user('做两件事');
   const head = r.sent.find((m) => m.text.startsWith('⏳ r-b'));
   assert.ok(head, '排队的任务在主聊天流发「⏳ … 排队中」');
-  assert.match(head.text, /⏳ r-b 标题r-b（claude · 只读 · .*proj\d+）\n⏳ 排队中：项目 .* 同时运行的任务已达上限 1 个，前面还有 0 个排队的任务。有名额时自动开始，不要了发 \/cancel r-b。\n进度和结果在这条消息的话题里。/);
+  assert.match(head.text, /⏳ r-b 标题r-b（claude · 排查 · .*proj\d+）\n⏳ 排队中：项目 .* 同时运行的任务已达上限 1 个，前面还有 0 个排队的任务。有名额时自动开始，不要了发 \/cancel r-b。\n进度和结果在这条消息的话题里。/);
   const anchor = r.T('r-b').anchor;
   assert.ok(anchor);
   assert.ok(r.pins.includes(`+${anchor}`), '排队中的任务也 Pin');
@@ -189,7 +189,7 @@ test('router 派的任务排队：群里说明排队中、前面还有几个；�
   await until(() => r.sent.some((m) => m.text.startsWith('▶ r-b 排队约')), '话题里说已开始');
   const started = r.sent.find((m) => m.text.startsWith('▶ r-b 排队约'));
   assert.equal(started.replyTo, anchor);
-  assert.match(started.text, /^▶ r-b 排队约 1 分钟后已开始（claude · .* · 只读 · /);
+  assert.match(started.text, /^▶ r-b 排队约 1 分钟后已开始（claude · .* · 排查 · /);
   release('r-b');
   await r.idle();
 });

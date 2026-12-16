@@ -72,9 +72,11 @@ export const DEFAULT_CONFIG = {
   // 咨询群：别人（不是 owner）来问问题时，拉一个群把 owner 和提问人放进去，只做只读的排查与调研
   consult: {
     excludeProjects: [], // 不让咨询群碰的项目目录名（工作区下的一级目录）
+    // 提问人（不是 owner / 副 owner）起头的排查，缺省和 owner 交代的一样不限制命令。改成 true 则限制为只读：只能读文件和执行简单的查看命令
+    guestReadOnly: false,
   },
   worker: {
-    // 任务的工作目录必须在这个目录之下
+    // 项目所在的根目录：新项目建在这里，相对路径按它算，私聊里列出它下面的目录。任务的工作目录不限于它之下（这台机器上存在的目录都行）
     workspaceRoot: '/workspace',
     defaultCwd: '/workspace',
     defaultEngine: 'claude', // claude | codex
@@ -125,10 +127,12 @@ export const DEFAULT_CONFIG = {
       maxConcurrent: 4, // 同时最多跑几个（所有群合计）
       model: '', // 空 = claude 默认模型
     },
-    // 给子任务 claude 的额外启动参数。工具权限由 bot 统一定（改代码的任务整个放开，只读任务不给写的工具），
+    // 给子任务 claude 的额外启动参数。工具权限由 bot 统一定（owner / 副 owner 交代的任务整个放开，提问人起头的任务只读），
     // 这里写的 --permission-mode / --allowedTools / --permission-prompt-tool 会被忽略（旧配置文件里留着的也一样）。
     claudeArgs: [],
-    codexArgs: ['--sandbox', 'workspace-write'],
+    // codex 任务的参数。缺省不加沙箱（danger-full-access）：bot 不额外限制，能做什么由这台机器的环境决定。
+    // 想收紧就写成 ['--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=true'] 之类；提问人起头的任务固定用 read-only 沙箱。
+    codexArgs: [],
   },
 };
 

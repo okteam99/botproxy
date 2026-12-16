@@ -25,6 +25,12 @@ export const OPEN_TOOLS = ['Bash', 'Read', 'Edit', 'Write', 'NotebookEdit', 'Glo
 const READ_TOOLS = ['Read', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Agent'];
 
 /** claudeArgs 里和权限有关的参数（带一个值）：权限由 bot 自己定，配置文件里旧的写法不再生效。 */
+/** codex 任务的参数：旧配置里的缺省值（workspace-write 沙箱，连不了网、出不了工作区）按「没配」处理，换成不加沙箱。 */
+export function openCodexArgs(args) {
+  const a = args || [];
+  const old = a.length === 2 && a[0] === '--sandbox' && a[1] === 'workspace-write';
+  return !a.length || old ? ['--sandbox', 'danger-full-access'] : a;
+}
 const PERMISSION_FLAGS = ['--permission-mode', '--allowedTools', '--allowed-tools', '--permission-prompt-tool'];
 
 /** 从 claude 参数里拿掉权限相关的参数（--flag x 与 --flag=x 两种写法）和 --dangerously-skip-permissions。 */
@@ -49,7 +55,8 @@ export function askRules(bin, timeoutMs, configFile = paths.config) {
     + `读真正的密钥文件（比如 ${configFile}、.env、私钥）；花钱；对外发消息；改线上或生产配置。`
     + `请求方式：执行 \`node ${bin} ask "要做什么、为什么"\`（说明里写清具体动的是什么：哪个仓库、分支、文件或地址；执行这条命令时把超时设为 ${timeoutMs} 毫秒）。`
     + '命令会一直等到有答复，输出「同意」或「拒绝」和原因。同意了才做，而且只做说明里写的那件事；被拒绝就换做法，或者停下来在结果里汇报。'
-    + '等待中命令被中断（超时等）就原样再执行一次，会接着等同一个请求。其余的事直接做，不用请求确认。';
+    + '等待中命令被中断（超时等）就原样再执行一次，会接着等同一个请求。其余的事直接做，不用请求确认。'
+    + '项目自己的 CLAUDE.md / AGENTS.md 优先：它对上面某类操作有明确规定的（比如写明某个分支可以直接推送、测试环境可以直接部署），照项目的规定办，不用再请求确认；它有更严的限制或别的约束时也照它办。除此之外 bot 不限制你的工作环境，能做什么由这台机器决定。';
 }
 
 /** 后台查询（lookup）的缺省配置，可在配置文件的 worker.lookup 里改。 */
@@ -298,10 +305,10 @@ export class Workers {
     return all.filter((t) => tail.has(t) || isActive(t) || isOpen(t)).slice(-(n + 20));
   }
 
+  /** 任务的工作目录：bot 不限定范围（这台机器上存在的目录都行），相对路径按工作区根目录算。 */
   resolveCwd(cwd) {
     const root = path.resolve(this.cfg.workspaceRoot);
-    const abs = path.resolve(cwd || this.cfg.defaultCwd);
-    if (abs !== root && !abs.startsWith(root + path.sep)) throw new Error(`工作目录必须在 ${root} 之下：${abs}`);
+    const abs = path.resolve(root, cwd || this.cfg.defaultCwd);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) throw new Error(`工作目录不存在：${abs}`);
     return abs;
   }
@@ -311,7 +318,7 @@ export class Workers {
    * 超过并发上限（worker.maxConcurrent / maxPerProject）时不启动，而是记为排队（status = queued）返回，
    * 有名额时由 drainQueue 按先后顺序启动；排队也排满了（worker.maxQueued）才抛错。queued：从排队里启动时传排队的那条记录。
    */
-  start({ chatId, prompt, cwd, engine, title, resume, mode, owner, slug, model, queued = null }) {
+  start({ chatId, prompt, cwd, engine, title, resume, mode, owner, slug, model, locked = false, queued = null }) {
     let prev = null;
     if (resume) {
       prev = this.state.data.tasks[resume];
@@ -322,6 +329,8 @@ export class Workers {
     const eng = prev ? prev.engine : (engine || this.cfg.defaultEngine);
     if (eng !== 'claude' && eng !== 'codex') throw new Error(`不支持的引擎：${eng}`);
     const taskMode = prev ? prev.mode : (mode === 'read' ? 'read' : 'write');
+    // locked：提问人（不是 owner / 副 owner）起头的任务，只读、工具受限。其余任务 bot 不加限制，能做什么由这台机器的环境决定
+    const lock = Boolean(prev ? prev.locked : (queued ? queued.locked : locked));
     const project = prev ? prev.project : this.resolveCwd(cwd);
     const repo = repoInfo(project);
     const projectKey = repo ? repo.root : project;
@@ -331,7 +340,7 @@ export class Workers {
     const base = queued ? queued.slug : prev ? (prev.slug || prev.id) : (slug || `task-${++this.state.data.seq}`);
     let id = queued ? queued.id : base;
     if (!queued) for (let i = 2; this.state.data.tasks[id]; i++) id = `${base}-${i}`;
-    if (full) return this.enqueueTask({ id, slug: base, chatId, owner: owner || prev?.owner || '', title, prompt, model, engine: eng, mode: taskMode, project, projectKey, resume }, full);
+    if (full) return this.enqueueTask({ id, slug: base, chatId, owner: owner || prev?.owner || '', title, prompt, model, engine: eng, mode: taskMode, locked: lock, project, projectKey, resume }, full);
     let dir = project;
     let worktree = prev?.worktree;
     if (prev) {
@@ -351,7 +360,7 @@ export class Workers {
     const instruction = String(prompt); // router 给的指令原文，记下来供以后换新会话续接时交接
     // 续接前看旧会话：太大、空闲太久，或会话前缀（模型、启动参数）变了且旧会话不小，就不接，开新会话并在指令前面带上交接内容
     const argModel = stripModelArg(this.cfg.claudeArgs).model;
-    const resumeFp = prev && eng === 'claude' ? this.prefixFp(chooseModel({ model, mode: taskMode, prev, fresh: false, models: this.cfg.models, argModel }), taskMode) : '';
+    const resumeFp = prev && eng === 'claude' ? this.prefixFp(chooseModel({ model, mode: taskMode, prev, fresh: false, models: this.cfg.models, argModel }), taskMode, lock) : '';
     // 上一次没留下会话（刚起来就中断、被重启打断）：不算失败，开新会话带上交接内容接着做
     const freshReason = prev && !prev.sessionId ? '上一次没有留下可续接的会话' : prev && eng === 'claude' ? this.resumeCheck(prev, Date.now(), resumeFp) : '';
     if (freshReason && prev.prefixFp && resumeFp && prev.prefixFp !== resumeFp) log(`task ${prev.id} session prefix changed (${prev.prefixFp} -> ${resumeFp}), old session ~${prev.contextTokens || 0} tokens`);
@@ -367,7 +376,9 @@ export class Workers {
       prompt += `\n\n[工作区说明] 你在一个独立的 git worktree 里工作：${worktree.path}，分支 ${worktree.branch}（从主目录 ${worktree.repo} 当时的 HEAD 建出，不含主目录里没提交的改动）。`
         + '只在这个目录里改动；完成后把改动提交到这个分支。不要自行 push（指令明确要求推送时，按确认规则先请求确认），不要切换分支，不要修改主目录或别的 worktree。';
     } else if (taskMode === 'read' && newSession) {
-      prompt += '\n\n[工作区说明] 这是只读任务：可以读文件、执行查询类命令，不要修改任何文件。';
+      prompt += lock
+        ? '\n\n[工作区说明] 这是只读任务：可以读文件、执行查询类命令，不要修改任何文件。'
+        : '\n\n[工作区说明] 这是查看 / 排查类的任务，直接在项目目录里跑，没有独立的工作区和分支。你的权限没有被限制（这台机器上能执行的命令都能执行），但目的是查清楚并给出结论：不要改项目里的文件；指令明确要求的操作除外。';
     }
     prompt += '\n\n[图片说明] 产出本身是图片（logo、截图、图表）时，在结果里写出每张图片的绝对路径和它是什么，大总管会把图直接发给用户；不用为了看图另起预览。';
     {
@@ -379,10 +390,10 @@ export class Workers {
     if (eng === 'claude') prompt += this.cfg.tokenTips === false ? SPLIT_LEGACY : SPLIT_TIPS;
 
     // 从排队里启动：沿用排队的那条记录（话题、Pin 都已经挂在它上面）
-    const task = Object.assign(queued || {}, { id, slug: base, chatId, owner: owner || prev?.owner || '', title, ask, engine: eng, mode: taskMode, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined });
+    const task = Object.assign(queued || {}, { id, slug: base, chatId, owner: owner || prev?.owner || '', title, ask, engine: eng, mode: taskMode, locked: lock, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined });
     delete task.pending;
     if (taskModel !== undefined) task.model = taskModel;
-    if (eng === 'claude') task.prefixFp = this.prefixFp(taskModel, taskMode); // 下次续接时和它比
+    if (eng === 'claude') task.prefixFp = this.prefixFp(taskModel, taskMode, lock); // 下次续接时和它比
     if (freshReason) task.freshReason = freshReason;
     this.state.data.tasks[id] = task;
     try { fs.writeFileSync(path.join(paths.tasks, `${id}.prompt.txt`), instruction); } catch (e) { log(`task ${id} prompt not saved: ${e.message}`); }
@@ -398,11 +409,11 @@ export class Workers {
     if (eng === 'claude') {
       cmd = 'claude';
       // --model 只出现一次：claudeArgs 里原有的拿掉，按上面选出的模型放一个
-      args = ['-p', '--output-format', 'stream-json', '--verbose', ...this.prefixArgs(taskModel, taskMode)];
+      args = ['-p', '--output-format', 'stream-json', '--verbose', ...this.prefixArgs(taskModel, taskMode, lock)];
       if (prev && !freshReason) args.push('--resume', prev.sessionId);
     } else {
       cmd = 'codex';
-      const codexArgs = taskMode === 'read' ? ['--sandbox', 'read-only'] : this.cfg.codexArgs;
+      const codexArgs = lock ? ['--sandbox', 'read-only'] : openCodexArgs(this.cfg.codexArgs);
       args = prev && !freshReason
         ? ['exec', 'resume', prev.sessionId, '--skip-git-repo-check', '-o', outFile, ...codexArgs, '-']
         : ['exec', '--skip-git-repo-check', '--json', '-o', outFile, ...codexArgs, '-'];
@@ -604,16 +615,18 @@ export class Workers {
 
   /**
    * 子任务启动参数里影响提示缓存前缀的部分：claudeArgs（去掉 --model 和权限相关的参数）、模型、可访问的目录、权限模式、只读任务禁用的工具。--model 只出现一次。
+   * bot 这一层不加限制：owner / 副 owner 交代的任务（不管 mode 是 read 还是 write）工具权限全部放开（OPEN_TOOLS 整个放行），能做什么由这台机器的环境决定（系统账号的权限、网络、已登录的凭据、claude / codex 自己的设置）。
+   * mode 只决定要不要建独立的 worktree 和分支。locked（配置 consult.guestReadOnly 打开时，提问人起头的任务）才是只读、工具受限。
    * 改代码的任务工具权限全部放开（OPEN_TOOLS 整个放行）：系统不预先检查子代理的命令，需要确认的事由子代理自己用 botproxy ask 提出。
    * 不用 bypassPermissions：claude 不让 root 用它，而 bot 常以 root 运行。
    * 只读任务（咨询群里别人触发的任务也都是只读）和查询小兵一样靠工具范围保证只读：没有写文件的工具，Bash 不整个放行，
    * claude 只执行它自己认定只读的命令；另外放行 botproxy ask / preview 这两条规定动作。
    */
-  prefixArgs(taskModel, taskMode) {
+  prefixArgs(taskModel, taskMode, locked = false) {
     const args = stripPermissionArgs(stripModelArg(this.cfg.claudeArgs).args);
     if (taskModel) args.push('--model', taskModel);
     args.push('--add-dir', path.join(HOME, 'files')); // 用户发来的图片和文件
-    if (taskMode === 'read') {
+    if (locked) {
       args.push('--permission-mode', 'default', '--allowedTools', [...READ_TOOLS, `Bash(node ${BIN} ask:*)`, `Bash(node ${BIN} preview:*)`].join(','),
         '--disallowedTools', 'Edit,Write,NotebookEdit');
     } else {
@@ -626,8 +639,8 @@ export class Workers {
    * 子任务会话前缀的指纹：就是上面那些参数。
    * 任务号、会话参数、node 的路径每次都可能不同但不进前缀，不算；系统提示词是 claude 自带的、不由 bot 传入（新版 claude 续接时沿用会话第一轮记下的），也不算。
    */
-  prefixFp(taskModel, taskMode) {
-    return prefixFingerprint(this.prefixArgs(taskModel, taskMode));
+  prefixFp(taskModel, taskMode, locked = false) {
+    return prefixFingerprint(this.prefixArgs(taskModel, taskMode, locked));
   }
 
   /** 等确认答复时 Bash 调用要设的超时：比确认请求自己的超时（approvalTimeoutMin）多留 5 分钟。 */
@@ -690,7 +703,7 @@ export class Workers {
    * 后台查询小兵：一个只读的 `claude -p`，在原目录里跑，不建 worktree、不进任务记录。
    * 结束（完成 / 失败 / 超时）时调用 onLookupDone(lookup, { status, result })。参数不合法或超过并发上限时抛错。
    */
-  startLookup({ id, chatId, prompt, cwd, kind, resume, model }) {
+  startLookup({ id, chatId, prompt, cwd, kind, resume, model, open = false }) {
     const isRun = kind === 'run';
     const what = isRun ? '执行' : '查询';
     const lc = isRun ? this.runCfg : this.lookupCfg;
@@ -704,7 +717,8 @@ export class Workers {
       + '会改东西的命令系统会直接拒绝，不要换写法绕过去；也不要读密钥文件（.env、私钥、bot 的 config.json 这类），需要它们才能回答时在结论里照实说。'
       + '项目根目录如果有 CLAUDE.md / AGENTS.md，需要了解项目约定时自己去读。查完直接给出结论和依据（文件路径、行号、链接），没查到的地方照实说。'
       + rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || dir, chatId);
-    const args = isRun ? this.runArgs(resume) : this.lookupArgs();
+    // open：工具不受限（和动手小兵一样），能跑 kubectl、supercli 这类命令；只有配置 consult.guestReadOnly 打开时提问人起头的查询才只读
+    const args = isRun ? this.runArgs(resume) : open ? this.runArgs(null) : this.lookupArgs();
     if ((isRun && model) || lc.model) args.push('--model', (isRun && model) || lc.model);
     const child = spawn('claude', args, { cwd: dir, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: this.lookupEnv() });
     this.lookups.set(id, lookup);

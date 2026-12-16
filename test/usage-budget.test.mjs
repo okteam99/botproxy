@@ -239,7 +239,7 @@ test('续接：离上次结束超过空闲阈值时开新会话；链上不是�
   assert.match(input, /\[上一次（idle-job-2）的指令\]\n第二次/);
   assert.match(input, /长{50}\n…（已截断，共 80 字）/);
   assert.match(input, /\[工作目录\] /);
-  assert.ok(input.includes('[工作区说明] 这是只读任务'), '只读任务的新会话重新交代只读');
+  assert.ok(input.includes('[工作区说明] 这是查看 / 排查类的任务'), '查看类任务的新会话重新交代不改文件');
   assert.deepEqual(modelsIn(args), ['sonnet']);
   assert.equal(first.task.model, 'sonnet');
 });
@@ -288,7 +288,8 @@ test('续接检查：启动参数变了（会话前缀指纹不同）且旧会�
   r.cfg.resumeCheck = { promptChangeMinContext: 0 };
   assert.equal(w.resumeCheck(prev, Date.now(), 'bbb'), '');
   assert.notEqual(w.prefixFp('opus', 'write'), w.prefixFp('sonnet', 'write'));
-  assert.notEqual(w.prefixFp('opus', 'write'), w.prefixFp('opus', 'read'));
+  assert.equal(w.prefixFp('opus', 'write'), w.prefixFp('opus', 'read'), 'mode 不再影响权限参数');
+  assert.notEqual(w.prefixFp('opus', 'write'), w.prefixFp('opus', 'read', true), '提问人起头的任务（locked）参数不同');
   assert.equal(w.prefixFp('opus', 'write'), w.prefixFp('opus', 'write'));
 });
 
@@ -317,7 +318,7 @@ test('「▶ 已开始」带上模型；换了新会话时说明原因；/status
   const router = new Router(cfg, r.state, r.workers, send);
   router.pinner = async () => {};
   await router.startTasks('c1', [{ prompt: '查 CTX=200000', slug: 'look', title: '看看', mode: 'read', cwd: '', resume: '' }], { senderId: 'owner' });
-  assert.match(sent[0].text, /^▶ look 看看（claude · sonnet · 只读 · /);
+  assert.match(sent[0].text, /^▶ look 看看（claude · sonnet · 排查 · /);
   const d = buildDigest({ tasks: Object.values(r.state.data.tasks) });
   assert.match(d.text, /· look {2}看看（sonnet，/);
   await until(() => r.state.data.tasks.look.status !== 'running', '任务结束');
