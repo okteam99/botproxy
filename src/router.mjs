@@ -694,6 +694,7 @@ export class Router {
         const rs = rules.filter((r) => r.scope === `chat:${c.id}`).map((r) => `#${r.id} ${r.text}`);
         return `- ${c.name}${watches[c.id] ? `（在监控机器人消息，每 ${watches[c.id].every} 分钟）` : ''}${rs.length ? `：${rs.join('；')}` : ''}`;
       });
+      dirs += `\n\n【定时监控】（主人问「有哪些定时任务 / 在盯哪些群」时照这个答；他也可以发 /watches 直接看）\n${this.watchList ? this.watchList(chatId) : '（没有）'}`;
       if (lines.length) dirs += `\n\n【我所在的群】（主人在这个私聊里可以直接控制它们，不用去群里说话：给某个群定规范用 <remember chat="群名">…</remember>，让我监控某个群里机器人的消息用 <watch chat="群名" every="10"/>，停止用 <unwatch chat="群名"/>，去掉规范用 <forget id="编号"/>。群名照下面的写；他说的群对不上或对上好几个时先问清楚）\n${lines.join('\n')}`;
     }
     // 用户问「你是什么模型 / 你是不是 codex」时照这个答：大总管和干活的子代理是两层

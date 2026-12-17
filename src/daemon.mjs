@@ -121,6 +121,13 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     log(`watch ${chatId} every ${every} min`);
     await send(from, `👀 已开始关注${which}里机器人发的消息：每 ${every} 分钟看一次，有新的就按${from === chatId ? '本群' : '那个群'}的规范处理${from === chatId ? '' : '（处理过程和结果发在那个群里）'}。（机器人发的消息平台不会推给我，只能定时去看，所以会有最多 ${every} 分钟的延迟；每看一次算一次接口调用）`);
   };
+  /** 定时监控的清单（给人看）：哪个群、多久看一次、上次什么时候看的、最近一次看到新消息是什么时候。 */
+  const watchList = (here) => {
+    const ago = (t) => (t ? `${Math.max(0, Math.round((Date.now() - t) / 60_000))} 分钟前` : '还没有');
+    const rows = Object.entries(state.data.watches).map(([id, w], i) => `${i + 1}. ${id === here ? '本群' : `群「${chatName(id) || (state.data.chatNames || {})[id] || id}」`}：每 ${w.every} 分钟看一次机器人发的消息；上次查看 ${ago(w.polledAt)}，最近一次有新消息 ${ago(w.lastNewAt)}（累计 ${w.seen || 0} 条）${w.fails >= 3 ? `；⚠️ 连续 ${w.fails} 次没看成` : ''}`);
+    return rows.length ? `现在有 ${rows.length} 个定时监控：\n${rows.join('\n')}\n（让我停掉某个：说「别盯某某群了」）` : '现在没有定时监控。对我说「盯着某某群的报警」就会开一个。';
+  };
+  router.watchList = watchList;
   const pollWatches = async () => {
     for (const [chatId, w] of Object.entries(state.data.watches)) {
       if (Date.now() - (w.polledAt || 0) < w.every * 60_000 - 5000) continue;
@@ -130,6 +137,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
         w.fails = 0;
         if (!msgs.length) { state.save(); continue; }
         w.since = Math.max(...msgs.map((m) => m.at));
+        w.lastNewAt = Date.now(); w.seen = (w.seen || 0) + msgs.length;
         state.save();
         const picked = msgs.slice(-10);
         const body = picked.map((m, i) => `〔${i + 1}〕${new Date(m.at).toISOString().slice(11, 16)} UTC\n${m.text}`).join('\n\n').slice(0, 9000);
@@ -356,6 +364,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       await say(arg ? router.bind(chatId, arg) : `当前项目：${state.data.bindings[chatId] || '（未绑定）'}。用法：/bind /workspace/项目目录`);
       return true;
     }
+    if (cmd === '/watches') { await router.refreshChats(); await say(watchList(chatId)); return true; }
     if (cmd === '/rules') {
       const rs = state.data.rules || [];
       await say(rs.length ? rs.map((r) => `#${r.id}（${scopeLabel(state, r.scope, chatId)}）${r.text}`).join('\n') : '还没有记下任何规则。对我说「以后都…」「记住…」这类话，我会记下来。');
@@ -654,7 +663,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
       if (chatType === 'group' && state.data.consults[chatId]?.adhoc && text.startsWith('/bind')) { delete state.data.consults[chatId]; state.save(); }
       const consult = chatType === 'group' || state.data.consults[chatId]?.p2p ? (state.data.consults || {})[chatId] : null;
       if (consult && !consult.approved) { await ownerDecides(chatId, consult, text); return; }
-      if (consult && text.startsWith('/') && !text.startsWith('/status') && !text.startsWith('/cancel') && !text.startsWith('/close') && !text.startsWith('/approvals') && !text.startsWith('/disband') && !text.startsWith('/deputy') && !text.startsWith('/rules')) {
+      if (consult && text.startsWith('/') && !text.startsWith('/status') && !text.startsWith('/cancel') && !text.startsWith('/close') && !text.startsWith('/approvals') && !text.startsWith('/disband') && !text.startsWith('/deputy') && !text.startsWith('/rules') && !text.startsWith('/watches')) {
         await send(chatId, '咨询群里只做只读的排查和调研，这个指令请到项目的干活群里用。');
         return;
       }
@@ -666,6 +675,7 @@ if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !(cg &
         // 私聊的前台：排查类交给大总管就地做（lobby.onHere），开发类带到项目群
         if (text === '/new') { lobby.reset(chatId); await send(chatId, '好的，重新开始。你想处理哪个项目？给我目录或 GitHub 地址。'); return; }
         if (text === '/status') { await send(chatId, lobby.overview(senderId)); return; }
+        if (text === '/watches') { await router.refreshChats(); await send(chatId, watchList(chatId)); return; }
         await lobby.enqueue(chatId, senderId, text, { msgId: messageId, inThread });
         return;
       }
