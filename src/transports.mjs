@@ -49,6 +49,7 @@ export function consoleTransport() {
       if (opts.mention) lastMention = id;
       return { id, threadId: opts.replyTo && !opts.quote ? `omt_${opts.replyTo}` : undefined };
     },
+    async listChats() { return [{ id: 'g8', name: 'AON 线上报警' }, { id: 'g1', name: 'demo 干活群' }]; },
     async botMessages(chatId, sinceMs) { return botMsgs.filter((m) => m.chatId === chatId && m.at > sinceMs); },
     async history() { return [{ who: '小王', text: '线上 add 接口算出来不对，1+2 返回 -1', at: Date.now() - 600_000, id: 'h1' }, { who: '小王', text: '是 botproxy-smoke 那个项目', at: Date.now() - 540_000, id: 'h2' }]; },
     async sendImage(chatId, file, opts = {}) { console.log(`\n🤖 [${chatId}${opts.replyTo ? (opts.quote ? ` ↩回复 ${opts.replyTo}` : ` ↳话题 ${opts.replyTo}`) : ''}] 〔图片：${file}〕\n`); return { id: `m${++msgSeq}` }; },
@@ -334,6 +335,17 @@ export async function feishuTransport(cfg, lark) {
       return this.send(chatId, `${title}\n${rows.map((row) => row.map((x) => x.text).join('')).join('\n')}`, opts);
     },
     /** Pin / 取消 Pin一条消息。需要应用有 Pin 消息的权限。 */
+    /** 我所在的群：[{ id, name }]（最多 200 个）。 */
+    async listChats() {
+      const out = []; let token;
+      for (let i = 0; i < 2; i++) {
+        const res = await client.im.v1.chat.list({ params: { page_size: 100, ...(token ? { page_token: token } : {}) } });
+        for (const c of res?.data?.items || []) out.push({ id: c.chat_id, name: c.name || '' });
+        token = res?.data?.has_more ? res.data.page_token : null;
+        if (!token) break;
+      }
+      return out;
+    },
     /**
      * 这个群里 sinceMs 之后、别的机器人发的消息（旧 → 新）：[{ text, at, id }]。
      * 飞书不会把别的机器人（报警、通知机器人）发的消息推送给 bot，要看只能这样定时拉；每拉一次算一次接口调用。

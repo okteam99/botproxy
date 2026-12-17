@@ -7,7 +7,7 @@ export function scopeLabel(state, scope, here) {
     const id = scope.slice(5);
     if (id === here) return '本群';
     const c = (state.data.consults || {})[id];
-    return `群「${(state.data.groups || {})[id]?.name || (c?.p2p ? '私聊' : c?.name) || id}」`;
+    return `群「${(state.data.groups || {})[id]?.name || (state.data.chatNames || {})[id] || (c?.p2p ? '私聊' : c?.name) || id}」`;
   }
   return `项目 ${scope.split('/').pop()}`;
 }
@@ -22,17 +22,25 @@ export function rulesBlock(state, dir, chatId) {
 }
 
 /** 处理模型输出里的 <remember> / <forget>，返回要告诉用户的话（没有则为空串）。 */
-export function applyMemory(state, raw, { dir, by, chatId } = {}) {
+export function applyMemory(state, raw, { dir, by, chatId, resolveChat } = {}) {
   state.data.rules ||= [];
   const out = [];
-  for (const m of raw.matchAll(/<remember(?:\s+scope="(\w+)")?\s*>([\s\S]*?)<\/remember>/g)) {
+  for (const m of raw.matchAll(/<remember((?:\s+\w+="[^"]*")*)\s*>([\s\S]*?)<\/remember>/g)) {
+    const attr = (n) => (new RegExp(`\\b${n}="([^"]*)"`).exec(m[1]) || [])[1];
     const text = m[2].trim().replace(/\s+/g, ' ').slice(0, 500);
+    // chat="群名或群号"：记到另一个群的规范里（主人在私聊里给某个群定规矩）
+    let target = chatId; const named = attr('chat');
+    if (named) {
+      target = resolveChat ? resolveChat(named) : null;
+      if (!target) { out.push(`没有记：找不到叫「${named}」的群（我得先在那个群里）。`); continue; }
+    }
+    m[1] = attr('scope');
     if (!text || state.data.rules.some((r) => r.text === text)) continue;
     if (state.data.rules.length >= 100) { out.push('规则已经有 100 条了，没有再记；用 /rules 看看有没有可以 /forget 的。'); break; }
     const id = (state.data.ruleSeq = (state.data.ruleSeq || 0) + 1);
-    const scope = m[1] === 'chat' && chatId ? chatScope(chatId) : m[1] === 'project' && dir ? dir : 'global';
+    const scope = (m[1] === 'chat' || named) && target ? chatScope(target) : m[1] === 'project' && dir ? dir : 'global';
     state.data.rules.push({ id, text, scope, by: by || '', at: Date.now() });
-    out.push(scope.startsWith('chat:') ? `📌 已记到本群的规范 #${id}（只在这个群里适用）：${text}` : `📌 记为规则 #${id}（${scope === 'global' ? '所有项目' : '本项目'}）：${text}`);
+    out.push(scope.startsWith('chat:') ? `📌 已记到${target === chatId ? '本群' : scopeLabel(state, scope, chatId)}的规范 #${id}（只在${target === chatId ? '这个' : '那个'}群里适用）：${text}` : `📌 记为规则 #${id}（${scope === 'global' ? '所有项目' : '本项目'}）：${text}`);
   }
   for (const m of raw.matchAll(/<forget\s+id="(\d+)"\s*\/?>/g)) {
     const i = state.data.rules.findIndex((r) => r.id === Number(m[1]));

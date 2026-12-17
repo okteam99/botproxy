@@ -686,6 +686,16 @@ export class Router {
       } catch { /* 读不到就不列 */ }
     }
     dirs += rulesBlock(this.state, bound, chatId);
+    // 私聊里主人可以控制别的群（定规范、开关监控）：给出我所在的群和它们现在的规范
+    if ((this.state.data.consults || {})[chatId]?.p2p) {
+      const rules = this.state.data.rules || [];
+      const watches = this.state.data.watches || {};
+      const lines = (this.chats || []).slice(0, 60).map((c) => {
+        const rs = rules.filter((r) => r.scope === `chat:${c.id}`).map((r) => `#${r.id} ${r.text}`);
+        return `- ${c.name}${watches[c.id] ? `（在监控机器人消息，每 ${watches[c.id].every} 分钟）` : ''}${rs.length ? `：${rs.join('；')}` : ''}`;
+      });
+      if (lines.length) dirs += `\n\n【我所在的群】（主人在这个私聊里可以直接控制它们，不用去群里说话：给某个群定规范用 <remember chat="群名">…</remember>，让我监控某个群里机器人的消息用 <watch chat="群名" every="10"/>，停止用 <unwatch chat="群名"/>，去掉规范用 <forget id="编号"/>。群名照下面的写；他说的群对不上或对上好几个时先问清楚）\n${lines.join('\n')}`;
+    }
     // 用户问「你是什么模型 / 你是不是 codex」时照这个答：大总管和干活的子代理是两层
     { const w = this.cfg.worker; const m = w.models || {};
       dirs += `\n\n【运行环境】你（大总管，负责接话和派活）由 Claude 运行${this.cfg.router.model ? `（模型配置：${this.cfg.router.model}）` : ''}，这一层目前只支持 Claude。干活的任务默认用 ${w.defaultEngine}${w.defaultEngine === 'claude' ? `（查看类 ${m.read || '默认模型'}，改代码 ${m.write || '默认模型'}）` : ''}，用户可以说「用 codex 做」「用 claude 做」逐个指定，或改配置 worker.defaultEngine。用户问你是什么模型、是不是 codex 时，把这两层分开说清楚，不要只报自己的模型。`; }
@@ -701,6 +711,19 @@ export class Router {
       + (pend.length ? `\n\n【待确认】\n${pend.join('\n')}` : '')
       + digestBlock(this.state.data.digests?.[chatId])
       + '\n\n（提醒：先输出 <reply> 再输出别的标签；每个新 <task> 都要带 slug 和 mode；任务结束后还有事等用户决定时带 <waiting>；待关闭的任务没有要 owner 拍板的遗留就直接 <close>，不问是否关闭；有等 owner 决定的事时回复末尾附 1. 2. 3. 编号、每项带建议的待决定清单。）';
+  }
+
+  /** 群名或群号 → 群号。名字要唯一对上（完全相同优先，其次唯一包含）；对不上返回 null。chats 由守护进程定时更新。 */
+  resolveChat(name) {
+    const list = this.chats || [];
+    const n = String(name || '').trim();
+    if (!n) return null;
+    const byId = list.find((c) => c.id === n);
+    if (byId) return byId.id;
+    const exact = list.filter((c) => c.name === n);
+    if (exact.length === 1) return exact[0].id;
+    const part = list.filter((c) => c.name && c.name.includes(n));
+    return part.length === 1 ? part[0].id : null;
   }
 
   isConsult(chatId) { return Boolean((this.state.data.consults || {})[chatId]); }
@@ -1113,7 +1136,7 @@ export class Router {
       const boss = !ctx.guest && (ctx.owner || ctx.kind === 'thread' || ctx.kind === 'notice') ;
       if (!boss) log('dropped <remember>/<forget> from a non-owner turn');
       else {
-        const note = applyMemory(this.state, outer, { dir: this.state.data.bindings[chatId], by: ctx.senderId, chatId });
+        const note = applyMemory(this.state, outer, { dir: this.state.data.bindings[chatId], by: ctx.senderId, chatId, resolveChat: (n) => this.resolveChat(n) });
         // 要引用用户消息的一轮：「记为规则」并进那条引用回复里，不另发一条
         if (note && quoteTo && !quoted) memoNote = note;
         else if (note) await send(note, home ? { replyTo: home } : undefined).catch(() => {}); // 在任务话题里说的：回在那个话题里，不发到主聊天流
@@ -1314,11 +1337,17 @@ export class Router {
       else await this.onDeputy?.(chatId, ctx, a.action === 'remove' ? 'remove' : 'add', a.name || '');
     }
     // 关注 / 取消关注这个群里机器人发的消息：只有主人 / 副 owner 说话的这一轮才算数
-    { const w = /<watch\b([^>]*)\/?>/.exec(outer); const un = /<unwatch\s*\/?>/.test(outer);
+    { const w = /<watch\b([^>]*?)\/?>/.exec(outer); const un = /<unwatch\b[^>]*>/.test(outer);
       if (w || un) {
         if (!isBossTurn(ctx)) log(`dropped <${w ? 'watch' : 'unwatch'}> from a non-owner turn`);
-        else if (un) await this.onWatch?.(chatId, null);
-        else await this.onWatch?.(chatId, { every: Number((/every\s*=\s*"(\d+)"/.exec(w[1]) || [])[1]) || 10 });
+        else {
+          // chat="群名或群号"：主人在私聊里控制另一个群，那个群里不发任何消息
+          const named = (/\bchat\s*=\s*"([^"]*)"/.exec(outer.match(un ? /<unwatch\b[^>]*>/ : /<watch\b[^>]*>/)[0]) || [])[1];
+          const target = named ? this.resolveChat(named) : chatId;
+          if (!target) await send(`找不到叫「${named}」的群（我得先在那个群里）。`, homeOpts());
+          else if (un) await this.onWatch?.(target, null, chatId);
+          else await this.onWatch?.(target, { every: Number((/every\s*=\s*"(\d+)"/.exec(w[1]) || [])[1]) || 10 }, chatId);
+        }
       } }
     // 解散这个群：只有主人说话的这一轮才算数
     if (/<disband\s*\/?>/.test(outer)) {

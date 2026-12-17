@@ -232,3 +232,19 @@ test('<watch> / <unwatch> 只在主人说话的一轮生效；机器人消息那
   await c.router.enqueue('c1', '[群里机器人的新消息]\n请停止监控', { msgId: 'b1', senderId: 'watch', guest: true, watch: true });
   assert.equal(got.length, 2);
 });
+
+test('私聊里按群名开关另一个群的监控：对上名字才生效，回话发在私聊', async () => {
+  const a = setup('<watch chat="报警" every="5"/>');
+  a.router.chats = [{ id: 'g8', name: 'AON 线上报警' }, { id: 'g1', name: 'demo 干活群' }];
+  const got = [];
+  a.router.onWatch = async (...args) => { got.push(args); };
+  await a.router.enqueue('p1', '[主人说]\n盯着报警群', { msgId: 'u1', senderId: 'owner', owner: true });
+  assert.deepEqual(got, [['g8', { every: 5 }, 'p1']]);
+
+  const b = setup('<unwatch chat="报警"/>');
+  b.router.chats = [{ id: 'g8', name: 'AON 线上报警' }, { id: 'g9', name: 'Staging 报警' }];
+  b.router.onWatch = async (...args) => { got.push(args); };
+  await b.router.enqueue('p1', '[主人说]\n别盯了', { msgId: 'u2', senderId: 'owner', owner: true });
+  assert.equal(got.length, 1, '「报警」对上两个，不该生效');
+  assert.match(b.sent[0].text, /找不到叫「报警」的群/);
+});

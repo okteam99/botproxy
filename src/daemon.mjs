@@ -91,20 +91,35 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   };
   // ---- 关注群里别的机器人发的消息（报警、通知）：平台不推送这类消息，只能定时拉 ----
   state.data.watches ||= {};
-  router.onWatch = async (chatId, opt) => {
+  // 我所在的群（名字 → 群号）：主人在私聊里按群名控制别的群时用。10 分钟内不重复查
+  let chatsAt = 0;
+  router.chats = [];
+  router.refreshChats = async () => {
+    if (!transport.listChats || Date.now() - chatsAt < 10 * 60_000) return;
+    chatsAt = Date.now();
+    try { router.chats = await transport.listChats(); state.data.chatNames = Object.fromEntries(router.chats.map((c) => [c.id, c.name])); state.save(); } catch (e) { log('listChats failed:', e?.response?.data?.msg || e.message); }
+  };
+  const chatName = (id) => router.chats.find((c) => c.id === id)?.name || state.data.groups?.[id]?.name || '';
+  // from：下指令的会话（主人可以在私聊里控制别的群，这时回话发到私聊，那个群里不发任何消息）
+  router.onWatch = async (chatId, opt, from = chatId) => {
+    const which = from === chatId ? '这个群' : `群「${chatName(chatId) || chatId}」`;
     if (!opt) {
       const had = Boolean(state.data.watches[chatId]);
       delete state.data.watches[chatId]; state.save();
-      if (had) await send(chatId, '已停止关注这个群里机器人发的消息。');
+      await send(from, had ? `已停止关注${which}里机器人发的消息。` : `${which}本来就没有在监控。`);
       return;
     }
-    if (!transport.botMessages) { await send(chatId, '当前的连接方式看不了别的机器人发的消息。'); return; }
+    if (!transport.botMessages) { await send(from, '当前的连接方式看不了别的机器人发的消息。'); return; }
+    // 我还没在那个群里说过话：按普通群（咨询群）对待，之后报警来了才知道照哪套规矩办
+    if (!state.data.bindings[chatId] && !(state.data.groups || {})[chatId] && !state.data.consults[chatId]) {
+      state.data.consults[chatId] = { adhoc: true, open: true, approved: true, name: chatName(chatId) || '群聊', createdAt: Date.now(), pending: [] };
+    }
     const every = Math.min(120, Math.max(2, Math.round(opt.every || 10)));
     const prev = state.data.watches[chatId];
     state.data.watches[chatId] = { every, since: prev?.since || Date.now(), polledAt: Date.now(), createdAt: prev?.createdAt || Date.now() };
     state.save();
     log(`watch ${chatId} every ${every} min`);
-    await send(chatId, `👀 已开始关注这个群里机器人发的消息：每 ${every} 分钟看一次，有新的就按本群的规范处理。（机器人发的消息平台不会推给我，只能定时去看，所以会有最多 ${every} 分钟的延迟；每看一次算一次接口调用）`);
+    await send(from, `👀 已开始关注${which}里机器人发的消息：每 ${every} 分钟看一次，有新的就按${from === chatId ? '本群' : '那个群'}的规范处理${from === chatId ? '' : '（处理过程和结果发在那个群里）'}。（机器人发的消息平台不会推给我，只能定时去看，所以会有最多 ${every} 分钟的延迟；每看一次算一次接口调用）`);
   };
   const pollWatches = async () => {
     for (const [chatId, w] of Object.entries(state.data.watches)) {
@@ -136,6 +151,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
       state.save();
       log(`p2p ${chatId} now handles investigations in place`);
     }
+    await router.refreshChats(); // 私聊里可以按群名控制别的群：先把我所在的群更新一下
     await router.enqueue(chatId, `[主人说]\n${text}\n（这是主人和你的私聊，只有他一个人。）`, { senderId, owner: true, msgId: ctx.msgId, realOwner: senderId === ownerId, userText: text });
   };
   lobby.onNeed = (groupId, senderId, need) => { router.enqueue(groupId, `[用户消息]\n${need}`, { senderId, owner: true, relay: true }).catch((e) => log('hand-off error', e.message)); };
