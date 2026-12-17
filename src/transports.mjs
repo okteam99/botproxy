@@ -13,6 +13,7 @@ let msgSeq = 0;
 
 export function consoleTransport() {
   let lastMention;
+  const botMsgs = [];
   return {
     name: 'console',
     async start(onMessage) {
@@ -29,6 +30,8 @@ export function consoleTransport() {
         if (th) text = th[2];
         // 「^ 文字」= 回复最近一条 @ 你的通知
         // 「~文字」= 以另一个人（不是 owner）的身份说话
+        // 「%文字」= 别的机器人（报警机器人）在这个会话里发了一条消息：不触发事件，只能被定时拉到
+        if (text.startsWith('%')) { botMsgs.push({ chatId: current, text: text.slice(1).trim(), at: Date.now(), id: `b${++msgSeq}` }); return; }
         const asGuest = text.startsWith('~');
         if (asGuest) text = text.slice(1).trim();
         // 「!OK」= 给最近一条 @ 你的通知点表情
@@ -46,6 +49,7 @@ export function consoleTransport() {
       if (opts.mention) lastMention = id;
       return { id, threadId: opts.replyTo && !opts.quote ? `omt_${opts.replyTo}` : undefined };
     },
+    async botMessages(chatId, sinceMs) { return botMsgs.filter((m) => m.chatId === chatId && m.at > sinceMs); },
     async history() { return [{ who: '小王', text: '线上 add 接口算出来不对，1+2 返回 -1', at: Date.now() - 600_000, id: 'h1' }, { who: '小王', text: '是 botproxy-smoke 那个项目', at: Date.now() - 540_000, id: 'h2' }]; },
     async sendImage(chatId, file, opts = {}) { console.log(`\n🤖 [${chatId}${opts.replyTo ? (opts.quote ? ` ↩回复 ${opts.replyTo}` : ` ↳话题 ${opts.replyTo}`) : ''}] 〔图片：${file}〕\n`); return { id: `m${++msgSeq}` }; },
     async react(messageId, emoji) { console.log(`\n（给 ${messageId} 点了表情 ${emoji}）\n`); return 'r1'; },
@@ -330,6 +334,26 @@ export async function feishuTransport(cfg, lark) {
       return this.send(chatId, `${title}\n${rows.map((row) => row.map((x) => x.text).join('')).join('\n')}`, opts);
     },
     /** Pin / 取消 Pin一条消息。需要应用有 Pin 消息的权限。 */
+    /**
+     * 这个群里 sinceMs 之后、别的机器人发的消息（旧 → 新）：[{ text, at, id }]。
+     * 飞书不会把别的机器人（报警、通知机器人）发的消息推送给 bot，要看只能这样定时拉；每拉一次算一次接口调用。
+     */
+    async botMessages(chatId, sinceMs) {
+      const res = await client.im.v1.message.list({ params: { container_id_type: 'chat', container_id: chatId, sort_type: 'ByCreateTimeAsc', start_time: String(Math.floor(sinceMs / 1000)), page_size: 50 } });
+      const out = [];
+      for (const item of res?.data?.items || []) {
+        const at = Number(item.create_time);
+        if (item.deleted || !(at > sinceMs)) continue;
+        if (item.sender?.sender_type === 'user' || item.sender?.id === appId) continue; // 人发的走事件；自己发的不算
+        let text = '';
+        const got = extractContent({ message_type: item.msg_type, content: item.body?.content });
+        if (got) text = got.text;
+        else { try { text = looseText(JSON.parse(item.body?.content || '{}')).join(' '); } catch { /* 不是 JSON */ } }
+        text = text.replace(/@_user_\d+/g, '').trim();
+        if (text) out.push({ text: text.slice(0, 3000), at, id: item.message_id });
+      }
+      return out;
+    },
     /** 群里最近的 n 条消息（旧 → 新）：[{ who, text, at, id }]。群消息历史需要「获取群组中所有消息」权限。 */
     async history(chatId, n = 30) {
       const res = await client.im.v1.message.list({ params: { container_id_type: 'chat', container_id: chatId, sort_type: 'ByCreateTimeDesc', page_size: Math.min(50, n) } });

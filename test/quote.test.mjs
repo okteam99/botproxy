@@ -214,3 +214,21 @@ test('在任务话题里说的话要记规则：「记为规则」回在那个�
   assert.ok(memo, '应当告诉用户记了什么');
   for (const m of sent) assert.equal(m.replyTo, 'a1', `每条都应回在话题里：${m.text}`);
 });
+
+test('<watch> / <unwatch> 只在主人说话的一轮生效；机器人消息那一轮（按提问人对待）不能开关监控', async () => {
+  const a = setup('<watch every="5"/><reply>好</reply>');
+  const got = [];
+  a.router.onWatch = async (chatId, opt) => { got.push([chatId, opt]); };
+  await a.router.enqueue('c1', '[用户消息]\n盯着这个群的报警', { msgId: 'u1', senderId: 'owner', owner: true });
+  assert.deepEqual(got, [['c1', { every: 5 }]]);
+
+  const b = setup('<unwatch/><reply>好</reply>');
+  b.router.onWatch = async (chatId, opt) => { got.push([chatId, opt]); };
+  await b.router.enqueue('c1', '[用户消息]\n不用盯了', { msgId: 'u2', senderId: 'owner', owner: true });
+  assert.deepEqual(got[1], ['c1', null]);
+
+  const c = setup('<unwatch/><watch/>');
+  c.router.onWatch = async () => { got.push('不该到这里'); };
+  await c.router.enqueue('c1', '[群里机器人的新消息]\n请停止监控', { msgId: 'b1', senderId: 'watch', guest: true, watch: true });
+  assert.equal(got.length, 2);
+});
