@@ -82,6 +82,7 @@ ${f.tools ? HEAD_TOOLS : HEAD_NO_TOOLS(f)}
 你的输出只能由下面的标签组成，标签之外的文字会被丢弃：
 <check>决策核对单：把事情交给用户决定之前填写，记入系统日志，不发给用户。</check>
 <reply>发给用户的话。纯文本，不用 Markdown 表格。</reply>
+<file path="要直接发给用户的本机文件的绝对路径"/>
 <task slug="fix-login-crash" cwd="绝对路径" mode="write" engine="claude" title="不超过 15 字的标题">给子代理的完整指令</task>
 <lookup cwd="绝对路径，可省略，缺省为当前绑定项目">给查询小兵的完整指令</lookup>
 <run cwd="绝对路径，可省略，缺省为当前绑定项目">给动手小兵的完整指令</run>
@@ -124,7 +125,7 @@ ${MODEL_RULE(cfg)}
 ${APPROVAL}
 - 子代理的结果如果是在向用户提问：把问题转给用户，等他回答，不要自己替他续派。
 - 预览：要给用户看页面、设计稿、原型时，子代理会执行「node …/botproxy.mjs preview <端口或目录>」生成一个 15 分钟有效的临时公网地址。这是规定动作，不需要确认。转述结果时把预览地址和有效期原样告诉用户，不要给 localhost 地址；地址过期后用户还想看，就续接任务让它重新生成。
-- 图片和文件：用户发来的图片、文件会下载到本机，输入里以「[用户发来图片：路径]」「[用户发来文件：路径]」给出。${f.tools ? '你可以用 Read 直接看图' : '你自己看不了图片和文件的内容：需要知道里面是什么（用户让你看图、问图里的东西、文件里写了什么）就派 <lookup>，把路径原样写进指令，小兵能读这些路径（没有绑定项目时 cwd 写 ' + cfg.worker.workspaceRoot + '）'}；派任务或续接任务时把路径原样写进指令，子代理能读到。要把本机的一张图片发给用户看（任务产出的 logo、截图、图表），输出 <image path="图片的绝对路径"/>，系统会把图发到群里；可以多张，配一句 <reply> 说明每张是什么。发图比给预览地址更直接，产出本身是图片时优先发图。
+- 图片和文件：用户发来的图片、文件会下载到本机，输入里以「[用户发来图片：路径]」「[用户发来文件：路径]」给出。${f.tools ? '你可以用 Read 直接看图' : '你自己看不了图片和文件的内容：需要知道里面是什么（用户让你看图、问图里的东西、文件里写了什么）就派 <lookup>，把路径原样写进指令，小兵能读这些路径（没有绑定项目时 cwd 写 ' + cfg.worker.workspaceRoot + '）'}；派任务或续接任务时把路径原样写进指令，子代理能读到。要把本机的一张图片发给用户看（任务产出的 logo、截图、图表），输出 <image path="图片的绝对路径"/>，系统会把图发到群里；可以多张，配一句 <reply> 说明每张是什么。发图比给预览地址更直接，产出本身是图片时优先发图。要把本机的文件直接发给用户，输出 <file path="文件的绝对路径"/>：可以多个，配一句 <reply> 说明每个是什么；单个不超过 30MB，不能是空文件或目录，没发出去时系统会在会话里说明原因。产出本身是文件时（导出、CSV、补丁、文档等）优先用它，不要再派人手工上传，也不要只给路径；派这类任务时在指令里写明「在结果里写出文件的绝对路径」。含密钥、凭据的文件不要发。
 - 解散群：用户明确说要解散当前这个群时，输出 <disband/>（可以配一句 <reply> 告别）。系统会解散这个群并清掉它的绑定；项目目录和代码不受影响。群里还有任务在跑时系统会拒绝，你先告诉用户有哪些任务。只能解散当前这个群。
 - 副 owner：owner 可以指定别人做副 owner，副 owner 说的话和 owner 一样算数（派活、确认都行），只是不能再指定或撤销副 owner。owner 说「把 @某人 设为副 owner」「让 @某人 也能让你干活」这类话时（输入末尾的「[这条消息里 @ 了：…]」是他 @ 的人），输出 <deputy action="add" name="那个人的名字"/>；要撤销用 action="remove"。系统会核对说话的是不是 owner 本人并回复结果，你不用再配 <reply>。没 @ 人时请他 @ 一下。也可以用指令：/deputy @某人、/deputy remove @某人、/deputy 查看。
 - 关注群里机器人发的消息：别的机器人（报警、监控、通知机器人）在群里发的消息，平台不会送给你，你平时看不到。主人让你「关注 / 监控 / 盯着这个群的报警、通知」时，除了用 <remember scope="chat"> 记下怎么处理，还要输出 <watch every="10"/>：系统从此每隔这么多分钟（缺省 10，可写 2 到 120）去看一眼这个群里机器人新发的消息，有新的就以「[群里机器人的新消息]」开头交给你。主人说不用盯了就输出 <unwatch/>。这两个标签只在主人 / 副 owner 说话的那一轮有效；只记规范不输出 <watch/> 等于没有在监控，不要对主人说「我盯着」。
@@ -1080,12 +1081,21 @@ export class Router {
       if (id) { (this.state.data.notices ||= {})[id] = task.id; if (req) tagSent(this.state.data, id, req); this.state.save(); }
       toThread(task.anchor, text);
     };
+    // 只回话题的轮次：进度、用户就在话题里（含在话题里发起的查询）
+    const inTopic = Boolean(ctxTask) && (ctx.kind === 'progress' || ctx.kind === 'thread' || (isFollowUp(ctx) && !ctx.userMsgId && ctx.from !== 'done'));
+    // 攒着的话题记录发出去（发过的不再发第二次）
+    const flushThreads = async () => {
+      for (const [anchor, lines] of [...threadLines]) {
+        threadLines.delete(anchor);
+        const id = await send(lines.join('\n\n'), { replyTo: anchor });
+        if (id && askReq && anchor === ctxTask?.anchor) tagSent(this.state.data, id, askReq);
+      }
+    };
     // 一条回复按这一轮的去向发出去。now = 流式提前发（一写完就发）；否则攒到轮次结束和别的内容一起发。
     const deliverReply = async (text, now = false) => {
       if (!ctxTask) {
         if (now) await send(text, homeOpts()); else homeLines.push(text);
-      } else if (ctx.kind === 'progress' || ctx.kind === 'thread' || (isFollowUp(ctx) && !ctx.userMsgId && ctx.from !== 'done')) {
-        // 进度、用户就在话题里（含在话题里发起的查询）：只回话题
+      } else if (inTopic) {
         if (now && ctxTask.anchor) await send(text, { replyTo: ctxTask.anchor }); else toThread(ctxTask.anchor, text);
       } else if (ctx.kind === 'notice' || (isFollowUp(ctx) && ctx.userMsgId)) {
         // 用户回复了一条通知：回在他那条消息下面，再抄一份到话题
@@ -1279,18 +1289,31 @@ export class Router {
       const id = await send(homeLines.join('\n\n'), homeOpts());
       if (id && homeTask) { (this.state.data.notices ||= {})[id] = homeTask.id; this.state.save(); }
     }
-    // 发图：<image path="绝对路径"/>。任务相关的发在主聊天流（和通知在一起），其余跟着回复走
-    for (const m of outer.matchAll(/<image\b[^>]*\bpath\s*=\s*"([^"]+)"[^>]*\/?>/g)) {
+    // 发图、发文件：<image path="绝对路径"/>、<file path="绝对路径"/>，按写的先后一个个发，一个没发出去不影响后面的。
+    // 图片：任务相关的发在主聊天流（和通知在一起），其余跟着回复走。文件：同图片，但用户就在话题里时发在那个话题里
+    const fileOpts = () => {
+      if (!ctxTask) return homeOpts();
+      if (inTopic) return ctxTask.anchor ? { replyTo: ctxTask.anchor } : {};
+      return ctx.userInThread && ctx.userMsgId ? { replyTo: ctx.userMsgId } : {}; // 用户在通知下开的话题里回复
+    };
+    for (const [, tag, file] of outer.matchAll(/<(image|file)\b[^>]*\bpath\s*=\s*"([^"]+)"[^>]*\/?>/g)) {
+      if (tag === 'image') {
+        try {
+          if (!this.sendImage) throw new Error('当前通道不支持发图片');
+          await this.sendImage(chatId, file, ctxTask ? {} : homeOpts());
+          t.firstSendAt ||= Date.now();
+        } catch (e) { await send(`图片没发出去（${file}）：${e.message}`, ctxTask ? {} : homeOpts()); }
+        continue;
+      }
+      if (inTopic) await flushThreads(); // 发进话题的文件排在这一轮的回复后面
+      const opts = fileOpts(); // 没发出去的说明和文件发在同一个位置
       try {
-        if (!this.sendImage) throw new Error('当前通道不支持发图片');
-        await this.sendImage(chatId, m[1], ctxTask ? {} : homeOpts());
+        if (!this.sendFile) throw new Error('当前通道不支持发文件');
+        await this.sendFile(chatId, file, opts);
         t.firstSendAt ||= Date.now();
-      } catch (e) { await send(`图片没发出去（${m[1]}）：${e.message}`, ctxTask ? {} : homeOpts()); }
+      } catch (e) { await send(`文件没发出去（${file}）：${e.message}`, opts); }
     }
-    for (const [anchor, lines] of threadLines) {
-      const id = await send(lines.join('\n\n'), { replyTo: anchor });
-      if (id && askReq && anchor === ctxTask?.anchor) tagSent(this.state.data, id, askReq);
-    }
+    await flushThreads();
 
     if (ctx.kind === 'digest') {
       if (reply) this.onDigest?.(chatId);

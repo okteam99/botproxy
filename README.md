@@ -27,7 +27,7 @@
 | `im:message.group_msg` | 接收群里所有消息 | 项目群里每句话都得 @ bot |
 | `im:chat` | 自动建项目群和咨询群、改群名、读群成员名字 | 不能自动建群，要手动建群再发 `/bind <目录>`；别人来问问题时拉不了咨询群 |
 | `im:message.reactions:read` | 接收表情回复 | 在通知上点 OK 不算回复，要打字 |
-| `im:resource` | 把本机的图片发给你（logo、截图） | bot 发不了图，只能给路径或预览地址 |
+| `im:resource` | 把本机的图片和文件发给你（logo、截图、导出的 CSV） | bot 发不了图和文件，只能给路径或预览地址 |
 
 清单以 `src/scopes.mjs` 为准。bot 启动时会查应用已生效的权限：缺的项会在 owner 的私聊里说明，`botproxy status` 也会列出。
 

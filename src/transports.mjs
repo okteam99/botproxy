@@ -7,6 +7,35 @@ import { log, HOME } from './config.mjs';
 /** 用户发来的图片和文件存在这里，大总管和子任务按路径读。 */
 export const FILES_DIR = path.join(HOME, 'files');
 
+/** 飞书上传文件的上限：30MB，恰好等于时允许。 */
+export const MAX_FILE_BYTES = 30 * 1024 * 1024;
+
+const FILE_TYPES = new Map(Object.entries({ pdf: 'pdf', doc: 'doc', docx: 'doc', xls: 'xls', xlsx: 'xls', ppt: 'ppt', pptx: 'ppt', mp4: 'mp4', opus: 'opus' }));
+
+/** 按扩展名决定上传时的 file_type 和发消息时的 msg_type。两者必须对得上（mp4 → media，opus → audio），否则飞书报 230055。 */
+export function fileKind(file) {
+  const ext = path.extname(String(file)).slice(1).toLowerCase();
+  const fileType = FILE_TYPES.get(ext) || 'stream';
+  return { fileType, msgType: fileType === 'mp4' ? 'media' : fileType === 'opus' ? 'audio' : 'file' };
+}
+
+/**
+ * 上传前检查并打开文件，返回读取流；不合适的抛出能直接给用户看的原因。
+ * 先同步打开再建流：打不开时在这里就报错，不会变成流上没人接的 error 事件（那会让整个进程退出）。
+ */
+function openForUpload(file) {
+  let st;
+  try { st = fs.statSync(file); } catch (e) {
+    throw new Error(['ENOENT', 'ENOTDIR'].includes(e.code) ? '文件不存在' : `读不了这个文件（${e.code || e.message}）`);
+  }
+  if (!st.isFile()) throw new Error(st.isDirectory() ? '这是一个目录，不是普通文件' : '这不是普通文件');
+  if (!st.size) throw new Error('这是空文件，飞书不接收');
+  if (st.size > MAX_FILE_BYTES) throw new Error(`文件超过 30MB 的上限（实际 ${st.size} 字节）`);
+  let fd;
+  try { fd = fs.openSync(file, 'r'); } catch (e) { throw new Error(`读不了这个文件（${e.code || e.message}）`); }
+  return fs.createReadStream(file, { fd });
+}
+
 /** 本地终端：不连飞书，用来验证 router 与子任务。 */
 let groupSeq = 0;
 let msgSeq = 0;
@@ -53,6 +82,7 @@ export function consoleTransport() {
     async botMessages(chatId, sinceMs) { return botMsgs.filter((m) => m.chatId === chatId && m.at > sinceMs); },
     async history() { return [{ who: '小王', text: '线上 add 接口算出来不对，1+2 返回 -1', at: Date.now() - 600_000, id: 'h1' }, { who: '小王', text: '是 botproxy-smoke 那个项目', at: Date.now() - 540_000, id: 'h2' }]; },
     async sendImage(chatId, file, opts = {}) { console.log(`\n🤖 [${chatId}${opts.replyTo ? (opts.quote ? ` ↩回复 ${opts.replyTo}` : ` ↳话题 ${opts.replyTo}`) : ''}] 〔图片：${file}〕\n`); return { id: `m${++msgSeq}` }; },
+    async sendFile(chatId, file, opts = {}) { console.log(`\n🤖 [${chatId}${opts.replyTo ? (opts.quote ? ` ↩回复 ${opts.replyTo}` : ` ↳话题 ${opts.replyTo}`) : ''}] 〔文件：${file}〕\n`); return { id: `m${++msgSeq}` }; },
     async react(messageId, emoji) { console.log(`\n（给 ${messageId} 点了表情 ${emoji}）\n`); return 'r1'; },
     async unreact(messageId) { console.log(`\n（撤掉了 ${messageId} 上的表情）\n`); },
     async disbandGroup(chatId) { console.log(`\n（群 ${chatId} 已解散）\n`); },
@@ -398,6 +428,22 @@ export async function feishuTransport(cfg, lark) {
       }
       return this.deliver(chatId, 'image', JSON.stringify({ image_key: key }), opts.replyTo, opts.quote);
     },
+    /** 发一个本机的文件。需要应用有上传文件的权限（im:resource，和发图片同一个）。没发出去时抛出原因。 */
+    async sendFile(chatId, file, opts = {}) {
+      const { fileType, msgType } = fileKind(file);
+      const stream = openForUpload(file);
+      let key;
+      try {
+        const up = await client.im.v1.file.create({ data: { file_type: fileType, file_name: path.basename(file), file: stream } });
+        key = up?.file_key || up?.data?.file_key;
+        if (!key) throw new Error('飞书没有返回文件编号');
+      } catch (e) {
+        const msg = e?.response?.data?.msg || e.message;
+        log('upload file failed:', msg);
+        throw new Error(/scope|permission|Access denied/i.test(msg) ? `应用缺少上传文件的权限（im:resource），开通并发布新版本后再试。${msg}` : `上传失败：${msg}`);
+      } finally { stream.destroy(); }
+      return this.deliver(chatId, msgType, JSON.stringify({ file_key: key }), opts.replyTo, opts.quote, true);
+    },
     /** 群里现在有哪些人（open_id 列表）；群已经不存在时返回 null。 */
     async groupMembers(chatId) {
       try {
@@ -467,7 +513,12 @@ export async function feishuTransport(cfg, lark) {
       return names.get(chatId).get(openId) || '';
     },
     // quote = 普通的引用回复（留在对方那条消息所在的位置），否则回进话题
-    async deliver(chatId, msgType, content, replyTo, quote) {
+    // strict = 最终没发出去时抛出原因（缺省只记日志，返回空对象）
+    async deliver(chatId, msgType, content, replyTo, quote, strict = false) {
+      const checked = (res) => {
+        if (strict && !res?.data?.message_id) throw new Error(res?.msg || '飞书没有返回消息编号');
+        return res;
+      };
       const info = (res) => {
         const d = res?.data || {};
         if (replyTo && !loggedThreadKeys) { loggedThreadKeys = true; log('thread reply fields:', Object.keys(d).join(',')); }
@@ -475,15 +526,17 @@ export async function feishuTransport(cfg, lark) {
       };
       const create = () => client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chatId, msg_type: msgType, content } });
       try {
-        return info(replyTo
+        return info(checked(replyTo
           ? await client.im.v1.message.reply({ path: { message_id: replyTo }, data: { msg_type: msgType, content, reply_in_thread: !quote } })
-          : await create());
+          : await create()));
       } catch (e) {
+        let err = e;
         log('feishu send failed:', e?.response?.data?.msg || e.message);
         // 话题回不进去、引用回复发不出去（锚点或被引用的消息被撤回等）时退回主聊天流直接发，消息不能丢
         if (replyTo) {
-          try { return { id: (await create())?.data?.message_id }; } catch (e2) { log('feishu send fallback failed:', e2?.response?.data?.msg || e2.message); }
+          try { return { id: checked(await create())?.data?.message_id }; } catch (e2) { err = e2; log('feishu send fallback failed:', e2?.response?.data?.msg || e2.message); }
         }
+        if (strict) throw new Error(`发送失败：${err?.response?.data?.msg || err.message}`);
         return {};
       }
     },

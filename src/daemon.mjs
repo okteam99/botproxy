@@ -185,6 +185,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   // 确认请求号每次启动从 r1 重新数：上次启动时概况里带请求号的编号项已经对不上，丢掉（编号不重排）
   for (const g of Object.values(state.data.digests)) if (g?.items) g.items = g.items.filter((w) => !w.req);
   router.sendImage = transport.sendImage ? async (chatId, file, opts) => { const r = await transport.sendImage(chatId, file, opts); keep(chatId, r, `〔图片〕${file}`, opts); return r; } : null;
+  router.sendFile = transport.sendFile ? async (chatId, file, opts) => { const r = await transport.sendFile(chatId, file, opts); noteThread(opts, r); keep(chatId, r, `〔文件〕${file}`, opts); return r; } : null;
   // 解散当前群：只解散 bot 自己建的群（它是群主），并清掉这个群的绑定与记录
   const disband = async (chatId) => {
     const running = Object.values(state.data.tasks).filter((t) => t.chatId === chatId && (t.status === 'running' || t.status === 'queued'));

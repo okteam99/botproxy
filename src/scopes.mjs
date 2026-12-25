@@ -9,7 +9,7 @@ export const REQUIRED_SCOPES = [
   { scope: 'im:message.group_msg', any: ['im:message.group_msg', 'im:message.group_msg:readonly'], lose: '项目群里每句话都得 @ bot 才有反应，不 @ 的话它根本收不到；也取不到群聊记录' },
   { scope: 'im:chat', any: ['im:chat', 'im:chat:create'], lose: '不能自动建项目群和咨询群' },
   { scope: 'im:message.reactions:read', any: ['im:message.reactions:read'], lose: '在通知上点 OK 不算回复，只能打字' },
-  { scope: 'im:resource', any: ['im:resource', 'im:resource:upload'], lose: 'bot 发不了图片（截图、logo 只能给路径）' },
+  { scope: 'im:resource', any: ['im:resource', 'im:resource:upload'], lose: 'bot 发不了图片和文件（截图、logo、导出的文件只能给路径）' },
 ];
 
 export const REQUIRED_EVENTS = [
