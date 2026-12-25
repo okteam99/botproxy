@@ -33,7 +33,29 @@ function openForUpload(file) {
   if (st.size > MAX_FILE_BYTES) throw new Error(`文件超过 30MB 的上限（实际 ${st.size} 字节）`);
   let fd;
   try { fd = fs.openSync(file, 'r'); } catch (e) { throw new Error(`读不了这个文件（${e.code || e.message}）`); }
-  return fs.createReadStream(file, { fd });
+  // 只读检查时的那么多字节：上传长度由此定死，之后文件被删或被追加都不影响。变短了凑不够长度，飞书会一直等，所以当成读取出错
+  const stream = fs.createReadStream(file, { fd, start: 0, end: st.size - 1 });
+  stream.path = file; // 用 fd 建的流不带路径，SDK 要靠它填上传表单里的文件名
+  stream.on('end', () => { if (stream.bytesRead < st.size) stream.destroy(new Error('文件在读取过程中变短了')); });
+  return stream;
+}
+
+/**
+ * 检查并打开本机文件，交给 send(读取流) 上传，返回飞书给的编号；没成功时抛出能直接给用户看的原因。
+ * 读取流的错误从头到尾都有人接，并且一出错就算失败，不等 SDK：它要先换 token 才开始读流，流断了也不保证会返回。
+ */
+async function uploadLocal(file, what, send) {
+  const stream = openForUpload(file);
+  const broken = new Promise((_, reject) => stream.on('error', (e) => reject(new Error(`读取${what}时出错（${e.code || e.message}）`))));
+  try {
+    const key = await Promise.race([broken, send(stream)]);
+    if (!key) throw new Error(`飞书没有返回${what}编号`);
+    return key;
+  } catch (e) {
+    const msg = e?.response?.data?.msg || e.message;
+    log(`upload ${what} failed:`, msg);
+    throw new Error(/scope|permission|Access denied/i.test(msg) ? `应用缺少上传${what}的权限（im:resource），开通并发布新版本后再试。${msg}` : `上传失败：${msg}`);
+  } finally { stream.destroy(); }
 }
 
 /** 本地终端：不连飞书，用来验证 router 与子任务。 */
@@ -414,34 +436,21 @@ export async function feishuTransport(cfg, lark) {
       }
       return out.reverse();
     },
-    /** 发一张本机的图片。需要应用有上传图片的权限（im:resource）。 */
+    /** 发一张本机的图片。需要应用有上传图片的权限（im:resource）。没发出去时抛出原因。 */
     async sendImage(chatId, file, opts = {}) {
-      let key;
-      try {
-        const up = await client.im.v1.image.create({ data: { image_type: 'message', image: fs.createReadStream(file) } });
-        key = up?.image_key || up?.data?.image_key;
-        if (!key) throw new Error('飞书没有返回图片编号');
-      } catch (e) {
-        const msg = e?.response?.data?.msg || e.message;
-        log('upload image failed:', msg);
-        throw new Error(/scope|permission|Access denied/i.test(msg) ? `应用缺少上传图片的权限（im:resource），开通并发布新版本后再试。${msg}` : msg);
-      }
+      const key = await uploadLocal(file, '图片', async (image) => {
+        const up = await client.im.v1.image.create({ data: { image_type: 'message', image } });
+        return up?.image_key || up?.data?.image_key;
+      });
       return this.deliver(chatId, 'image', JSON.stringify({ image_key: key }), opts.replyTo, opts.quote);
     },
     /** 发一个本机的文件。需要应用有上传文件的权限（im:resource，和发图片同一个）。没发出去时抛出原因。 */
     async sendFile(chatId, file, opts = {}) {
       const { fileType, msgType } = fileKind(file);
-      const stream = openForUpload(file);
-      let key;
-      try {
+      const key = await uploadLocal(file, '文件', async (stream) => {
         const up = await client.im.v1.file.create({ data: { file_type: fileType, file_name: path.basename(file), file: stream } });
-        key = up?.file_key || up?.data?.file_key;
-        if (!key) throw new Error('飞书没有返回文件编号');
-      } catch (e) {
-        const msg = e?.response?.data?.msg || e.message;
-        log('upload file failed:', msg);
-        throw new Error(/scope|permission|Access denied/i.test(msg) ? `应用缺少上传文件的权限（im:resource），开通并发布新版本后再试。${msg}` : `上传失败：${msg}`);
-      } finally { stream.destroy(); }
+        return up?.file_key || up?.data?.file_key;
+      });
       return this.deliver(chatId, msgType, JSON.stringify({ file_key: key }), opts.replyTo, opts.quote, true);
     },
     /** 群里现在有哪些人（open_id 列表）；群已经不存在时返回 null。 */

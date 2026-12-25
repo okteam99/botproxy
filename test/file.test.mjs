@@ -1,4 +1,4 @@
-// 把本机文件直接发给用户：<file path="…"/> 从解析、路由到上传发送。SDK 全部是假的，不连飞书。
+// 把本机文件和图片直接发给用户：<file path="…"/>、<image path="…"/> 从解析、路由到上传发送。SDK 全部是假的，不连飞书。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -17,16 +17,23 @@ const sized = (name, bytes) => { const f = make(name, ''); fs.truncateSync(f, by
 
 const cfg = { router: { tools: [], ackAfterSec: 999 }, worker: { workspaceRoot: '/nonexistent-root', defaultEngine: 'claude' }, feishu: { appId: 'a', appSecret: 's', domain: 'feishu', allowedOpenIds: ['owner'] } };
 
-/** 假的 SDK：记下每次调用；upload / reply / create 可以换成抛错或返回别的。 */
-function fakeLark({ upload, reply, create } = {}) {
+/** 假的 SDK：记下每次调用；upload / reply / create 可以换成抛错或返回别的；reading(流) 在上传读取之前执行，用来制造读取中的意外。 */
+function fakeLark({ upload, reply, create, reading } = {}) {
   const calls = [];
   let n = 0;
   const ok = () => ({ code: 0, data: { message_id: `om${++n}` } });
   class Client {
     constructor() {
       this.im = { v1: {
-        image: { create: async (req) => { calls.push({ api: 'image' }); req.data.image.on('error', () => {}).destroy(); return { image_key: 'img_1' }; } },
+        image: { create: async ({ data }) => {
+          await reading?.(data.image);
+          let bytes = 0;
+          for await (const c of data.image) bytes += c.length;
+          calls.push({ api: 'image', type: data.image_type, bytes });
+          return { image_key: 'img_1' };
+        } },
         file: { create: async ({ data }) => {
+          await reading?.(data.file);
           let bytes = 0;
           for await (const c of data.file) bytes += c.length;
           calls.push({ api: 'upload', type: data.file_type, name: data.file_name, bytes });
@@ -204,6 +211,83 @@ test('恰好 30MB 允许', async () => {
   assert.deepEqual(msgs(), [['引用 u1', 'file', 'file_edge.bin']]);
 });
 
+test('图片不存在、是目录、非普通文件、空文件：不上传，说明原因并带上文件名，后面的标签照常', async () => {
+  fs.mkdirSync(path.join(dir, 'folder.png'));
+  const [good, csv] = [make('good.png'), make('after.csv')];
+  for (const [f, why] of [
+    [path.join(dir, 'missing.png'), '文件不存在'],
+    [path.join(make('plain2.txt'), 'child.png'), '文件不存在'],
+    [path.join(dir, 'folder.png'), '这是一个目录，不是普通文件'],
+    ['/dev/null', '这不是普通文件'],
+    [make('empty.png', ''), '这是空文件，飞书不接收'],
+  ]) {
+    const { say, msgs, calls } = await setup(`<reply>给你</reply><image path="${f}"/><image path="${good}"/><file path="${csv}"/>`);
+    await say();
+    assert.equal(calls.filter((c) => c.api === 'image').length, 1, f);
+    assert.deepEqual(msgs(), [['引用 u1', 'text', '给你'], ['主聊天流', 'text', `图片没发出去（${f}）：${why}`], ['主聊天流', 'image', 'img_1'], ['主聊天流', 'file', 'file_after.csv']]);
+  }
+});
+
+test('图片的发送位置不变：只有图片时引用原消息；任务话题里的图片和没发出去的说明都在主聊天流', async () => {
+  const png = make('p.png');
+  const raw = `<image path="${png}"/><image path="${dir}/none.png"/>`;
+  const failed = `图片没发出去（${dir}/none.png）：文件不存在`;
+  const main = await setup(raw);
+  await main.say();
+  assert.deepEqual(main.msgs(), [['引用 u1', 'image', 'img_1'], ['主聊天流', 'text', failed]]);
+  const topic = await setup(raw, { tasks: topicTasks() });
+  await topic.say({ taskId: 't1', kind: 'thread' });
+  assert.deepEqual(topic.msgs(), [['主聊天流', 'image', 'img_1'], ['主聊天流', 'text', failed]]);
+});
+
+// ---------- 读取过程中的意外 ----------
+const never = new Promise(() => {});
+const eio = () => Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+const BIG = 200_000; // 超过一次读取的量，保证「读到一半」
+
+test('图片和文件读到一半出错：不崩溃、有提示、不影响其他标签；SDK 不监听流、一直不返回也一样', async () => {
+  const [png, csv] = [make('half.png', 'x'.repeat(BIG)), make('half.csv', 'x'.repeat(BIG))];
+  const [png2, csv2] = [make('fine.png'), make('fine.csv')];
+  const failMidway = async (stream) => { for await (const c of stream.iterator({ destroyOnReturn: false })) { if (c.length) break; } stream.destroy(eio()); };
+  const modes = {
+    'SDK 自己也报错': failMidway,
+    'SDK 不监听流也不返回': async (stream) => { stream.destroy(eio()); await never; },
+  };
+  for (const [name, fail] of Object.entries(modes)) {
+    const reading = (stream) => (/half/.test(stream.path) ? fail(stream) : undefined);
+    const { say, msgs, calls } = await setup(`<reply>都在这</reply><image path="${png}"/><image path="${png2}"/><file path="${csv}"/><file path="${csv2}"/>`, { reading });
+    await say();
+    assert.deepEqual(msgs().map((m) => m[2]), ['都在这', `图片没发出去（${png}）：上传失败：读取图片时出错（EIO）`, 'img_1', `文件没发出去（${csv}）：上传失败：读取文件时出错（EIO）`, 'file_fine.csv'], name);
+    assert.deepEqual(calls.filter((c) => ['image', 'upload'].includes(c.api)).map((c) => c.bytes), [4, 4], name);
+  }
+});
+
+test('检查通过后文件被删或被追加：照检查时的内容发完；被截短：当成读取出错，不会一直等', async () => {
+  for (const [tag, ext, key] of [['image', 'png', 'img_1'], ['file', 'csv', 'file_gone.csv']]) {
+    for (const change of [(f) => fs.unlinkSync(f), (f) => fs.appendFileSync(f, 'more')]) {
+      const f = make(`gone.${ext}`, 'x'.repeat(BIG));
+      const { say, msgs, calls } = await setup(`<${tag} path="${f}"/>`, { reading: () => change(f) });
+      await say();
+      assert.deepEqual(msgs().map((m) => m[2]), [key]);
+      assert.equal(calls[0].bytes, BIG);
+    }
+    const f = make(`cut.${ext}`, 'x'.repeat(BIG));
+    // 真的 SDK 这时会一直等飞书回应：声明的长度没发够
+    const { say, msgs } = await setup(`<${tag} path="${f}"/>`, { reading: async (stream) => { fs.truncateSync(f, 10); stream.resume(); await never; } });
+    await say();
+    assert.equal(msgs().length, 1);
+    assert.match(msgs()[0][2], new RegExp(`cut\\.${ext}.*变短了`));
+  }
+});
+
+test('交给 SDK 的流带着路径和读取范围：上传表单里的文件名和长度靠它们', async () => {
+  const seen = [];
+  const [png, csv] = [make('meta.png', '12345'), make('meta.csv', '123')];
+  const { say } = await setup(`<image path="${png}"/><file path="${csv}"/>`, { reading: (s) => { seen.push([s.path, s.start, s.end]); } });
+  await say();
+  assert.deepEqual(seen, [[png, 0, 4], [csv, 0, 2]]);
+});
+
 // ---------- 上传、发送失败 ----------
 test('上传失败：说明原因；缺权限时点名要开的权限；没返回编号也算失败', async () => {
   const f = make('a.csv');
@@ -217,6 +301,19 @@ test('上传失败：说明原因；缺权限时点名要开的权限；没返�
     await say();
     assert.equal(msgs().length, 1);
     assert.equal(msgs()[0][1], 'text');
+    assert.match(msgs()[0][2], why);
+  }
+});
+
+test('图片上传失败：说明原因；缺权限时点名要开的权限', async () => {
+  const f = make('up.png');
+  for (const [reading, why] of [
+    [() => { throw apiError('image invalid'); }, /up\.png.*上传失败：image invalid/],
+    [() => { throw apiError('Access denied. One of the following scopes is required: [im:resource]'); }, /up\.png.*缺少上传图片的权限（im:resource）/],
+  ]) {
+    const { say, msgs } = await setup(`<image path="${f}"/>`, { reading });
+    await say();
+    assert.equal(msgs().length, 1);
     assert.match(msgs()[0][2], why);
   }
 });
