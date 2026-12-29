@@ -3,6 +3,7 @@ import { chunkText } from './parse.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { log, HOME } from './config.mjs';
+import { safeLarkLogger } from './redact.mjs';
 
 /** 用户发来的图片和文件存在这里，大总管和子任务按路径读。 */
 export const FILES_DIR = path.join(HOME, 'files');
@@ -210,7 +211,8 @@ export async function feishuTransport(cfg, lark) {
   if (!appId || !appSecret) throw new Error('缺少飞书 appId / appSecret：先 `botproxy init` 再编辑配置文件');
   if (!['feishu', 'lark'].includes(cfg.feishu.domain)) throw new Error(`feishu.domain 只能是 feishu 或 lark：${cfg.feishu.domain}`);
   const domain = cfg.feishu.domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu;
-  const client = new lark.Client({ appId, appSecret, domain });
+  const logger = safeLarkLogger({ secrets: [appSecret] }); // SDK 默认日志器会把带 app_secret 的 AxiosError 原样打印
+  const client = new lark.Client({ appId, appSecret, domain, logger });
   let botId;
   const seen = new Set();
   const startedAt = Date.now();
@@ -325,7 +327,7 @@ export async function feishuTransport(cfg, lark) {
           });
         },
       });
-      const ws = new lark.WSClient({ appId, appSecret, domain, loggerLevel: lark.LoggerLevel.info });
+      const ws = new lark.WSClient({ appId, appSecret, domain, logger, loggerLevel: lark.LoggerLevel.info });
       await ws.start({ eventDispatcher: dispatcher });
       log(`${cfg.feishu.domain} long connection started`);
     },
