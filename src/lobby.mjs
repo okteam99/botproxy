@@ -1,6 +1,6 @@
 // 私聊 = 前台。这里不派任务，只做一件事：问清用户要处理哪个项目（目录或 git 地址），
 // 找到或新建那个项目的群，把用户带过去。干活都在项目群里。
-import { rulesBlock, applyMemory, MEMORY_PROMPT } from './memory.mjs';
+import { rulesBlock, ruleReview, applyMemory, MEMORY_TAG, MEMORY_PROMPT } from './memory.mjs';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -142,13 +142,17 @@ export class Lobby {
     const mine = Object.values(this.state.data.tasks || {}).filter((t) => t.chatId === chatId).slice(-5).map((t) => `- ${t.id}「${t.title}」${t.status === 'running' ? '进行中' : '已结束'}`).join('\n');
     const input = `[用户消息]\n${text}${mine ? `\n\n【这个私聊里的任务】\n${mine}` : ''}\n\n【项目群】\n${this.overview(senderId)}\n\n【本机目录】（${this.cfg.worker.workspaceRoot} 之下）\n${this.localDirs()}${rulesBlock(this.state)}`;
     let raw;
-    try { raw = await this.ask(chatId, input); } catch (e) { return send(`出错了：${e.message}`); }
-    const note = applyMemory(this.state, raw, { by: senderId });
+    const review = ruleReview(this.state, text);
+    try { raw = await this.ask(chatId, input + (review?.prompt || '')); } catch (e) { return send(`出错了：${e.message}`); }
+    if (MEMORY_TAG.test(raw) && /\bchat="/.test(raw)) await this.refreshChats?.();
+    const note = applyMemory(this.state, raw, {
+      by: senderId, workspaceRoot: this.cfg.worker.workspaceRoot, resolveChat: this.resolveChat, review,
+    });
     const replies = [...raw.matchAll(/<reply>([\s\S]*?)<\/reply>/g)].map((m) => m[1].trim()).filter(Boolean);
     const attr = (tag, name) => (tag.match(new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"`)) || [])[1];
     const here = /<here\b[^>]*\/?>/.test(raw) && Boolean(this.onHere);
     const targets = [...raw.matchAll(/<open\b[^>]*\/?>/g)].map((m) => ({ target: attr(m[0], 'target'), create: Boolean(attr(m[0], 'create')), need: attr(m[0], 'need') })).filter((x) => x.target);
-    if (!replies.length && !targets.length && !here && raw.trim()) replies.push(raw.trim());
+    if (!replies.length && !targets.length && !here && !MEMORY_TAG.test(raw) && raw.trim()) replies.push(raw.trim());
     if (note) replies.unshift(note); // 「记为规则」和回复并成一条
     if (replies.length) await send(replies.join('\n\n'));
     // 排查类：就在这个私聊里做，把用户的原话交给大总管（它在这里开任务话题）

@@ -6,7 +6,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { stripCheck, splitNote, parseRouterOutput, slugify, replyStreamer, topLevel } from './parse.mjs';
 import { findTranscript, transcriptTail, promptChangeMin } from './session-prefix.mjs';
-import { rulesBlock, applyMemory, MEMORY_PROMPT } from './memory.mjs';
+import { rulesBlock, ruleReview, applyMemory, MEMORY_TAG, MEMORY_PROMPT } from './memory.mjs';
 import { tagSent, reactionCovers } from './sent.mjs';
 import { runClaudeStream, ClaudeSession, supportsSnapshotFlag } from './claude-proc.mjs';
 import { mergeBranch } from './merge.mjs';
@@ -290,7 +290,8 @@ export function mergeInputs(items) {
   const mentions = items.flatMap((it) => it.ctx.mentions || []).filter((m, i, all) => all.findIndex((x) => x.id === m.id) === i);
   const input = `[用户连发了 ${items.length} 条消息，下面按先后顺序给出；当作一次输入一起处理，回复一次]\n`
     + items.map((it, i) => `（第 ${i + 1} 条）${it.input}`).join('\n\n');
-  return { input, ctx: { ...last, msgIds: items.map((it) => it.ctx.msgId), mentions, realOwner: items.every((it) => it.ctx.realOwner) ? last.realOwner : false } };
+  const userText = items.map(it => it.ctx.userText ?? it.input).join('\n');
+  return { input, ctx: { ...last, userText, msgIds: items.map((it) => it.ctx.msgId), mentions, realOwner: items.every((it) => it.ctx.realOwner) ? last.realOwner : false } };
 }
 
 /** 先等一等再交给 router 的输入：用户发来的消息（有消息 id）。表情回应（没有消息 id）、/ 开头的指令、任务与系统事件都不等。 */
@@ -694,7 +695,7 @@ export class Router {
           + fs.readdirSync(this.cfg.worker.workspaceRoot, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith('.')).map((d) => d.name).slice(0, 80).join('  ');
       } catch { /* 读不到就不列 */ }
     }
-    dirs += rulesBlock(this.state, bound || alertProject, chatId);
+    dirs += rulesBlock(this.state, alertProject || bound, chatId);
     // 私聊里主人可以控制别的群（定规范、开关监控）：给出我所在的群和它们现在的规范
     if ((this.state.data.consults || {})[chatId]?.p2p) {
       const rules = this.state.data.rules || [];
@@ -1125,14 +1126,19 @@ export class Router {
     const onText = streamer ? (delta) => {
       for (const r of streamer.push(delta)) {
         // 这一轮要记规则时不提前发：「记为规则」要和回复并成一条
-        if (/<(remember|forget)\b/.test(streamer.text)) continue;
+        if (MEMORY_TAG.test(streamer.text)) continue;
         early.push(r);
         chain = chain.then(() => { clearAck(); return deliverReply(r, true); }).catch((e) => log('early reply failed:', e.message));
       }
     } : undefined;
+    const memoryTurn = isBossTurn(ctx) && !ctx.relay && !ctx.reaction;
+    const dir = this.state.data.bindings[chatId];
+    const review = memoryTurn && ruleReview(this.state, ctx.userText ?? input, {
+      dir, chatId, auto: !ctx.kind && !home && (!consult || this.state.data.consults[chatId].p2p),
+    });
     try {
       const status = await this.statusBlock(chatId, ctx.kind === 'alert' ? ctxTask?.project : undefined, ctx.kind === 'done' ? ctxTask : null);
-      raw = await this.ask(chatId, input + status, { onText, replied: () => early.length > 0, meta: t.io });
+      raw = await this.ask(chatId, input + status + (review?.prompt || ''), { onText, replied: () => early.length > 0, meta: t.io });
     } catch (e) {
       t.askMs = Date.now() - t.start;
       clearAck();
@@ -1167,11 +1173,13 @@ export class Router {
     // 任务结果已经交到 router 手里（由它转述给用户）
     if (ctx.kind === 'done' && tasksById[ctx.taskId]) tasksById[ctx.taskId].relayedAt = Date.now();
     // 记忆：只有 owner / 副 owner 说话的那一轮才能记规则
-    if (/<(remember|forget)\b/.test(outer)) {
-      const boss = !ctx.guest && (ctx.owner || ctx.kind === 'thread' || ctx.kind === 'notice') ;
-      if (!boss) log('dropped <remember>/<forget> from a non-owner turn');
+    if (review || MEMORY_TAG.test(outer)) {
+      if (!memoryTurn) log('dropped memory tags from a non-owner turn');
       else {
-        const note = applyMemory(this.state, outer, { dir: this.state.data.bindings[chatId], by: ctx.senderId, chatId, resolveChat: (n) => this.resolveChat(n) });
+        if (/\bchat="/.test(outer)) await this.refreshChats?.();
+        const note = applyMemory(this.state, outer, {
+          dir, workspaceRoot: this.cfg.worker.workspaceRoot, by: ctx.senderId, chatId, resolveChat: (n) => this.resolveChat(n), review,
+        });
         // 要引用用户消息的一轮：「记为规则」并进那条引用回复里，不另发一条
         if (note && quoteTo && !quoted) memoNote = note;
         else if (note) await send(note, home ? { replyTo: home } : undefined).catch(() => {}); // 在任务话题里说的：回在那个话题里，不发到主聊天流
@@ -1686,7 +1694,7 @@ export class Router {
   }
 
   async progressDirect(task, info) {
-    const ownerRules = info.ownerRules ?? rulesBlock(this.state, this.state.data.bindings?.[task.chatId] || task.project || task.cwd, task.chatId);
+    const ownerRules = info.ownerRules ?? rulesBlock(this.state, task.project || task.worktree?.repo || task.cwd, task.chatId);
     const input = progressInput(task, { ...info, ownerRules });
     const out = await this.runSmall(PROGRESS_PROMPT, input, { model: this.cfg.worker.progressModel || 'haiku', timeoutSec: 60 });
     const v = parseProgress(out);
