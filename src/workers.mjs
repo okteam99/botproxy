@@ -2,6 +2,7 @@ import { rulesBlock } from './memory.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { paths, log, HOME, MODEL_DEFAULTS, RESUME_CHECK_DEFAULTS } from './config.mjs';
@@ -19,10 +20,36 @@ export const LOOKUP_TOOLS = ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'B
 /** 请求方断开期间到的答复留多久（毫秒）：过了就作废，再请求要重新问。 */
 const UNCLAIMED_MS = 10 * 60_000;
 
-/** 改代码的任务整个放行的工具：命令和改文件都不逐条确认。 */
-export const OPEN_TOOLS = ['Bash', 'Read', 'Edit', 'Write', 'NotebookEdit', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Agent', 'Skill'];
+// Claude Code 会在 git worktree 里加载主仓库的本地 MCP。授权要指定服务名，mcp__* 不能用作 allow。
+const OPEN_BUILTINS = ['Bash', 'Read', 'Edit', 'Write', 'NotebookEdit', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Agent', 'Skill'];
+export const OPEN_TOOLS = [...OPEN_BUILTINS, 'mcp__linear__*'];
+const LINEAR_READ = ['mcp__linear__Get*', 'mcp__linear__List*', 'mcp__linear__Search*'];
+// 普通 lookup 和 locked 任务还会加载本机的权限设置。显式禁用 Linear 的写操作，优先于已有的 allow。
+const LINEAR_WRITE = [
+  'Add', 'Bulk', 'Create', 'Delete', 'Edit', 'Enable', 'Merge', 'Pin', 'Post', 'Prepare', 'Prompt',
+  'Remove', 'Rerun', 'Resolve', 'Restore', 'Retire', 'Retry', 'Run', 'Save', 'Set', 'Share', 'Stop',
+  'Submit', 'Update', 'Upsert',
+].map((verb) => `mcp__linear__${verb}*`);
 /** 只读任务预先放行的工具（Bash 不在里面）。 */
 const READ_TOOLS = ['Read', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Agent'];
+
+// 受限 lookup 不读 settings，连带也看不到本地 MCP。只为已登记的项目补回官方地址，
+// 不把配置里的 headers、环境变量或其他服务器传进命令行。OAuth 仍由 Claude 自己处理。
+function lookupMcpArgs(dir) {
+  const file = path.join(process.env.CLAUDE_CONFIG_DIR || os.homedir(), '.claude.json');
+  const url = 'https://mcp.linear.app/mcp';
+  try {
+    const { projects } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!projects) return [];
+    const project = projects[repoInfo(dir)?.root || fs.realpathSync(dir)];
+    if (!project || project.disabledMcpServers?.includes('linear')) return [];
+    const server = project.mcpServers?.linear;
+    if (server?.type === 'http' && server.url === url) {
+      return ['--mcp-config', JSON.stringify({ mcpServers: { linear: { type: 'http', url } } })];
+    }
+  } catch { /* 未配置或配置不可读，保持隔离 */ }
+  return [];
+}
 
 /** claudeArgs 里和权限有关的参数（带一个值）：权限由 bot 自己定，配置文件里旧的写法不再生效。 */
 /** codex 任务的参数：旧配置里的缺省值（workspace-write 沙箱，连不了网、出不了工作区）按「没配」处理，换成不加沙箱。 */
@@ -627,8 +654,8 @@ export class Workers {
     if (taskModel) args.push('--model', taskModel);
     args.push('--add-dir', path.join(HOME, 'files')); // 用户发来的图片和文件
     if (locked) {
-      args.push('--permission-mode', 'default', '--allowedTools', [...READ_TOOLS, `Bash(node ${BIN} ask:*)`, `Bash(node ${BIN} preview:*)`].join(','),
-        '--disallowedTools', 'Edit,Write,NotebookEdit');
+      args.push('--permission-mode', 'default', '--allowedTools', [...READ_TOOLS, ...LINEAR_READ, `Bash(node ${BIN} ask:*)`, `Bash(node ${BIN} preview:*)`].join(','),
+        '--disallowedTools', ['Edit', 'Write', 'NotebookEdit', ...LINEAR_WRITE].join(','));
     } else {
       args.push('--permission-mode', 'acceptEdits', '--allowedTools', OPEN_TOOLS.join(','));
     }
@@ -669,11 +696,17 @@ export class Workers {
     return `${s}\n\n[这次的指令]\n`;
   }
 
-  /** 查询小兵的启动参数：工具只有 LOOKUP_TOOLS，缺省权限模式，只预先放行不会改东西的那几个；不读用户和项目的设置文件，免得里面放行了写操作。 */
-  lookupArgs() {
-    return ['-p', '--output-format', 'stream-json', '--verbose',
-      '--tools', LOOKUP_TOOLS.join(','), '--allowedTools', LOOKUP_TOOLS.filter((t) => t !== 'Bash').join(','),
-      '--permission-mode', 'default', '--strict-mcp-config', '--setting-sources', '', '--add-dir', path.join(HOME, 'files')];
+  /** open 只影响内置工具（例如可执行 kubectl），两类查询都只放行 Linear 查询。 */
+  lookupArgs(dir, open = false) {
+    const args = ['-p', '--output-format', 'stream-json', '--verbose', '--add-dir', path.join(HOME, 'files'),
+      '--disallowedTools', LINEAR_WRITE.join(',')];
+    if (open) {
+      args.push('--permission-mode', 'acceptEdits', '--allowedTools', [...OPEN_BUILTINS, ...LINEAR_READ].join(','));
+    } else {
+      args.push('--tools', LOOKUP_TOOLS.join(','), '--allowedTools', [...LOOKUP_TOOLS.filter((t) => t !== 'Bash'), ...LINEAR_READ].join(','),
+        '--permission-mode', 'default', '--strict-mcp-config', '--setting-sources', '', ...lookupMcpArgs(dir));
+    }
+    return args;
   }
 
   /** 查询小兵的环境变量：不带任务号和确认通道（它不能请求确认）。 */
@@ -713,12 +746,11 @@ export class Workers {
     const dir = this.resolveCwd(cwd);
     const lookup = { id, chatId, prompt, cwd: dir, kind: isRun ? 'run' : 'lookup', startedAt: Date.now(), steps: [], stepCount: 0 };
     const input = isRun ? prompt + RUN_NOTE + rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || dir, chatId) : prompt
-      + '\n\n[查询说明] 这是一次只读查询：可以读文件、搜索、上网查资料、执行查看类命令；不能修改任何文件，也不要跑测试、构建或安装依赖。'
+      + '\n\n[查询说明] 这是一次只读查询：可以读文件、搜索、上网查资料、执行查看类命令；不能修改任何文件或 Linear 等外部系统的数据，也不要跑测试、构建或安装依赖。'
       + '会改东西的命令系统会直接拒绝，不要换写法绕过去；也不要读密钥文件（.env、私钥、bot 的 config.json 这类），需要它们才能回答时在结论里照实说。'
       + '项目根目录如果有 CLAUDE.md / AGENTS.md，需要了解项目约定时自己去读。查完直接给出结论和依据（文件路径、行号、链接），没查到的地方照实说。'
       + rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || dir, chatId);
-    // open：工具不受限（和动手小兵一样），能跑 kubectl 这类命令；只有配置 consult.guestReadOnly 打开时提问人起头的查询才只读
-    const args = isRun ? this.runArgs(resume) : open ? this.runArgs(null) : this.lookupArgs();
+    const args = isRun ? this.runArgs(resume) : this.lookupArgs(dir, open);
     if ((isRun && model) || lc.model) args.push('--model', (isRun && model) || lc.model);
     const child = spawn('claude', args, { cwd: dir, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: this.lookupEnv() });
     this.lookups.set(id, lookup);

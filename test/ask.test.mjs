@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'botproxy-ask-'));
 process.env.BOTPROXY_HOME = path.join(tmp, 'home');
+process.env.CLAUDE_CONFIG_DIR = tmp;
+delete process.env.BASH_MAX_TIMEOUT_MS; // 从 botproxy 任务里跑测试时，别继承外层任务的超时
 const BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
 // 假的 claude：记下参数和环境；指令里有 DO_ASK 就真的执行 `botproxy ask`，同意了才「推送」；有 NO_ASK 就直接改文件；有 HANG 就不结束
 const bin = path.join(tmp, 'bin');
@@ -43,6 +45,7 @@ fs.mkdirSync(root, { recursive: true });
 
 const { Router, describeApproval, routerPrompt } = await import('../src/router.mjs');
 const { Workers, LOOKUP_TOOLS, OPEN_TOOLS, stripPermissionArgs, askRules } = await import('../src/workers.mjs');
+const { git } = await import('../src/worktree.mjs');
 const { askApproval, askResult } = await import('../src/ask.mjs');
 const { paths, ensureHome, DEFAULT_CONFIG } = await import('../src/config.mjs');
 ensureHome();
@@ -231,11 +234,27 @@ test('子代理不提请求时命令不会被拦：不产生确认请求，route
   assert.equal(args[args.indexOf('--allowedTools') + 1], OPEN_TOOLS.join(','));
   for (const t of ['Bash', 'Edit', 'Write']) assert.ok(OPEN_TOOLS.includes(t), t);
   for (const gone of ['--permission-prompt-tool', '--mcp-config', '--settings', 'bypassPermissions', '--disallowedTools']) assert.ok(!args.includes(gone), gone);
-  assert.ok(!args.some((a) => /permission-prompt-tool|mcp__/.test(a)));
+  assert.ok(!args.some((a) => /permission-prompt-tool|mcp__x__y/.test(a)));
+  assert.deepEqual(OPEN_TOOLS.filter((t) => t.startsWith('mcp__')), ['mcp__linear__*']);
   assert.deepEqual(env, { task: 'ship', socket: paths.socket, bashMax: String(6 * 60_000) });
   // 任务前言里写清了哪些事要先请求确认、怎么请求
   assert.match(input, /\[确认规则\] 你的命令不会被预先检查/);
   assert.ok(input.includes(`node ${BIN} ask "要做什么、为什么"`));
+});
+
+test('Claude write 任务在独立 worktree 放行 Linear，保留 Claude 对项目 MCP 的自动加载', async () => {
+  const r = rig();
+  await new Promise((ok) => r.workers.server.once('listening', ok));
+  git(r.dir, 'init', '-q', '-b', 'main');
+  git(r.dir, '-c', 'user.name=test', '-c', 'user.email=t@example.com', 'commit', '--allow-empty', '-qm', 'init');
+  const before = logged().length;
+  const task = r.start('查团队');
+  await until(() => r.done.length === 1);
+  assert.equal(task.cwd, task.worktree.path);
+  assert.notEqual(task.cwd, r.dir);
+  const { args } = logged()[before];
+  assert.ok(args[args.indexOf('--allowedTools') + 1].split(',').includes('mcp__linear__*'));
+  for (const flag of ['--strict-mcp-config', '--setting-sources', '--mcp-config']) assert.ok(!args.includes(flag), flag);
 });
 
 test('确认规则写全了要先请求确认的事；旧配置里的权限参数不再生效；只读任务照旧不给写文件的工具', () => {
@@ -256,10 +275,12 @@ test('确认规则写全了要先请求确认的事；旧配置里的权限参�
   assert.deepEqual(open, workers.prefixArgs('', 'write'));
   // 提问人起头的任务（locked）才只读
   const read = workers.prefixArgs('', 'read', true);
-  assert.equal(read[read.indexOf('--disallowedTools') + 1], 'Edit,Write,NotebookEdit');
+  const denied = read[read.indexOf('--disallowedTools') + 1].split(',');
+  for (const t of ['Edit', 'Write', 'NotebookEdit', 'mcp__linear__Create*', 'mcp__linear__Update*']) assert.ok(denied.includes(t), t);
   // 靠工具范围保证只读：Bash 不整个放行，只放行 botproxy ask / preview
   assert.equal(read[read.indexOf('--permission-mode') + 1], 'default');
   const allowed = read[read.indexOf('--allowedTools') + 1].split(',');
+  assert.deepEqual(allowed.filter((t) => t.startsWith('mcp__')), ['mcp__linear__Get*', 'mcp__linear__List*', 'mcp__linear__Search*']);
   for (const t of ['Bash', 'Edit', 'Write', 'NotebookEdit']) assert.ok(!allowed.includes(t), t);
   assert.ok(allowed.includes(`Bash(node ${BIN} ask:*)`));
   assert.ok(!read.includes('bypassPermissions'));
@@ -286,7 +307,8 @@ test('查询小兵仍然不能写文件：没有写文件的工具，Bash 不放
   assert.equal(r.lookupsDone[0].status, 'done');
   const { args, env, input } = logged()[before];
   assert.equal(args[args.indexOf('--tools') + 1], 'Read,Glob,Grep,WebSearch,WebFetch,Bash');
-  assert.equal(args[args.indexOf('--allowedTools') + 1], 'Read,Glob,Grep,WebSearch,WebFetch'); // Bash 不预先放行：只有 claude 自己认定只读的命令能跑
+  const allowed = args[args.indexOf('--allowedTools') + 1].split(',');
+  assert.deepEqual(allowed.filter((t) => !t.startsWith('mcp__')), ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch']); // Bash 不预先放行
   assert.equal(args[args.indexOf('--permission-mode') + 1], 'default');
   assert.equal(args[args.indexOf('--setting-sources') + 1], ''); // 不读用户和项目的设置，免得里面放行了写操作
   for (const gone of ['bypassPermissions', 'acceptEdits', '--dangerously-skip-permissions', '--permission-prompt-tool', '--mcp-config', '--settings']) assert.ok(!args.includes(gone), gone);

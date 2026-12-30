@@ -8,6 +8,7 @@ import path from 'node:path';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'botproxy-lookup-'));
 process.env.BOTPROXY_HOME = path.join(tmp, 'home');
+process.env.CLAUDE_CONFIG_DIR = tmp;
 // 假的 claude：把收到的参数记下来，按指令里的关键字决定行为
 const bin = path.join(tmp, 'bin');
 const argLog = path.join(tmp, 'args.log');
@@ -217,6 +218,16 @@ function realWorkers(lookup = {}) {
   return { w, state, done, approvals, next };
 }
 const lastArgs = () => JSON.parse(fs.readFileSync(argLog, 'utf8').trim().split('\n').pop());
+const tools = (args, flag) => args[args.indexOf(flag) + 1].split(',');
+
+function assertLinearReadOnly(args) {
+  assert.deepEqual(tools(args, '--allowedTools').filter((t) => t.startsWith('mcp__')),
+    ['mcp__linear__Get*', 'mcp__linear__List*', 'mcp__linear__Search*']);
+  const denied = tools(args, '--disallowedTools');
+  for (const verb of ['Create', 'Delete', 'Update', 'Bulk', 'Edit', 'Merge', 'Save']) {
+    assert.ok(denied.includes(`mcp__linear__${verb}*`), verb);
+  }
+}
 
 test('小兵：只读参数、在原目录跑、不建 worktree、不进任务记录，结束有结果', async () => {
   const { w, state, next } = realWorkers();
@@ -229,7 +240,8 @@ test('小兵：只读参数、在原目录跑、不建 worktree、不进任务�
   const { args, cwd, input } = lastArgs();
   assert.equal(fs.realpathSync(cwd), fs.realpathSync(path.join(root, 'proj')));
   assert.equal(args[args.indexOf('--tools') + 1], 'Read,Glob,Grep,WebSearch,WebFetch,Bash');
-  assert.equal(args[args.indexOf('--allowedTools') + 1], 'Read,Glob,Grep,WebSearch,WebFetch'); // Bash 不预先放行
+  assertLinearReadOnly(args);
+  assert.ok(!tools(args, '--allowedTools').includes('Bash'));
   assert.equal(args[args.indexOf('--permission-mode') + 1], 'default');
   assert.ok(args.includes('--strict-mcp-config'));
   assert.equal(args[args.indexOf('--setting-sources') + 1], '');
@@ -240,6 +252,44 @@ test('小兵：只读参数、在原目录跑、不建 worktree、不进任务�
   assert.equal(w.lookupsRunning().length, 0);
   assert.equal(w.procs.size, 0);
   assert.deepEqual(fs.readdirSync(root), ['proj']); // 没有 worktree 目录
+});
+
+test('普通 lookup 保留命令权限，Linear 与受限查询一样只预授权读取，不沿用 run 的全量授权', async () => {
+  const { w, next } = realWorkers();
+  w.startLookup({ id: 'Q2', chatId: 'c1', prompt: '查团队', cwd: root, open: true });
+  await next();
+  const { args, input } = lastArgs();
+  assertLinearReadOnly(args);
+  assert.ok(tools(args, '--allowedTools').includes('Bash'));
+  assert.ok(!args.includes('--strict-mcp-config') && !args.includes('--resume'));
+  assert.match(input, /不能修改任何文件或 Linear/);
+});
+
+test('受限 lookup 只带本项目已登记的 Linear 官方地址，不带凭据、其他服务器或 settings', async () => {
+  const { w, next } = realWorkers();
+  const dir = fs.realpathSync(path.join(root, 'proj'));
+  const file = path.join(tmp, '.claude.json');
+  const linear = { type: 'http', url: 'https://mcp.linear.app/mcp' };
+  const configure = (server, disabledMcpServers = []) => fs.writeFileSync(file, JSON.stringify({ projects: { [dir]: {
+    mcpServers: { linear: server, other: { command: 'other' } }, disabledMcpServers,
+  } } }));
+  configure({ ...linear, headers: { Authorization: 'private-header' } });
+  w.startLookup({ id: 'Q3', chatId: 'c1', prompt: '查团队', cwd: dir });
+  await next();
+  const { args } = lastArgs();
+  assertLinearReadOnly(args);
+  assert.ok(args.includes('--strict-mcp-config'));
+  assert.equal(args[args.indexOf('--setting-sources') + 1], '');
+  assert.deepEqual(JSON.parse(args[args.indexOf('--mcp-config') + 1]), { mcpServers: { linear } });
+  assert.ok(!args.join(' ').includes('private-header'));
+  assert.ok(!w.lookupArgs(root).includes('--mcp-config'));
+  configure(linear, ['linear']);
+  assert.ok(!w.lookupArgs(dir).includes('--mcp-config'));
+  configure({ ...linear, url: linear.url + '-other' });
+  assert.ok(!w.lookupArgs(dir).includes('--mcp-config'));
+  fs.writeFileSync(file, '{');
+  assert.ok(!w.lookupArgs(dir).includes('--mcp-config'));
+  fs.unlinkSync(file);
 });
 
 test('小兵：失败和超时都回事件', async () => {
@@ -354,6 +404,7 @@ test('动手小兵：整个放行的参数、能 resume、指定模型；并发�
   const { args, input } = fs.readFileSync(argLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.input.startsWith('建个目录')).pop();
   assert.equal(args[args.indexOf('--permission-mode') + 1], 'acceptEdits');
   assert.match(args[args.indexOf('--allowedTools') + 1], /^Bash,Read,Edit,Write/);
+  assert.deepEqual(tools(args, '--allowedTools').filter((t) => t.startsWith('mcp__')), ['mcp__linear__*']);
   assert.equal(args[args.indexOf('--resume') + 1], 'sess-9');
   assert.equal(args[args.indexOf('--model') + 1], 'sonnet');
   assert.ok(!args.includes('--tools') && !args.includes('--setting-sources'));
