@@ -34,6 +34,33 @@ export function openCodexArgs(args) {
   const old = a.length === 2 && a[0] === '--sandbox' && a[1] === 'workspace-write';
   return !a.length || old ? ['--sandbox', 'danger-full-access'] : a;
 }
+
+// codex exec 有、codex exec resume 没有的参数（按 codex-cli 0.177 的 --help 核对）：带值的和不带值的
+const RESUME_DROP_VALUE = ['--profile', '-p', '--cd', '-C', '--add-dir', '--local-provider', '--color'];
+const RESUME_DROP_FLAG = ['--oss', '--approve-for-me', '--version', '-V'];
+
+/**
+ * 续接 codex 任务的参数：codex exec resume 不认 --sandbox / -s，换成等价的 -c sandbox_mode=…，
+ * 让续接后的沙箱和新开任务时一致；resume 不支持、也没有等价写法的参数（--profile、--cd、--add-dir 等）去掉。
+ */
+export function resumeCodexArgs(args) {
+  const a = args || [];
+  const out = [];
+  for (let i = 0; i < a.length; i++) {
+    const arg = a[i];
+    const [flag, inline] = arg.startsWith('--') && arg.includes('=') ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)] : [arg, undefined];
+    const value = () => (inline !== undefined ? inline : a[++i]);
+    if (flag === '--sandbox' || flag === '-s') {
+      const mode = value();
+      if (mode) out.push('-c', `sandbox_mode=${JSON.stringify(mode)}`);
+    } else if (RESUME_DROP_VALUE.includes(flag)) {
+      value();
+    } else if (!RESUME_DROP_FLAG.includes(flag)) {
+      out.push(arg);
+    }
+  }
+  return out;
+}
 const PERMISSION_FLAGS = ['--permission-mode', '--allowedTools', '--allowed-tools', '--permission-prompt-tool'];
 
 /** 从 claude 参数里拿掉权限相关的参数（--flag x 与 --flag=x 两种写法）和 --dangerously-skip-permissions。 */
@@ -439,7 +466,7 @@ export class Workers {
       cmd = 'codex';
       const codexArgs = lock ? ['--sandbox', 'read-only'] : openCodexArgs(this.cfg.codexArgs);
       args = prev && !freshReason
-        ? ['exec', 'resume', prev.sessionId, '--skip-git-repo-check', '-o', outFile, ...codexArgs, '-']
+        ? ['exec', 'resume', prev.sessionId, '--skip-git-repo-check', '-o', outFile, ...resumeCodexArgs(codexArgs), '-']
         : ['exec', '--skip-git-repo-check', '--json', '-o', outFile, ...codexArgs, '-'];
     }
 

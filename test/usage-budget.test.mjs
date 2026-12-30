@@ -335,3 +335,53 @@ test('「▶ 已开始」带上模型；换了新会话时说明原因；/status
   assert.match(sys, /- model 可选，只对 claude 引擎有效：系统按 mode 自动选模型（只读任务用 sonnet，改代码的用 opus），平常不用写。/);
   assert.match(sys, /明显很难的活（大范围重构、疑难 bug、核心流程改造）才写 model="fable"/);
 });
+
+// ---------- codex 续接的参数 ----------
+// codex exec resume 不认 --sandbox / --profile / --cd / --add-dir 等（按 codex-cli 0.177 的 --help 核对）
+const RESUME_UNSUPPORTED = ['--sandbox', '-s', '--profile', '-p', '--cd', '-C', '--add-dir', '--oss', '--local-provider', '--approve-for-me', '--color'];
+
+test('resumeCodexArgs：--sandbox / -s（含 --sandbox=x 写法）换成 -c sandbox_mode，resume 不支持的参数去掉，其余照传', async () => {
+  const { resumeCodexArgs } = await import('../src/workers.mjs');
+  assert.deepEqual(resumeCodexArgs(['--sandbox', 'danger-full-access']), ['-c', 'sandbox_mode="danger-full-access"']);
+  assert.deepEqual(resumeCodexArgs(['-s', 'read-only']), ['-c', 'sandbox_mode="read-only"']);
+  assert.deepEqual(resumeCodexArgs(['--sandbox=workspace-write', '-c', 'sandbox_workspace_write.network_access=true']),
+    ['-c', 'sandbox_mode="workspace-write"', '-c', 'sandbox_workspace_write.network_access=true']);
+  assert.deepEqual(resumeCodexArgs(['--profile', 'x', '-C', '/a', '--add-dir=/b', '--oss', '--color', 'never', '-m', 'gpt-5', '--dangerously-bypass-approvals-and-sandbox']),
+    ['-m', 'gpt-5', '--dangerously-bypass-approvals-and-sandbox']);
+  assert.deepEqual(resumeCodexArgs([]), []);
+  assert.deepEqual(resumeCodexArgs(), []);
+});
+
+test('codex 新开任务的参数不变；续接时不带 resume 不支持的参数，沙箱用 -c sandbox_mode 保持一致（只读任务续接仍是 read-only）', async () => {
+  const r = rig();
+  const before = calls().length;
+  const fresh = r.workers.start({ chatId: 'c1', cwd: r.repo, title: 'codex', mode: 'write', prompt: '做', engine: 'codex' });
+  await until(() => fresh.status !== 'running', 'codex 新任务结束');
+  const nc = calls().slice(before).find((x) => x.codex);
+  const out = nc.args[nc.args.indexOf('-o') + 1];
+  assert.deepEqual(nc.args, ['exec', '--skip-git-repo-check', '--json', '-o', out, '--sandbox', 'danger-full-access', '-']);
+
+  const old = (id, locked) => ({ id, slug: id, chatId: 'c1', title: '旧', engine: 'codex', mode: locked ? 'read' : 'write', locked, project: r.repo, projectKey: r.repo, cwd: r.repo, status: 'done', sessionId: `sid-${id}`, startedAt: Date.now() - 60_000, endedAt: Date.now() - 30_000, closedAt: Date.now() });
+  for (const [id, locked, mode] of [['cx-open', false, 'danger-full-access'], ['cx-lock', true, 'read-only']]) {
+    r.state.data.tasks[id] = old(id, locked);
+    const b = calls().length;
+    const t = r.workers.start({ chatId: 'c1', cwd: r.repo, title: '续', mode: locked ? 'read' : 'write', prompt: '接着', engine: 'codex', resume: id });
+    await until(() => t.status !== 'running', `续接 ${id} 结束`);
+    const rc = calls().slice(b).find((x) => x.codex);
+    assert.ok(rc, `${id} 启动了 codex`);
+    assert.deepEqual(rc.args.slice(0, 3), ['exec', 'resume', `sid-${id}`]);
+    for (const bad of RESUME_UNSUPPORTED) assert.ok(!rc.args.some((a) => a === bad || a.startsWith(`${bad}=`)), `${id} 续接参数里不该有 ${bad}：${rc.args.join(' ')}`);
+    const ci = rc.args.indexOf('-c');
+    assert.equal(rc.args[ci + 1], `sandbox_mode="${mode}"`);
+    assert.equal(rc.args[rc.args.length - 1], '-');
+  }
+
+  // 自己配了 codexArgs：新开照原样传，续接时 --sandbox 换成 -c，别的 -c 照传
+  const custom = rig({ codexArgs: ['--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=true'] });
+  custom.state.data.tasks['cx-custom'] = { ...old('cx-custom', false), project: custom.repo, projectKey: custom.repo, cwd: custom.repo };
+  const b2 = calls().length;
+  const t2 = custom.workers.start({ chatId: 'c1', cwd: custom.repo, title: '续', mode: 'write', prompt: '接着', engine: 'codex', resume: 'cx-custom' });
+  await until(() => t2.status !== 'running', '自定义参数续接结束');
+  const cc = calls().slice(b2).find((x) => x.codex);
+  assert.deepEqual(cc.args.slice(-5), ['-c', 'sandbox_mode="workspace-write"', '-c', 'sandbox_workspace_write.network_access=true', '-']);
+});
