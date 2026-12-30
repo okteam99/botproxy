@@ -117,6 +117,55 @@ test('缺省上限：同一项目 10 个、所有项目合计 50 个、排队最
 });
 
 // ---------- 排队与自动启动 ----------
+test('非 git 目录和没有提交的仓库：write 在原目录执行，子代理收到直接改的说明', async (t) => {
+  const plain = fs.mkdtempSync(path.join(root, 'plain-'));
+  const empty = fs.mkdtempSync(path.join(root, 'empty-'));
+  git(empty, 'init', '-q');
+  const r = rig({ dir: plain });
+  const launch = t.mock.method(r.workers, 'launch');
+  for (const cwd of [plain, empty]) {
+    const task = r.start('direct', '改文件', { mode: 'write', cwd });
+    assert.equal(task.status, 'running');
+    assert.equal(task.cwd, cwd);
+    assert.ok(!task.worktree);
+    const { input } = launch.mock.calls.at(-1).arguments[0];
+    assert.match(input, /\[工作区说明\].*原目录直接改.*改动立刻生效.*没有.*分支.*不用提交.*不要动.*无关的文件/);
+  }
+  await r.idle();
+});
+
+test('同一非 git 目录的 write 排队，read 可以并行，前一个 write 结束后自动启动下一个', async (t) => {
+  const dir = fs.mkdtempSync(path.join(root, 'direct-'));
+  const r = rig({ dir, raws: [TASK('direct-a', hold('direct-a'), 'write') + TASK('direct-b', hold('direct-b'), 'write')] });
+  t.after(() => { release('direct-a'); release('direct-b'); });
+  await r.user('改两处');
+  const a = r.T('direct-a'), b = r.T('direct-b');
+  assert.equal(a.status, 'running');
+  assert.equal(b.status, 'queued');
+  assert.ok(r.sent.some(m => m.text.startsWith('⏳ direct-b') && m.text.includes('⏳ 排队中')));
+  const read = r.start('direct-read', '查看');
+  assert.equal(read.status, 'running');
+  await until(() => read.status === 'done');
+  assert.equal(b.status, 'queued', 'read 结束不能让第二个 write 提前启动');
+  release('direct-a');
+  await until(() => b.status === 'running', '第二个 write 自动启动');
+  assert.equal(a.status, 'done');
+  release('direct-b');
+  await r.idle();
+  assert.equal(b.status, 'done');
+  assert.equal(r.sent.filter(m => m.text.startsWith('▶ direct-b 排队约')).length, 1);
+});
+
+test('有提交的 git 仓库可同时运行多个 write，各用独立的 worktree', async () => {
+  const r = rig();
+  const a = r.start('git-a', '改文件', { mode: 'write' });
+  const b = r.start('git-b', '改文件', { mode: 'write' });
+  assert.equal(a.status, 'running');
+  assert.equal(b.status, 'running');
+  assert.notEqual(a.worktree.path, b.worktree.path);
+  await r.idle();
+});
+
 test('超过同一项目的上限：排队而不是拒绝；名额空出来后按先后顺序自动启动', async () => {
   const { workers, start, T, idle } = rig({ worker: { maxPerProject: 1 } });
   assert.equal(start('q-a', hold('q-a')).status, 'running');

@@ -295,10 +295,11 @@ export class Workers {
   }
 
   /** 这个项目现在还能不能再启动一个任务：能就返回 ''，不能返回原因（给用户和 router 看）。 */
-  limitReason(projectKey) {
+  limitReason(projectKey, directDir) {
     const run = this.running();
     if (run.length >= this.cfg.maxConcurrent) return `所有项目同时运行的任务已达上限 ${this.cfg.maxConcurrent} 个`;
     if (run.filter((t) => t.projectKey === projectKey).length >= this.cfg.maxPerProject) return `项目 ${projectKey} 同时运行的任务已达上限 ${this.cfg.maxPerProject} 个`;
+    if (directDir && run.some((t) => t.directDir === directDir)) return `目录 ${directDir} 已有任务在直接修改文件`;
     return '';
   }
 
@@ -338,7 +339,11 @@ export class Workers {
     const project = prev ? prev.project : this.resolveCwd(cwd);
     const repo = repoInfo(project);
     const projectKey = repo ? repo.root : project;
-    const full = queued ? '' : this.limitReason(projectKey);
+    // 续接沿用上次的工作区。排队期间仓库可能有了首次提交，启动时再判断是否直接改。
+    const direct = taskMode === 'write' && !(prev ? prev.worktree : repo);
+    const directDir = direct ? fs.realpathSync(prev?.cwd || project) : undefined;
+    const full = this.limitReason(projectKey, directDir);
+    if (queued && full) return queued;
 
     // 任务号用 router 起的英文短名（也是分支名）；续接的任务沿用原名加序号。从排队里启动的沿用排队时定下的任务号
     const base = queued ? queued.slug : prev ? (prev.slug || prev.id) : (slug || `task-${++this.state.data.seq}`);
@@ -379,6 +384,8 @@ export class Workers {
     if (worktree && newSession) {
       prompt += `\n\n[工作区说明] 你在一个独立的 git worktree 里工作：${worktree.path}，分支 ${worktree.branch}（从主目录 ${worktree.repo} 当时的 HEAD 建出，不含主目录里没提交的改动）。`
         + '只在这个目录里改动；完成后把改动提交到这个分支。不要自行 push（指令明确要求推送时，按确认规则先请求确认），不要切换分支，不要修改主目录或别的 worktree。';
+    } else if (direct && newSession) {
+      prompt += '\n\n[工作区说明] 你在原目录直接改，改动立刻生效。没有独立分支，也不用提交。不要动和任务无关的文件。';
     } else if (taskMode === 'read' && newSession) {
       prompt += lock
         ? '\n\n[工作区说明] 这是只读任务：可以读文件、执行查询类命令，不要修改任何文件。'
@@ -397,6 +404,7 @@ export class Workers {
     // 从排队里启动：沿用排队的那条记录（话题、Pin 都已经挂在它上面）
     const task = Object.assign(queued || {}, { id, slug: base, chatId, owner: owner || prev?.owner || '', title, ask, engine: eng, mode: taskMode, locked: lock, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined });
     delete task.pending;
+    if (directDir) task.directDir = directDir;
     if (taskModel !== undefined) task.model = taskModel;
     if (eng === 'claude') task.prefixFp = this.prefixFp(taskModel, taskMode, lock); // 下次续接时和它比
     if (freshReason) task.freshReason = freshReason;
@@ -579,7 +587,7 @@ export class Workers {
     try {
       for (const t of this.queued()) {
         if (this.running().length >= this.cfg.maxConcurrent) break;
-        if (this.limitReason(t.projectKey)) continue;
+        if (this.limitReason(t.projectKey)) continue; // 项目已满时跳过 git 探测，直接改的目录限制由 start 检查
         this.launchQueued(t);
       }
     } finally { this.draining = false; }
@@ -591,6 +599,7 @@ export class Workers {
     const p = t.pending || {};
     try {
       this.start({ chatId: t.chatId, prompt: p.prompt || t.ask || '', cwd: t.project, engine: t.engine, title: t.title, resume: t.resumeOf, mode: t.mode, owner: t.owner, model: p.model, queued: t });
+      if (t.status === 'queued') return;
     } catch (e) {
       log(`task ${t.id} failed to start from the queue: ${e.message}`);
       Object.assign(t, { status: 'failed', endedAt: Date.now(), startError: e.message });
