@@ -43,8 +43,20 @@ export function topLevel(text) {
   return String(text || '').replace(/<(task|lookup|run|handoff)\b([^>]*)>[\s\S]*?<\/\1>/g, '<$1$2></$1>');
 }
 
+/** 只取独立的误报说明。混用其他标签时忽略说明，但保留任务指令或回复中引用的 <note> 原文。 */
+export function splitNote(text) {
+  if (!/<note\b/.test(text)) return { raw: text };
+  let note;
+  const raw = text.replace(/<(reply|task|lookup|run|handoff|note)\b[^>]*>([\s\S]*?)<\/\1>/g, (tag, name, body) => {
+    if (name !== 'note') return tag;
+    if (tag === text.trim()) note = body.trim();
+    return '<silent/>'; // 防止将说明或周边的文字当普通回复发出去
+  });
+  return { raw, note };
+}
+
 export function parseRouterOutput(text) {
-  const full = stripCheck(text);
+  const { raw: full } = splitNote(stripCheck(text));
   // 任务 / 查询的指令从原文取；其余标签只认顶层的
   const src = topLevel(full);
   const replies = [];
@@ -156,7 +168,7 @@ export function parseRouterOutput(text) {
  * 只认顶层的：<task>、<lookup> 这类带正文的标签里面出现的 <reply> 字样是给子代理的指令，不是回复。
  */
 export function replyStreamer() {
-  const BLOCK = /^<(check|reply|task|lookup|run|deny|waiting|remember|handoff)\b[^>]*>/;
+  const BLOCK = /^<(check|note|reply|task|lookup|run|deny|waiting|remember|handoff)\b[^>]*>/;
   let buf = '';
   let pos = 0; // 这之前的内容已经处理完
   return {

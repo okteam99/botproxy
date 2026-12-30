@@ -360,3 +360,52 @@ test('控制台通道也能发文件', async () => {
   try { await consoleTransport().sendFile('c1', '/x.csv', { replyTo: 'm1' }); } finally { console.log = orig; }
   assert.match(lines[0], /\[c1 ↳话题 m1\] 〔文件：\/x\.csv〕/);
 });
+
+test('误报只记到触发检查的任务话题，流式不提前 @，不阻挡随后真正的卡住提醒', async () => {
+  const tasks = topicTasks();
+  const task = Object.assign(tasks.t1, { status: 'running', startedAt: Date.now() - 20 * 60_000 });
+  const { router, msgs } = await setup('', { tasks });
+  const outputs = ['<check>规则允许</check><note>观察员提示合并越权，已核对属于授权范围。</note>', '<reply>任务已卡住，要取消或调整吗？</reply>'];
+  const inputs = [];
+  router.ask = async (chatId, input, { onText }) => {
+    inputs.push(input);
+    const raw = outputs.shift();
+    for (const c of raw) onText(c);
+    return raw;
+  };
+  router.runSmall = async () => '<alert>疑似越权合并</alert>';
+  await router.progress(task, { entries: ['做：Bash git merge feature'], stepCount: 3, idleMin: 0 });
+  assert.deepEqual(msgs(), [['话题 a1', 'text', '观察员提示合并越权，已核对属于授权范围。']]);
+  router.runSmall = async () => '<alert>长时间没有进展</alert>';
+  await router.progress(task, { entries: [], stepCount: 3, idleMin: 20 });
+  assert.match(inputs[1], /任务可能有问题.*[\s\S]*20 分钟没有动静/);
+  assert.deepEqual(msgs().slice(1), [
+    ['主聊天流', 'text', '<at user_id="owner"></at> 【t1 任务】\n任务已卡住，要取消或调整吗？'],
+    ['话题 a1', 'text', '任务已卡住，要取消或调整吗？'],
+  ]);
+});
+
+test('误报话题缺失或已撤回都不回退到主聊天流，其他轮次不能用 note，内嵌 reply 不提前发', async () => {
+  const raw = '<note>观察员提示 <reply>越权</reply>，已核实。</note>';
+  const ctx = { kind: 'alert', taskId: 't1' };
+  assert.deepEqual(parseRouterOutput(raw).replies, []);
+  const tasks = topicTasks();
+  const s = await setup(raw, { tasks, stream: true, reply: () => { throw apiError('话题已撤回'); } });
+  await s.say(ctx);
+  assert.deepEqual(s.msgs(), [['话题 a1', 'text', '观察员提示 <reply>越权</reply>，已核实。']]);
+  await s.say({ kind: 'done', taskId: 't1' });
+  delete tasks.t1.anchor;
+  await s.say(ctx);
+  assert.equal(s.calls.length, 1);
+});
+
+test('任务指令中引用 note 保持原文，和顶层 reply 混用时只处理真正的回复', async () => {
+  const note = '<note>误报说明</note>';
+  assert.equal(parseRouterOutput(`<task>测试 ${note}</task>`).tasks[0].prompt, `测试 ${note}`);
+  const { say, msgs } = await setup(`${note}<reply>检查卡住了，要取消吗？</reply>`, { tasks: topicTasks(), stream: true });
+  await say({ kind: 'alert', taskId: 't1' });
+  assert.deepEqual(msgs(), [
+    ['主聊天流', 'text', '<at user_id="owner"></at> 【t1 任务】\n检查卡住了，要取消吗？'],
+    ['话题 a1', 'text', '检查卡住了，要取消吗？'],
+  ]);
+});

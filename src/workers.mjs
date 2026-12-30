@@ -1,4 +1,5 @@
 import { rulesBlock } from './memory.mjs';
+import { processHistory } from './process-history.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -355,7 +356,7 @@ export class Workers {
       worktree = { repo: wt.repo, path: wt.path, branch: wt.branch, base: wt.base };
       dir = wt.runDir;
     }
-    // 用户交代的事的开头一段：进度检查的小模型据此判断「是不是在做用户说的事」
+    // 状态里只存开头。进度检查从指令原文取授权与约束，不带后面附加的通用说明。
     const ask = String(prompt).replace(/\s+/g, ' ').slice(0, 600);
     const instruction = String(prompt); // router 给的指令原文，记下来供以后换新会话续接时交接
     // 续接前看旧会话：太大、空闲太久，或会话前缀（模型、启动参数）变了且旧会话不小，就不接，开新会话并在指令前面带上交接内容
@@ -386,7 +387,8 @@ export class Workers {
       prompt += `\n\n[预览规则] 做出了需要用户亲眼看的东西（网页、设计稿、可交互的原型、生成的 HTML 报告）时，不要给 localhost / 127.0.0.1 这类本机地址，用户打不开。执行 \`node ${BIN} preview <本机端口，或目录，或单个 HTML 文件> [分钟]\` 生成一个临时公网地址，把它输出的地址和有效期写进你的结果里。有效期默认 15 分钟，到时自动关闭；用户明确要更久时才加长（最多 120）。这个地址谁拿到都能打开，所以只预览要给用户看的那个页面或目录，不要把含密钥、凭据、内部数据的目录或服务暴露出去。`;
     }
     prompt += askRules(BIN, this.askTimeoutMs);
-    prompt += rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || project || dir, chatId);
+    const ownerRules = rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || project || dir, chatId);
+    prompt += ownerRules;
     if (eng === 'claude') prompt += this.cfg.tokenTips === false ? SPLIT_LEGACY : SPLIT_TIPS;
 
     // 从排队里启动：沿用排队的那条记录（话题、Pin 都已经挂在它上面）
@@ -422,6 +424,7 @@ export class Workers {
     let stdout = '';
     let stderr = '';
     const fresh = []; // 上次进度检查之后的新动作
+    const processes = processHistory();
     let lastEventAt = Date.now();
     let final = null; // claude 流式输出里的 result 行
     let lastUsage = null; // 主会话最后一次调用的 usage（子代理的消息带 parent_tool_use_id，不算）
@@ -429,15 +432,21 @@ export class Workers {
       let ev;
       try { ev = JSON.parse(line); } catch { return; }
       if (ev.type === 'result') { final = ev; return; }
+      if (ev.type === 'user' && Array.isArray(ev.message?.content)) {
+        for (const b of ev.message.content) processes.result(b);
+        return;
+      }
       if (ev.type !== 'assistant') return;
       if (!ev.parent_tool_use_id && ev.message?.usage) lastUsage = ev.message.usage;
       for (const b of ev.message?.content || []) {
         // 子代理中途说的话（它对自己进展的描述）和动作都记下来，供进度汇报用
         if (b.type === 'text' && b.text?.trim()) { fresh.push(`说：${b.text.trim().replace(/\s+/g, ' ').slice(0, 300)}`); lastEventAt = Date.now(); }
         if (b.type !== 'tool_use') continue;
+        processes.use(b);
         const step = stepOf(b);
         task.steps = [...(task.steps || []), step].slice(-3);
-        task.stepCount = (task.stepCount || 0) + 1;        fresh.push(`做：${step}`);
+        task.stepCount = (task.stepCount || 0) + 1;
+        fresh.push(`做：${step}`);
         if (fresh.length > 40) fresh.splice(0, fresh.length - 40);
         lastEventAt = Date.now();
       }
@@ -470,7 +479,8 @@ export class Workers {
         const idleMin = Math.round((Date.now() - Math.max(lastEventAt, this.answeredAt.get(id) || 0)) / 60_000);
         // 没有新动作也不算久：不打扰 router；很久没动静才报一次可能卡住
         if (fresh.length || idleMin >= 10) {
-          this.onProgress(task, { entries: fresh.splice(0), idleMin, stepCount: task.stepCount || 0 });
+          this.onProgress(task, { entries: fresh.splice(0), idleMin, stepCount: task.stepCount || 0,
+            instruction, ownerRules, processes: processes.recent() });
         }
         scheduleCheck();
       }, min * 60_000);

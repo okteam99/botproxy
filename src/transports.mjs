@@ -363,15 +363,17 @@ export async function feishuTransport(cfg, lark) {
     /**
      * 发文字消息，返回第一条的 { id, threadId, threadPos }，msgs 是发出去的每一条 { id, text }（点表情时按它对回）。
      * opts.replyTo：回在这条消息的话题下；opts.quote：改为普通的引用回复（不进话题）；opts.mention：开头 @ 这个 open_id。
+     * opts.threadOnly：只允许发到指定话题，锚点失效时也不改发主聊天流。
      * 引用回复时文字太长分成几条，只有第一条带引用，后面的直接跟在主聊天流里。
      */
     async send(chatId, text, opts = {}) {
+      if (opts.threadOnly && (!opts.replyTo || opts.quote)) return {};
       let first, last;
       const parts = chunkText(text);
       const sent = [];
       for (let i = 0; i < parts.length; i++) {
         const body = (i === 0 && opts.mention ? `<at user_id="${opts.mention}"></at> ` : '') + parts[i];
-        const r = await this.deliver(chatId, 'text', JSON.stringify({ text: body }), opts.quote && i > 0 ? undefined : opts.replyTo, opts.quote);
+        const r = await this.deliver(chatId, 'text', JSON.stringify({ text: body }), opts.quote && i > 0 ? undefined : opts.replyTo, opts.quote, { threadOnly: opts.threadOnly });
         first ||= r;
         last = r;
         if (r.id) sent.push({ id: r.id, text: parts[i] });
@@ -453,7 +455,7 @@ export async function feishuTransport(cfg, lark) {
         const up = await client.im.v1.file.create({ data: { file_type: fileType, file_name: path.basename(file), file: stream } });
         return up?.file_key || up?.data?.file_key;
       });
-      return this.deliver(chatId, msgType, JSON.stringify({ file_key: key }), opts.replyTo, opts.quote, true);
+      return this.deliver(chatId, msgType, JSON.stringify({ file_key: key }), opts.replyTo, opts.quote, { strict: true });
     },
     /** 群里现在有哪些人（open_id 列表）；群已经不存在时返回 null。 */
     async groupMembers(chatId) {
@@ -525,7 +527,7 @@ export async function feishuTransport(cfg, lark) {
     },
     // quote = 普通的引用回复（留在对方那条消息所在的位置），否则回进话题
     // strict = 最终没发出去时抛出原因（缺省只记日志，返回空对象）
-    async deliver(chatId, msgType, content, replyTo, quote, strict = false) {
+    async deliver(chatId, msgType, content, replyTo, quote, { strict = false, threadOnly = false } = {}) {
       const checked = (res) => {
         if (strict && !res?.data?.message_id) throw new Error(res?.msg || '飞书没有返回消息编号');
         return res;
@@ -544,7 +546,7 @@ export async function feishuTransport(cfg, lark) {
         let err = e;
         log('feishu send failed:', e?.response?.data?.msg || e.message);
         // 话题回不进去、引用回复发不出去（锚点或被引用的消息被撤回等）时退回主聊天流直接发，消息不能丢
-        if (replyTo) {
+        if (replyTo && !threadOnly) {
           try { return { id: checked(await create())?.data?.message_id }; } catch (e2) { err = e2; log('feishu send fallback failed:', e2?.response?.data?.msg || e2.message); }
         }
         if (strict) throw new Error(`发送失败：${err?.response?.data?.msg || err.message}`);
