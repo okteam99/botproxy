@@ -16,6 +16,7 @@ const routerQueue = path.join(tmp, 'router.queue');
 const routerLog = path.join(tmp, 'router.log');
 fs.mkdirSync(bin);
 fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
+if (process.argv.includes('--input-format') && process.argv.includes('--no-session-persistence')) process.exit(0); // MCP 探测
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
 const args = process.argv.slice(2);

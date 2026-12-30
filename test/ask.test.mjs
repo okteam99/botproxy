@@ -17,6 +17,16 @@ const bin = path.join(tmp, 'bin');
 const argLog = path.join(tmp, 'args.log');
 fs.mkdirSync(bin);
 fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
+if (process.argv.includes('--input-format') && process.argv.includes('--no-session-persistence')) {
+  if (!process.env.FAKE_MCP) process.exit(0);
+  require('node:fs').writeFileSync(${JSON.stringify(path.join(tmp, 'probe.cwd'))}, process.cwd());
+  const mcpServers = JSON.parse(process.env.FAKE_MCP);
+  require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+    const { request_id } = JSON.parse(line);
+    console.log(JSON.stringify({ type: 'control_response', response: { request_id, subtype: 'success', response: { mcpServers } } }));
+  });
+  return;
+}
 const fs = require('node:fs');
 const { spawnSync } = require('node:child_process');
 let input = '';
@@ -233,16 +243,19 @@ test('子代理不提请求时命令不会被拦：不产生确认请求，route
   assert.equal(args.filter((a) => a === '--permission-mode').length, 1);
   assert.equal(args[args.indexOf('--allowedTools') + 1], OPEN_TOOLS.join(','));
   for (const t of ['Bash', 'Edit', 'Write']) assert.ok(OPEN_TOOLS.includes(t), t);
-  for (const gone of ['--permission-prompt-tool', '--mcp-config', '--settings', 'bypassPermissions', '--disallowedTools']) assert.ok(!args.includes(gone), gone);
+  for (const gone of ['--permission-prompt-tool', '--mcp-config', '--settings', 'bypassPermissions']) assert.ok(!args.includes(gone), gone);
   assert.ok(!args.some((a) => /permission-prompt-tool|mcp__x__y/.test(a)));
-  assert.deepEqual(OPEN_TOOLS.filter((t) => t.startsWith('mcp__')), ['mcp__linear__*']);
+  assert.deepEqual(OPEN_TOOLS.filter((t) => t.startsWith('mcp__')), []);
+  assert.equal(args[args.indexOf('--disallowedTools') + 1], 'mcp__*');
   assert.deepEqual(env, { task: 'ship', socket: paths.socket, bashMax: String(6 * 60_000) });
   // 任务前言里写清了哪些事要先请求确认、怎么请求
   assert.match(input, /\[确认规则\] 你的命令不会被预先检查/);
   assert.ok(input.includes(`node ${BIN} ask "要做什么、为什么"`));
 });
 
-test('Claude write 任务在独立 worktree 放行 Linear，保留 Claude 对项目 MCP 的自动加载', async () => {
+test('Claude write 在实际 worktree 里探测连接并逐个放行，保留项目自动加载', async (t) => {
+  process.env.FAKE_MCP = JSON.stringify([{ name: 'linear', status: 'connected' }, { name: 'new.tool', status: 'connected' }]);
+  t.after(() => { delete process.env.FAKE_MCP; });
   const r = rig();
   await new Promise((ok) => r.workers.server.once('listening', ok));
   git(r.dir, 'init', '-q', '-b', 'main');
@@ -253,8 +266,24 @@ test('Claude write 任务在独立 worktree 放行 Linear，保留 Claude 对项
   assert.equal(task.cwd, task.worktree.path);
   assert.notEqual(task.cwd, r.dir);
   const { args } = logged()[before];
-  assert.ok(args[args.indexOf('--allowedTools') + 1].split(',').includes('mcp__linear__*'));
+  assert.deepEqual(args[args.indexOf('--allowedTools') + 1].split(',').filter(t => t.startsWith('mcp__')),
+    ['mcp__linear__*', 'mcp__new_tool__*']);
+  assert.equal(fs.readFileSync(path.join(tmp, 'probe.cwd'), 'utf8'), task.cwd);
   for (const flag of ['--strict-mcp-config', '--setting-sources', '--mcp-config']) assert.ok(!args.includes(flag), flag);
+});
+
+test('locked 任务保留内置工具禁用列表，同时拒绝未标记只读的 MCP 工具', async (t) => {
+  process.env.FAKE_MCP = JSON.stringify([{ name: 'test', status: 'connected', tools: [
+    { name: 'inspect', annotations: { readOnly: true } }, { name: 'GetOrCreate' },
+  ] }]);
+  t.after(() => { delete process.env.FAKE_MCP; });
+  const r = rig();
+  const before = logged().length;
+  r.start('查', { locked: true, mode: 'read' });
+  await until(() => r.done.length === 1);
+  const { args } = logged()[before];
+  assert.deepEqual(args[args.indexOf('--allowedTools') + 1].split(',').filter(t => t.startsWith('mcp__')), ['mcp__test__inspect']);
+  assert.equal(args[args.indexOf('--disallowedTools') + 1], 'Edit,Write,NotebookEdit,mcp__test__GetOrCreate');
 });
 
 test('确认规则写全了要先请求确认的事；旧配置里的权限参数不再生效；只读任务照旧不给写文件的工具', () => {
@@ -276,11 +305,11 @@ test('确认规则写全了要先请求确认的事；旧配置里的权限参�
   // 提问人起头的任务（locked）才只读
   const read = workers.prefixArgs('', 'read', true);
   const denied = read[read.indexOf('--disallowedTools') + 1].split(',');
-  for (const t of ['Edit', 'Write', 'NotebookEdit', 'mcp__linear__Create*', 'mcp__linear__Update*']) assert.ok(denied.includes(t), t);
+  for (const t of ['Edit', 'Write', 'NotebookEdit']) assert.ok(denied.includes(t), t);
   // 靠工具范围保证只读：Bash 不整个放行，只放行 botproxy ask / preview
   assert.equal(read[read.indexOf('--permission-mode') + 1], 'default');
   const allowed = read[read.indexOf('--allowedTools') + 1].split(',');
-  assert.deepEqual(allowed.filter((t) => t.startsWith('mcp__')), ['mcp__linear__Get*', 'mcp__linear__List*', 'mcp__linear__Search*']);
+  assert.deepEqual(allowed.filter((t) => t.startsWith('mcp__')), []);
   for (const t of ['Bash', 'Edit', 'Write', 'NotebookEdit']) assert.ok(!allowed.includes(t), t);
   assert.ok(allowed.includes(`Bash(node ${BIN} ask:*)`));
   assert.ok(!read.includes('bypassPermissions'));

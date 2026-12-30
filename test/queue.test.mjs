@@ -13,6 +13,7 @@ Object.assign(process.env, { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.
 const bin = path.join(tmp, 'bin');
 fs.mkdirSync(bin);
 fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
+if (process.argv.includes('--input-format') && process.argv.includes('--no-session-persistence')) process.exit(0); // MCP 探测
 const fs = require('node:fs');
 let input = '';
 process.stdin.on('data', (d) => { input += d; });

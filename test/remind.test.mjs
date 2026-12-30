@@ -11,6 +11,7 @@ process.env.BOTPROXY_HOME = path.join(tmp, 'home');
 const bin = path.join(tmp, 'bin');
 fs.mkdirSync(bin);
 fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
+if (process.argv.includes('--input-format') && process.argv.includes('--no-session-persistence')) process.exit(0); // MCP 探测
 process.stdin.on('data', () => {});
 process.stdin.on('end', () => {
   process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '开始查日志了' }] } }) + '\\n');

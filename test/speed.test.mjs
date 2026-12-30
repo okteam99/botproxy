@@ -14,6 +14,7 @@ const callLog = path.join(tmp, 'calls.log');
 process.env.FAKE_CLAUDE_LOG = callLog;
 fs.mkdirSync(bin);
 fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
+if (process.argv.includes('--input-format') && process.argv.includes('--no-session-persistence')) process.exit(0); // MCP 探测
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 if (args.includes('--help')) { console.log('  --system-prompt-snapshot <on|off>'); process.exit(0); }

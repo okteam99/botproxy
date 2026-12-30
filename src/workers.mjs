@@ -2,9 +2,10 @@ import { rulesBlock } from './memory.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
+import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { discoverMcp, spawnWithMcp } from './worker-mcp.mjs';
 import { paths, log, HOME, MODEL_DEFAULTS, RESUME_CHECK_DEFAULTS } from './config.mjs';
 const BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
 import { repoInfo, createWorktree, summarize, removeWorktree } from './worktree.mjs';
@@ -20,38 +21,10 @@ export const LOOKUP_TOOLS = ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'B
 /** 请求方断开期间到的答复留多久（毫秒）：过了就作废，再请求要重新问。 */
 const UNCLAIMED_MS = 10 * 60_000;
 
-// Claude Code 会在 git worktree 里加载主仓库的本地 MCP。授权要指定服务名，mcp__* 不能用作 allow。
-const OPEN_BUILTINS = ['Bash', 'Read', 'Edit', 'Write', 'NotebookEdit', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Agent', 'Skill'];
-export const OPEN_TOOLS = [...OPEN_BUILTINS, 'mcp__linear__*'];
-const LINEAR_READ = ['mcp__linear__Get*', 'mcp__linear__List*', 'mcp__linear__Search*'];
-// 普通 lookup 和 locked 任务还会加载本机的权限设置。显式禁用 Linear 的写操作，优先于已有的 allow。
-const LINEAR_WRITE = [
-  'Add', 'Bulk', 'Create', 'Delete', 'Edit', 'Enable', 'Merge', 'Pin', 'Post', 'Prepare', 'Prompt',
-  'Remove', 'Rerun', 'Resolve', 'Restore', 'Retire', 'Retry', 'Run', 'Save', 'Set', 'Share', 'Stop',
-  'Submit', 'Update', 'Upsert',
-].map((verb) => `mcp__linear__${verb}*`);
-/** 只读任务预先放行的工具（Bash 不在里面）。 */
+// 这里只列内置工具，MCP 权限按每次启动时的实际连接单独追加。
+export const OPEN_TOOLS = ['Bash', 'Read', 'Edit', 'Write', 'NotebookEdit', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Agent', 'Skill'];
 const READ_TOOLS = ['Read', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Agent'];
 
-// 受限 lookup 不读 settings，连带也看不到本地 MCP。只为已登记的项目补回官方地址，
-// 不把配置里的 headers、环境变量或其他服务器传进命令行。OAuth 仍由 Claude 自己处理。
-function lookupMcpArgs(dir) {
-  const file = path.join(process.env.CLAUDE_CONFIG_DIR || os.homedir(), '.claude.json');
-  const url = 'https://mcp.linear.app/mcp';
-  try {
-    const { projects } = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!projects) return [];
-    const project = projects[repoInfo(dir)?.root || fs.realpathSync(dir)];
-    if (!project || project.disabledMcpServers?.includes('linear')) return [];
-    const server = project.mcpServers?.linear;
-    if (server?.type === 'http' && server.url === url) {
-      return ['--mcp-config', JSON.stringify({ mcpServers: { linear: { type: 'http', url } } })];
-    }
-  } catch { /* 未配置或配置不可读，保持隔离 */ }
-  return [];
-}
-
-/** claudeArgs 里和权限有关的参数（带一个值）：权限由 bot 自己定，配置文件里旧的写法不再生效。 */
 /** codex 任务的参数：旧配置里的缺省值（workspace-write 沙箱，连不了网、出不了工作区）按「没配」处理，换成不加沙箱。 */
 export function openCodexArgs(args) {
   const a = args || [];
@@ -446,20 +419,6 @@ export class Workers {
         : ['exec', '--skip-git-repo-check', '--json', '-o', outFile, ...codexArgs, '-'];
     }
 
-    let child;
-    try {
-      child = spawn(cmd, args, {
-        cwd: dir, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
-        env: this.taskEnv(id),
-      });
-    } catch (e) {
-      // 进程当场就起不来：记为没有启动、直接关闭（什么都没做），由调用方告诉 router
-      Object.assign(task, { status: 'failed', endedAt: Date.now(), startError: e.message });
-      giveBack();
-      this.markClosed(task, 'auto', [], { quiet: true });
-      throw e;
-    }
-    this.procs.set(id, child);
     let stdout = '';
     let stderr = '';
     const fresh = []; // 上次进度检查之后的新动作
@@ -484,13 +443,11 @@ export class Workers {
       }
     };
     const reader = lineReader(onLine);
-    child.stdout.on('data', (d) => {
+    const onData = (d) => {
       if (eng !== 'claude') { stdout += d; if (stdout.length > 8e6) stdout = stdout.slice(-4e6); return; }
       reader.push(d);
-    });
-    child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-4000); });
-    child.stdin.on('error', () => {});
-    child.stdin.end(prompt);
+    };
+    const onErrorData = (d) => { stderr = (stderr + d).slice(-4000); };
 
     const timer = setTimeout(() => {
       task.timedOut = true;
@@ -564,8 +521,18 @@ export class Workers {
       this.onDone(task, result);
       this.drainQueue(); // 空出一个名额：排队的任务接着启动
     };
-    child.on('error', (e) => finish(1, e));
-    child.on('close', (code) => finish(code ?? 1));
+    try {
+      this.launch({ id, cmd, args, cwd: dir, env: this.taskEnv(id), readOnly: lock, input: prompt,
+        onData, onStderr: onErrorData, finish });
+    } catch (e) {
+      clearTimeout(timer);
+      clearTimeout(progressTimer);
+      // 参数错误仍在返回任务、发出开始消息之前报告。
+      Object.assign(task, { status: 'failed', endedAt: Date.now(), startError: e.message });
+      giveBack();
+      this.markClosed(task, 'auto', [], { quiet: true });
+      throw e;
+    }
 
     log(`task ${id} started (${eng}${taskModel ? `, ${taskModel}` : ''}) cwd=${dir} title=${title}`);
     if (freshReason) log(`task ${id} resumes ${prev.id} in a new session: ${freshReason}`);
@@ -654,8 +621,8 @@ export class Workers {
     if (taskModel) args.push('--model', taskModel);
     args.push('--add-dir', path.join(HOME, 'files')); // 用户发来的图片和文件
     if (locked) {
-      args.push('--permission-mode', 'default', '--allowedTools', [...READ_TOOLS, ...LINEAR_READ, `Bash(node ${BIN} ask:*)`, `Bash(node ${BIN} preview:*)`].join(','),
-        '--disallowedTools', ['Edit', 'Write', 'NotebookEdit', ...LINEAR_WRITE].join(','));
+      args.push('--permission-mode', 'default', '--allowedTools', [...READ_TOOLS, `Bash(node ${BIN} ask:*)`, `Bash(node ${BIN} preview:*)`].join(','),
+        '--disallowedTools', 'Edit,Write,NotebookEdit');
     } else {
       args.push('--permission-mode', 'acceptEdits', '--allowedTools', OPEN_TOOLS.join(','));
     }
@@ -663,7 +630,7 @@ export class Workers {
   }
 
   /**
-   * 子任务会话前缀的指纹：就是上面那些参数。
+   * 子任务会话前缀的指纹：只比较固定参数，MCP 实时连接状态会波动，不据此切断续接。
    * 任务号、会话参数、node 的路径每次都可能不同但不进前缀，不算；系统提示词是 claude 自带的、不由 bot 传入（新版 claude 续接时沿用会话第一轮记下的），也不算。
    */
   prefixFp(taskModel, taskMode, locked = false) {
@@ -696,15 +663,14 @@ export class Workers {
     return `${s}\n\n[这次的指令]\n`;
   }
 
-  /** open 只影响内置工具（例如可执行 kubectl），两类查询都只放行 Linear 查询。 */
-  lookupArgs(dir, open = false) {
-    const args = ['-p', '--output-format', 'stream-json', '--verbose', '--add-dir', path.join(HOME, 'files'),
-      '--disallowedTools', LINEAR_WRITE.join(',')];
+  /** open 只影响内置工具，两类查询都只放行标为只读的 MCP 工具。 */
+  lookupArgs(_dir, open = false) {
+    const args = ['-p', '--output-format', 'stream-json', '--verbose', '--add-dir', path.join(HOME, 'files')];
     if (open) {
-      args.push('--permission-mode', 'acceptEdits', '--allowedTools', [...OPEN_BUILTINS, ...LINEAR_READ].join(','));
+      args.push('--permission-mode', 'acceptEdits', '--allowedTools', OPEN_TOOLS.join(','));
     } else {
-      args.push('--tools', LOOKUP_TOOLS.join(','), '--allowedTools', [...LOOKUP_TOOLS.filter((t) => t !== 'Bash'), ...LINEAR_READ].join(','),
-        '--permission-mode', 'default', '--strict-mcp-config', '--setting-sources', '', ...lookupMcpArgs(dir));
+      args.push('--tools', LOOKUP_TOOLS.join(','), '--allowedTools', LOOKUP_TOOLS.filter((t) => t !== 'Bash').join(','),
+        '--permission-mode', 'default', '--strict-mcp-config', '--setting-sources', '');
     }
     return args;
   }
@@ -746,15 +712,12 @@ export class Workers {
     const dir = this.resolveCwd(cwd);
     const lookup = { id, chatId, prompt, cwd: dir, kind: isRun ? 'run' : 'lookup', startedAt: Date.now(), steps: [], stepCount: 0 };
     const input = isRun ? prompt + RUN_NOTE + rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || dir, chatId) : prompt
-      + '\n\n[查询说明] 这是一次只读查询：可以读文件、搜索、上网查资料、执行查看类命令；不能修改任何文件或 Linear 等外部系统的数据，也不要跑测试、构建或安装依赖。'
+      + '\n\n[查询说明] 这是一次只读查询：可以读文件、搜索、上网查资料、执行查看类命令；不能修改任何文件或外部系统的数据，也不要跑测试、构建或安装依赖。'
       + '会改东西的命令系统会直接拒绝，不要换写法绕过去；也不要读密钥文件（.env、私钥、bot 的 config.json 这类），需要它们才能回答时在结论里照实说。'
       + '项目根目录如果有 CLAUDE.md / AGENTS.md，需要了解项目约定时自己去读。查完直接给出结论和依据（文件路径、行号、链接），没查到的地方照实说。'
       + rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || dir, chatId);
     const args = isRun ? this.runArgs(resume) : this.lookupArgs(dir, open);
     if ((isRun && model) || lc.model) args.push('--model', (isRun && model) || lc.model);
-    const child = spawn('claude', args, { cwd: dir, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: this.lookupEnv() });
-    this.lookups.set(id, lookup);
-    this.procs.set(id, child);
     let final = null;
     let stderr = '';
     let timedOut = false;
@@ -769,11 +732,6 @@ export class Workers {
         lookup.stepCount++;
       }
     });
-    child.stdout.on('data', (d) => reader.push(d));
-    child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-4000); });
-    child.stdin.on('error', () => {});
-    child.stdin.end(input);
-    const timer = setTimeout(() => { timedOut = true; this.kill(id); }, lc.timeoutSec * 1000);
     let finished = false;
     const finish = (code, err) => {
       if (finished) return;
@@ -799,10 +757,39 @@ export class Workers {
       log(`${lookup.kind} ${id} ${status} (${Math.round((lookup.endedAt - lookup.startedAt) / 1000)}s)`);
       this.onLookupDone(lookup, { status, result });
     };
-    child.on('error', (e) => finish(1, e));
-    child.on('close', (code) => finish(code ?? 1));
+    this.launch({ id, cmd: 'claude', args, cwd: dir, env: this.lookupEnv(), readOnly: !isRun, isolated: !isRun && !open, input,
+      onData: (d) => reader.push(d), onStderr: (d) => { stderr = (stderr + d).slice(-4000); }, finish });
+    this.lookups.set(id, lookup);
+    const timer = setTimeout(() => { timedOut = true; this.kill(id); }, lc.timeoutSec * 1000);
     log(`${lookup.kind} ${id} started cwd=${dir}${resume ? ' (resumed)' : ''}`);
     return lookup;
+  }
+
+  /** 探测也占并发名额，可以被取消、超时和 killAll 打断，不能阻塞 bot 的事件循环。 */
+  launch({ id, cmd, args, cwd, env, readOnly, isolated, input, onData, onStderr, finish }) {
+    const options = { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] };
+    const attach = (child) => {
+      this.procs.set(id, child);
+      child.on('error', (e) => finish(1, e));
+      child.on('close', (code) => finish(code ?? 1));
+      child.stdout.on('data', onData);
+      child.stderr.on('data', onStderr);
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    };
+    if (cmd !== 'claude') return attach(spawn(cmd, args, options));
+    if (args.some(a => String(a).includes('\0'))) throw new Error('Claude 启动参数不能含 NUL');
+    const controller = new AbortController();
+    const pending = new EventEmitter();
+    pending.kill = () => controller.abort();
+    pending.on('error', (e) => { controller.abort(); finish(1, e); });
+    pending.on('close', () => finish(1));
+    this.procs.set(id, pending);
+    // 受限 lookup 在探测后才隔离 settings，否则连项目有哪些服务都看不到。
+    discoverMcp({ cwd, env, args: isolated ? [] : args, signal: controller.signal }).then((servers) => {
+      if (controller.signal.aborted) return pending.emit('close');
+      attach(spawnWithMcp(args, options, servers, readOnly, isolated));
+    }).catch((e) => pending.emit('error', e));
   }
 
   /** 任务结束时看 worktree 里留下了什么；什么都没留下就直接清掉。 */
@@ -894,6 +881,7 @@ export class Workers {
   kill(id) {
     const child = this.procs.get(id);
     if (!child) return false;
+    if (!child.pid) { child.kill(); return true; }
     try { process.kill(-child.pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch { /* 已退出 */ } }
     setTimeout(() => { if (this.procs.has(id)) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* 已退出 */ } } }, 5000).unref();
     return true;

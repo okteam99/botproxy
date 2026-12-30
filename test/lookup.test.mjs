@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { git } from '../src/worktree.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'botproxy-lookup-'));
 process.env.BOTPROXY_HOME = path.join(tmp, 'home');
@@ -14,11 +15,21 @@ const bin = path.join(tmp, 'bin');
 const argLog = path.join(tmp, 'args.log');
 fs.mkdirSync(bin);
 fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
+if (process.argv.includes('--input-format') && process.argv.includes('--no-session-persistence')) {
+  if (!process.env.FAKE_MCP) process.exit(0);
+  const mcpServers = JSON.parse(process.env.FAKE_MCP);
+  require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+    const { request_id } = JSON.parse(line);
+    console.log(JSON.stringify({ type: 'control_response', response: { request_id, subtype: 'success', response: { mcpServers } } }));
+  });
+  return;
+}
 const fs = require('node:fs');
 let input = '';
 process.stdin.on('data', (d) => { input += d; });
 process.stdin.on('end', () => {
-  fs.appendFileSync(${JSON.stringify(argLog)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), input }) + '\\n');
+  const config = process.argv.includes('--mcp-config') ? JSON.parse(fs.readFileSync(3, 'utf8')) : undefined;
+  fs.appendFileSync(${JSON.stringify(argLog)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), input, config }) + '\\n');
   if (input.includes('HANG')) return setInterval(() => {}, 1000);
   if (input.includes('FAIL')) { process.stderr.write('boom'); process.exit(2); }
   const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
@@ -220,13 +231,24 @@ function realWorkers(lookup = {}) {
 const lastArgs = () => JSON.parse(fs.readFileSync(argLog, 'utf8').trim().split('\n').pop());
 const tools = (args, flag) => args[args.indexOf(flag) + 1].split(',');
 
-function assertLinearReadOnly(args) {
+function fakeMcp(t) {
+  const servers = [
+    { name: 'linear', status: 'connected', config: { type: 'http', url: 'https://example.invalid/mcp' },
+      tools: [{ name: 'ListTeams', annotations: { readOnly: true } }, { name: 'CreateIssue' }] },
+    { name: 'other', status: 'connected', config: { type: 'stdio', command: 'other', args: ['private-arg'] },
+      tools: [{ name: 'inspect', annotations: { readOnly: true } }, { name: 'GetOrCreate', annotations: { readOnly: false } }] },
+    { name: 'offline', status: 'failed', config: { command: 'offline' } },
+  ];
+  process.env.FAKE_MCP = JSON.stringify(servers);
+  t.after(() => { delete process.env.FAKE_MCP; });
+  return servers;
+}
+
+function assertReadOnly(args) {
   assert.deepEqual(tools(args, '--allowedTools').filter((t) => t.startsWith('mcp__')),
-    ['mcp__linear__Get*', 'mcp__linear__List*', 'mcp__linear__Search*']);
-  const denied = tools(args, '--disallowedTools');
-  for (const verb of ['Create', 'Delete', 'Update', 'Bulk', 'Edit', 'Merge', 'Save']) {
-    assert.ok(denied.includes(`mcp__linear__${verb}*`), verb);
-  }
+    ['mcp__linear__ListTeams', 'mcp__other__inspect']);
+  assert.deepEqual(tools(args, '--disallowedTools'),
+    ['mcp__linear__CreateIssue', 'mcp__offline__*', 'mcp__other__GetOrCreate']);
 }
 
 test('小兵：只读参数、在原目录跑、不建 worktree、不进任务记录，结束有结果', async () => {
@@ -240,7 +262,7 @@ test('小兵：只读参数、在原目录跑、不建 worktree、不进任务�
   const { args, cwd, input } = lastArgs();
   assert.equal(fs.realpathSync(cwd), fs.realpathSync(path.join(root, 'proj')));
   assert.equal(args[args.indexOf('--tools') + 1], 'Read,Glob,Grep,WebSearch,WebFetch,Bash');
-  assertLinearReadOnly(args);
+  assert.deepEqual(tools(args, '--disallowedTools'), ['mcp__*']);
   assert.ok(!tools(args, '--allowedTools').includes('Bash'));
   assert.equal(args[args.indexOf('--permission-mode') + 1], 'default');
   assert.ok(args.includes('--strict-mcp-config'));
@@ -254,42 +276,71 @@ test('小兵：只读参数、在原目录跑、不建 worktree、不进任务�
   assert.deepEqual(fs.readdirSync(root), ['proj']); // 没有 worktree 目录
 });
 
-test('普通 lookup 保留命令权限，Linear 与受限查询一样只预授权读取，不沿用 run 的全量授权', async () => {
+test('普通 lookup 保留命令权限，MCP 与受限查询一样只预授权读取', async (t) => {
+  fakeMcp(t);
   const { w, next } = realWorkers();
   w.startLookup({ id: 'Q2', chatId: 'c1', prompt: '查团队', cwd: root, open: true });
   await next();
   const { args, input } = lastArgs();
-  assertLinearReadOnly(args);
+  assertReadOnly(args);
   assert.ok(tools(args, '--allowedTools').includes('Bash'));
   assert.ok(!args.includes('--strict-mcp-config') && !args.includes('--resume'));
-  assert.match(input, /不能修改任何文件或 Linear/);
+  assert.match(input, /不能修改任何文件或外部系统的数据/);
 });
 
-test('受限 lookup 只带本项目已登记的 Linear 官方地址，不带凭据、其他服务器或 settings', async () => {
+test('受限 lookup 只补回有只读工具的已连接服务，配置不出现在命令行', async (t) => {
+  const [linear, other] = fakeMcp(t);
   const { w, next } = realWorkers();
-  const dir = fs.realpathSync(path.join(root, 'proj'));
-  const file = path.join(tmp, '.claude.json');
-  const linear = { type: 'http', url: 'https://mcp.linear.app/mcp' };
-  const configure = (server, disabledMcpServers = []) => fs.writeFileSync(file, JSON.stringify({ projects: { [dir]: {
-    mcpServers: { linear: server, other: { command: 'other' } }, disabledMcpServers,
-  } } }));
-  configure({ ...linear, headers: { Authorization: 'private-header' } });
-  w.startLookup({ id: 'Q3', chatId: 'c1', prompt: '查团队', cwd: dir });
+  w.startLookup({ id: 'Q3', chatId: 'c1', prompt: '查团队', cwd: root });
   await next();
-  const { args } = lastArgs();
-  assertLinearReadOnly(args);
+  const { args, config } = lastArgs();
+  assertReadOnly(args);
   assert.ok(args.includes('--strict-mcp-config'));
   assert.equal(args[args.indexOf('--setting-sources') + 1], '');
-  assert.deepEqual(JSON.parse(args[args.indexOf('--mcp-config') + 1]), { mcpServers: { linear } });
-  assert.ok(!args.join(' ').includes('private-header'));
-  assert.ok(!w.lookupArgs(root).includes('--mcp-config'));
-  configure(linear, ['linear']);
-  assert.ok(!w.lookupArgs(dir).includes('--mcp-config'));
-  configure({ ...linear, url: linear.url + '-other' });
-  assert.ok(!w.lookupArgs(dir).includes('--mcp-config'));
-  fs.writeFileSync(file, '{');
-  assert.ok(!w.lookupArgs(dir).includes('--mcp-config'));
-  fs.unlinkSync(file);
+  assert.deepEqual(config, { mcpServers: { linear: linear.config, other: other.config } });
+  assert.equal(args[args.indexOf('--mcp-config') + 1], '/dev/fd/3');
+  assert.doesNotMatch(args.join(' '), /private-arg|example.invalid/);
+});
+
+test('受限 lookup 在 worktree 补回匹配来源的 env、headers，不串到其他目标', async (t) => {
+  const { w, next } = realWorkers();
+  const repo = fs.mkdtempSync(path.join(tmp, 'main-'));
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, '-c', 'user.name=test', '-c', 'user.email=t@example.com', 'commit', '--allow-empty', '-qm', 'init');
+  const wt = path.join(tmp, 'worktree');
+  git(repo, 'worktree', 'add', '-q', '--detach', wt);
+  const child = path.join(wt, 'sub');
+  fs.mkdirSync(child);
+  const configs = {
+    local: { type: 'http', url: 'https://example.invalid/local' },
+    user: { type: 'stdio', command: 'test', args: [] },
+    project: { type: 'stdio', command: 'test', args: ['mcp'] },
+    mismatch: { type: 'http', url: 'https://example.invalid/new' },
+  };
+  const file = path.join(tmp, '.claude.json');
+  fs.writeFileSync(file, JSON.stringify({
+    projects: { [repo]: { mcpServers: { local: { ...configs.local, headers: { Authorization: 'mock-header' } } } } },
+    mcpServers: { user: { command: 'test', env: { TEST: 'mock-user' } },
+      mismatch: { ...configs.mismatch, url: 'https://example.invalid/old', headers: { Authorization: 'wrong' } } },
+  }));
+  fs.writeFileSync(path.join(wt, '.mcp.json'), JSON.stringify({
+    mcpServers: { project: { ...configs.project, env: { TEST: 'mock-project' } }, unapproved: { command: 'bad' } },
+  }));
+  process.env.FAKE_MCP = JSON.stringify(Object.entries(configs).map(([name, config]) => ({
+    name, config, scope: name === 'mismatch' ? 'user' : name, status: 'connected',
+    tools: [{ name: 'check', annotations: { readOnly: true } }],
+  })));
+  t.after(() => { delete process.env.FAKE_MCP; fs.unlinkSync(file); });
+  w.startLookup({ id: 'Q4', chatId: 'c1', prompt: '查', cwd: child });
+  await next();
+  const { args, config: { mcpServers } } = lastArgs();
+  assert.deepEqual(mcpServers, {
+    local: { ...configs.local, headers: { Authorization: 'mock-header' } },
+    user: { ...configs.user, env: { TEST: 'mock-user' } },
+    project: { ...configs.project, env: { TEST: 'mock-project' } },
+    mismatch: configs.mismatch,
+  });
+  assert.doesNotMatch(args.join(' '), /mock-|wrong|example.invalid/);
 });
 
 test('小兵：失败和超时都回事件', async () => {
@@ -391,7 +442,8 @@ test('重启：被打断的 run 不重做，告诉 router 可能只做了一半'
   assert.deepEqual(state.data.lookups, {});
 });
 
-test('动手小兵：整个放行的参数、能 resume、指定模型；并发和查询分开算', async () => {
+test('动手小兵：整个放行的参数、能 resume、指定模型；并发和查询分开算', async (t) => {
+  fakeMcp(t);
   const { w, next } = realWorkers({ maxConcurrent: 1 });
   w.startLookup({ id: 'Q1', chatId: 'c1', prompt: 'HANG', cwd: root });
   const lk = w.startLookup({ id: 'R1', chatId: 'c1', kind: 'run', prompt: '建个目录', cwd: path.join(root, 'proj'), resume: 'sess-9', model: 'sonnet' });
@@ -404,7 +456,7 @@ test('动手小兵：整个放行的参数、能 resume、指定模型；并发�
   const { args, input } = fs.readFileSync(argLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.input.startsWith('建个目录')).pop();
   assert.equal(args[args.indexOf('--permission-mode') + 1], 'acceptEdits');
   assert.match(args[args.indexOf('--allowedTools') + 1], /^Bash,Read,Edit,Write/);
-  assert.deepEqual(tools(args, '--allowedTools').filter((t) => t.startsWith('mcp__')), ['mcp__linear__*']);
+  assert.deepEqual(tools(args, '--allowedTools').filter((t) => t.startsWith('mcp__')), ['mcp__linear__*', 'mcp__other__*']);
   assert.equal(args[args.indexOf('--resume') + 1], 'sess-9');
   assert.equal(args[args.indexOf('--model') + 1], 'sonnet');
   assert.ok(!args.includes('--tools') && !args.includes('--setting-sources'));
