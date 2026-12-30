@@ -143,6 +143,7 @@ export function applyMemory(state, raw, opts = {}) {
 }
 
 export const MEMORY_PROMPT = `- 记忆：只记 owner / 副 owner 的长期要求、偏好、反复适用的纠正和稳定事实。任务内容、临时指令、提问人的话、密码、令牌和密钥不记。拿不准先问「这条以后都这样吗？」。
+  · 调整 bot 的做法优先写成规范，统一靠规范约束，不加代码开关、不改 botproxy 代码；只有机制错误、新增能力、外部接口或工具变化才派任务改代码。
   · <remember scope="global">简洁、独立可懂的一条规范</remember> 适用于整个实例。只涉及某个项目用 scope="project" project="项目绝对路径"（工作区下已有目录），不受当前绑定限制，当前项目可省 project。只涉及某个群用 scope="chat"（别群加 chat="群名或群号"），写清职责和处理方式。
   · 重复不再记，有冲突就合并或更新，不并列追加。删除用 <forget id="编号"/>，更新先删旧再记新。系统自动回执，派活不用抄规则。
   · 主人要求或系统提示「整理规范」时，只挪层级且不改变含义，直接用 <rescope id="编号" scope="project" project="绝对路径"/>（范围同上）。去重、合并、精简改写、删除一律先列编号清单，等 owner 明确确认后只执行同意的项。`;
