@@ -310,6 +310,16 @@ export class Workers {
     return all.filter((t) => tail.has(t) || isActive(t) || isOpen(t)).slice(-(n + 20));
   }
 
+  /** 直接指定了 botproxy 的 worktree 时，和创建它的任务使用同一份项目规范。 */
+  ownerRules(dir, chatId) {
+    if (this.cfg.worktreeRoot && dir.startsWith(path.resolve(this.cfg.worktreeRoot) + path.sep)) {
+      const task = Object.values(this.state.data.tasks).find(t => !t.worktreeRemoved && t.worktree
+        && (dir === t.worktree.path || dir.startsWith(t.worktree.path + path.sep)));
+      if (task) dir = task.project || task.worktree.repo;
+    }
+    return rulesBlock(this.state, dir, chatId);
+  }
+
   /** 任务的工作目录：bot 不限定范围（这台机器上存在的目录都行），相对路径按工作区根目录算。 */
   resolveCwd(cwd) {
     const root = path.resolve(this.cfg.workspaceRoot);
@@ -397,7 +407,8 @@ export class Workers {
       prompt += `\n\n[预览规则] 做出了需要用户亲眼看的东西（网页、设计稿、可交互的原型、生成的 HTML 报告）时，不要给 localhost / 127.0.0.1 这类本机地址，用户打不开。执行 \`node ${BIN} preview <本机端口，或目录，或单个 HTML 文件> [分钟]\` 生成一个临时公网地址，把它输出的地址和有效期写进你的结果里。有效期默认 15 分钟，到时自动关闭；用户明确要更久时才加长（最多 120）。这个地址谁拿到都能打开，所以只预览要给用户看的那个页面或目录，不要把含密钥、凭据、内部数据的目录或服务暴露出去。`;
     }
     prompt += askRules(BIN, this.askTimeoutMs);
-    const ownerRules = rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || project || dir, chatId);
+    // project 是建 worktree 前的实际目录；续接时也沿用原项目，与群当前绑定无关。
+    const ownerRules = this.ownerRules(worktree ? project || worktree.repo : dir, chatId);
     prompt += ownerRules;
     if (eng === 'claude') prompt += this.cfg.tokenTips === false ? SPLIT_LEGACY : SPLIT_TIPS;
 
@@ -735,11 +746,12 @@ export class Workers {
     if (same >= lc.maxConcurrent) throw new Error(`同时运行的${what}已达上限 ${lc.maxConcurrent}，等前面的${isRun ? '做完' : '查完'}再派`);
     const dir = this.resolveCwd(cwd);
     const lookup = { id, chatId, prompt, cwd: dir, kind: isRun ? 'run' : 'lookup', startedAt: Date.now(), steps: [], stepCount: 0 };
-    const input = isRun ? prompt + RUN_NOTE + rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || dir, chatId) : prompt
+    const ownerRules = this.ownerRules(dir, chatId);
+    const input = isRun ? prompt + RUN_NOTE + ownerRules : prompt
       + '\n\n[查询说明] 这是一次只读查询：可以读文件、搜索、上网查资料、执行查看类命令；不能修改任何文件或外部系统的数据，也不要跑测试、构建或安装依赖。'
       + '会改东西的命令系统会直接拒绝，不要换写法绕过去；也不要读密钥文件（.env、私钥、bot 的 config.json 这类），需要它们才能回答时在结论里照实说。'
       + '项目根目录如果有 CLAUDE.md / AGENTS.md，需要了解项目约定时自己去读。查完直接给出结论和依据（文件路径、行号、链接），没查到的地方照实说。'
-      + rulesBlock(this.state, (this.state.data.bindings || {})[chatId] || dir, chatId);
+      + ownerRules;
     const args = isRun ? this.runArgs(resume) : this.lookupArgs(dir, open);
     if ((isRun && model) || lc.model) args.push('--model', (isRun && model) || lc.model);
     let final = null;

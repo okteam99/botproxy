@@ -99,6 +99,9 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     chatsAt = Date.now();
     try { router.chats = await transport.listChats(); state.data.chatNames = Object.fromEntries(router.chats.map((c) => [c.id, c.name])); state.save(); } catch (e) { log('listChats failed:', e?.response?.data?.msg || e.message); }
   };
+  // 私聊前台直接整理规范时，沿用大总管的群名解析和缓存。
+  lobby.refreshChats = router.refreshChats;
+  lobby.resolveChat = (name) => router.resolveChat(name);
   const chatName = (id) => router.chats.find((c) => c.id === id)?.name || state.data.groups?.[id]?.name || '';
   // from：下指令的会话（主人可以在私聊里控制别的群，这时回话发到私聊，那个群里不发任何消息）
   router.onWatch = async (chatId, opt, from = chatId) => {
