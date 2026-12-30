@@ -132,6 +132,7 @@ export const DEFAULT_CONFIG = {
     claudeArgs: [],
     // codex 任务的参数。缺省不加沙箱（danger-full-access）：bot 不额外限制，能做什么由这台机器的环境决定。
     // 想收紧就写成 ['--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=true'] 之类；提问人起头的任务固定用 read-only 沙箱。
+    // 续接（codex exec resume）不认 --sandbox，会自动换成 -c sandbox_mode=…；--profile / --cd / --add-dir 等 resume 不支持的参数续接时去掉。
     codexArgs: [],
   },
 };
