@@ -203,7 +203,7 @@ test('排队中的任务可以取消：从排队里拿掉、直接关闭、取�
   ] });
   await r.user('做三件事');
   assert.equal(r.T('c-b').status, 'queued');
-  assert.match(r.workers.closeTask('c-b', 'c1').message, /c-b 还在排队，没有开始；不要了发 \/cancel c-b。/);
+  assert.match((await r.workers.closeTask('c-b', 'c1')).message, /c-b 还在排队，没有开始；不要了发 \/cancel c-b。/);
 
   await r.user('c-b 不要了');
   assert.ok(r.sent.some((m) => m.text.includes('已取消 c-b（还在排队，没有开始）')));
@@ -222,7 +222,7 @@ test('排队中的任务可以取消：从排队里拿掉、直接关闭、取�
   assert.equal(r.T('c-b').status, 'cancelled');
   assert.equal(r.T('c-c').status, 'cancelled');
   assert.ok(!r.T('c-b').startedAt && !r.T('c-c').startedAt, '取消的排队任务没有启动过');
-  assert.match(r.router.statusBlock('c1'), /- c-b \[cancelled·没有启动·已关闭\]/);
+  assert.match(await r.router.statusBlock('c1'), /- c-b \[cancelled·没有启动·已关闭\]/);
 });
 
 // ---------- 没启动成功一律告诉 router ----------
@@ -278,7 +278,7 @@ test('排队后到启动时出错（目录被删了）：记为没有启动、�
   const ev = r.asked.find((x) => x.startsWith('[任务没有启动 id=l-b'));
   assert.match(ev, /^\[任务没有启动 id=l-b 标题=「标题l-b」 排队 \d+s 后启动失败\]\n原因：工作目录不存在：.*plain-dir\n（这个任务排队后到启动时出了错，一点都没做，已经自动关闭/);
   await r.idle();
-  assert.match(r.router.statusBlock('c1'), /- l-b \[failed·没有启动：工作目录不存在[^\]]*·已关闭\]/);
+  assert.match(await r.router.statusBlock('c1'), /- l-b \[failed·没有启动：工作目录不存在[^\]]*·已关闭\]/);
 });
 
 test('子代理进程根本起不来（找不到命令）：任务结束的事件里写明没有启动成功', async () => {

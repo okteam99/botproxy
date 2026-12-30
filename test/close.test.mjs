@@ -65,7 +65,7 @@ const { parseRouterOutput } = await import('../src/parse.mjs');
 const { Router, lastQuestion } = await import('../src/router.mjs');
 const { Workers } = await import('../src/workers.mjs');
 const { git, createWorktree } = await import('../src/worktree.mjs');
-const { closeBlockers, migrateClosed, isOpen, isCloseQuestion } = await import('../src/close.mjs');
+const { checkClose, closeBlockers, migrateClosed, isOpen, isCloseQuestion } = await import('../src/close.mjs');
 const { buildDigest } = await import('../src/digest.mjs');
 const { paths, ensureHome } = await import('../src/config.mjs');
 ensureHome();
@@ -137,47 +137,200 @@ test('「是否关闭」这一问不算等用户决定的事', () => {
 });
 
 // ---------- 未了结的事 ----------
-test('检查项：未提交改动、未合并、已合并未推送（没有上游跳过）、waiting；查不了的跳过', () => {
+test('检查项：未提交改动、未合并、已合并未推送（没有上游跳过）、waiting；查不了的跳过', async () => {
   const repo = makeRepo();
   const mk = (id) => { const w = createWorktree({ repo, rel: '', worktreeRoot: wtRoot, id }); return { id, mode: 'write', status: 'done', worktree: { repo: w.repo, path: w.path, branch: w.branch, base: w.base } }; };
   const t = mk('chk');
-  assert.deepEqual(closeBlockers(t), []); // 没有任何改动
+  assert.deepEqual(await closeBlockers(t), []); // 没有任何改动
   fs.writeFileSync(path.join(t.worktree.path, 'new.txt'), 'x');
-  assert.match(closeBlockers(t).join('\n'), /^worktree 里有 1 个文件的改动没提交/);
+  assert.match((await closeBlockers(t)).join('\n'), /^worktree 里有 1 个文件的改动没提交/);
   git(t.worktree.path, 'add', '.');
   git(t.worktree.path, 'commit', '-qm', 'work');
-  assert.deepEqual(closeBlockers(t), ['分支 botproxy/chk 有 1 个提交还没合并进主目录当前分支 main']);
+  assert.deepEqual(await closeBlockers(t), ['分支 botproxy/chk 有 1 个提交还没合并进主目录当前分支 main']);
   t.waiting = '选哪个方案';
-  assert.deepEqual(closeBlockers(t), ['分支 botproxy/chk 有 1 个提交还没合并进主目录当前分支 main', '还有等你决定的事：选哪个方案']);
+  assert.deepEqual(await closeBlockers(t), ['分支 botproxy/chk 有 1 个提交还没合并进主目录当前分支 main', '还有等你决定的事：选哪个方案']);
   delete t.waiting;
   // 合并进主目录当前分支；没有上游：不查推送
   git(repo, 'merge', '-q', '--no-ff', '-m', 'merge', 'botproxy/chk');
-  assert.deepEqual(closeBlockers(t), []);
+  assert.deepEqual(await closeBlockers(t), []);
   // 有上游：合并了但没推送
   const bare = path.join(tmp, `remote-${repoSeq}.git`);
   git(tmp, 'init', '-q', '--bare', bare);
   git(repo, 'remote', 'add', 'origin', bare);
   git(repo, 'push', '-q', 'origin', 'main~1:refs/heads/main');
   git(repo, 'branch', '-q', '--set-upstream-to=origin/main');
-  assert.deepEqual(closeBlockers(t), ['分支已合并，但主目录当前分支 main 有 2 个提交还没推送到 origin/main']);
+  assert.deepEqual(await closeBlockers(t), ['分支已合并，但主目录当前分支 main 有 2 个提交还没推送到 origin/main']);
   git(repo, 'push', '-q', 'origin', 'main');
-  assert.deepEqual(closeBlockers(t), []);
+  assert.deepEqual(await closeBlockers(t), []);
   // 推送之后主目录又有了别的没推送的提交：与这个任务无关，不算
   fs.writeFileSync(path.join(repo, 'other.txt'), 'x');
   git(repo, 'add', '.');
   git(repo, 'commit', '-qm', 'other');
-  assert.deepEqual(closeBlockers(t), []);
+  assert.deepEqual(await closeBlockers(t), []);
 
   // 只读任务不查 git；worktree 和分支都没了、仓库目录不存在：跳过，不报错
-  assert.deepEqual(closeBlockers({ ...mk('ro'), mode: 'read' }), []);
+  assert.deepEqual(await closeBlockers({ ...mk('ro'), mode: 'read' }), []);
   const gone = mk('gone');
   fs.writeFileSync(path.join(gone.worktree.path, 'x.txt'), 'x');
   fs.rmSync(gone.worktree.path, { recursive: true, force: true });
   git(repo, 'worktree', 'prune');
   git(repo, 'branch', '-D', 'botproxy/gone');
-  assert.deepEqual(closeBlockers(gone), []);
-  assert.deepEqual(closeBlockers({ mode: 'write', worktree: { repo: '/nonexistent/repo', path: '/nonexistent/wt', branch: 'botproxy/x', base: 'abc' }, waiting: '问题' }), ['还有等你决定的事：问题']);
-  assert.deepEqual(closeBlockers({ mode: 'write' }), []); // 不在 git 仓库里的任务
+  assert.deepEqual(await closeBlockers(gone), []);
+  assert.deepEqual(await closeBlockers({ mode: 'write', worktree: { repo: '/nonexistent/repo', path: '/nonexistent/wt', branch: 'botproxy/x', base: 'abc' }, waiting: '问题' }), ['还有等你决定的事：问题']);
+  assert.deepEqual(await closeBlockers({ mode: 'write' }), []); // 不在 git 仓库里的任务
+});
+
+// 模拟 MR 在另一份 clone 合入 staging。本机 main 跟踪 origin/staging，任务分支另有自己的上游。
+function remoteTask() {
+  const r = rig([]);
+  const { repo } = r;
+  const bare = path.join(tmp, `mr-${repoSeq}.git`);
+  const other = path.join(tmp, `other-${repoSeq}`);
+  git(tmp, 'init', '-q', '--bare', '-b', 'staging', bare);
+  git(repo, 'remote', 'add', 'origin', bare);
+  git(repo, 'push', '-qu', 'origin', 'main:staging');
+  const wt = createWorktree({ repo, worktreeRoot: wtRoot, id: 'fix' });
+  const task = r.state.data.tasks.fix = { id: 'fix', title: '修复', mode: 'write', status: 'done', chatId: 'c1', worktree: wt, startedAt: 1, endedAt: 2 };
+  const commit = (dir, file) => {
+    fs.writeFileSync(path.join(dir, file), file);
+    git(dir, 'add', file);
+    git(dir, 'commit', '-qm', file);
+    return git(dir, 'rev-parse', 'HEAD');
+  };
+  const first = commit(wt.path, 'one.txt');
+  const tip = commit(wt.path, 'two.txt');
+  git(wt.path, 'push', '-qu', 'origin', wt.branch);
+  git(tmp, 'clone', '-q', bare, other);
+  commit(other, 'unrelated.txt');
+  const publish = () => {
+    git(other, 'push', '-q', 'origin', 'staging');
+    return git(other, 'rev-parse', 'HEAD');
+  };
+  const merge = () => {
+    git(other, 'merge', '--no-ff', '-qm', 'MR', `origin/${wt.branch}`);
+    return publish();
+  };
+  return { ...r, other, wt, task, commit, first, tip, publish, merge };
+}
+
+test('MR 合入后本机落后：刷新主目录上游、快进，[工作区]、[待关闭]、任务状态和 close 都认已合入', async () => {
+  const { repo, wt, merge, workers, task, router, asked } = remoteTask();
+  const target = merge();
+  assert.equal(git(repo, 'rev-parse', 'origin/staging'), wt.base);
+  const note = await workers.worktreeNote(task);
+  assert.match(note, /2 个新提交.*已合入上游 origin\/staging.*已快进/);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), target);
+  assert.equal(git(repo, 'rev-parse', 'origin/staging'), target);
+  await router.taskDone(task, note);
+  assert.match(asked[0], /\[待关闭\].*未了结的事：没有。/);
+  assert.match(asked[0], /done·待关闭（未了结：没有）/);
+  assert.doesNotMatch(asked[0], /还没合并|还没有合并|还没推送/);
+  assert.equal((await workers.closeTask(task.id, 'c1', { onlyClean: true })).closed, true);
+  assert.equal(fs.existsSync(wt.path), false);
+  assert.equal(task.worktreeRemoved, true);
+  assert.ok(git(repo, 'branch', '--list', wt.branch));
+});
+
+test('多提交 squash 前后有其他提交：cherry 仍全为 +，检查整条分支后允许关闭', async () => {
+  const { repo, other, publish, wt, workers, task, commit, tip } = remoteTask();
+  git(other, 'merge', '--squash', `origin/${wt.branch}`);
+  git(other, 'commit', '-qm', 'squash MR');
+  const target = commit(other, 'later.txt');
+  publish();
+  const r = await workers.closeTask(task.id, 'c1');
+  assert.equal(r.closed, true, r.message);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), target);
+  assert.equal(git(repo, 'cherry', 'origin/staging', tip).match(/^\+/gm).length, 2);
+});
+
+test('squash 后上游又修改相同行，仍能从历史补丁认出这次合入', async () => {
+  const { repo, other, publish, wt, task } = remoteTask();
+  git(other, 'merge', '--squash', `origin/${wt.branch}`);
+  git(other, 'commit', '-qm', 'squash MR');
+  fs.writeFileSync(path.join(other, 'one.txt'), 'follow-up');
+  git(other, 'commit', '-qam', 'follow-up');
+  const target = publish();
+  assert.deepEqual((await checkClose(task)).blockers, []);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), target);
+});
+
+test('主目录有独有提交时不快进，不会因无关提交未推送而拦 close，也不会重复合并或推送', async () => {
+  const { repo, merge, commit, wt, workers, task } = remoteTask();
+  const local = commit(repo, 'local.txt');
+  const target = merge();
+  const { mergeBranch } = await import('../src/merge.mjs');
+  const result = await mergeBranch({ repo, branch: wt.branch, push: true });
+  assert.equal(result.status, 'already');
+  assert.equal(result.pushed, false);
+  assert.match(result.text, /上游 origin\/staging[\s\S]*未快进.*本地有独有提交/);
+  const r = await workers.closeTask(task.id, 'c1');
+  assert.equal(r.closed, true);
+  assert.match(r.message, /未快进.*本地有独有提交/);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), local);
+  assert.equal(git(repo, 'rev-parse', 'origin/staging'), target);
+});
+
+test('主目录有未跟踪文件时不快进，任务 worktree 自己的未提交改动仍拦 close', async () => {
+  const { repo, wt, task, merge, workers } = remoteTask();
+  merge();
+  git(repo, 'config', 'status.showUntrackedFiles', 'no');
+  fs.writeFileSync(path.join(repo, 'local'), 'local');
+  fs.writeFileSync(path.join(wt.path, 'wip'), 'wip');
+  const r = await workers.closeTask(task.id, 'c1');
+  assert.equal(r.closed, false);
+  assert.equal(r.blockers.length, 1);
+  assert.match(r.blockers[0], /worktree 里有 1 个文件/);
+  assert.match(r.message, /未快进.*未提交改动/);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), wt.base);
+  assert.equal(fs.readFileSync(path.join(wt.path, 'wip'), 'utf8'), 'wip');
+});
+
+test('只推送任务分支不算合入，逐条 cherry-pick 时只报剩余提交', async () => {
+  const { repo, wt, task, other, first, tip, publish } = remoteTask();
+  assert.match((await checkClose(task)).blockers[0], /2 个提交还没合并进上游 origin\/staging/);
+  git(other, 'cherry-pick', first);
+  publish();
+  assert.match((await checkClose(task)).blockers[0], /1 个提交还没合并进上游 origin\/staging/);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), wt.base);
+  git(other, 'cherry-pick', tip);
+  const target = publish();
+  assert.deepEqual((await checkClose(task)).blockers, []);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), target);
+});
+
+test('/clean 不把任务自己的远端跟踪分支当成合入依据，强制关闭后也保留未合入的分支', async () => {
+  const { repo, wt, workers, task, tip } = remoteTask();
+  assert.match(await workers.cleanWorktree(task.id, 'c1'), /还没合并进上游 origin\/staging/);
+  assert.equal(fs.existsSync(wt.path), true);
+  assert.match(await workers.cleanWorktree(task.id, 'c1', { force: true }), /worktree 已移除，分支 botproxy\/fix 保留/);
+  assert.equal(git(repo, 'rev-parse', wt.branch), tip);
+});
+
+test('/clean 能识别 squash，主目录有未提交修改时保持原样', async () => {
+  const { repo, other, wt, publish, workers, task } = remoteTask();
+  git(other, 'merge', '--squash', `origin/${wt.branch}`);
+  git(other, 'commit', '-qm', 'squash MR');
+  publish();
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'local');
+  const message = await workers.cleanWorktree(task.id, 'c1');
+  assert.match(message, /任务已关闭；worktree 已移除[\s\S]*未快进.*未提交改动/);
+  assert.doesNotMatch(message, /没合并/);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), wt.base);
+  assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'local');
+});
+
+test('fetch 失败回退本地比较，提示原因，不按过期的远端引用快进', async () => {
+  const { repo, wt, task, merge, workers, router } = remoteTask();
+  merge();
+  git(repo, 'fetch', '-q', 'origin');
+  git(repo, 'remote', 'set-url', 'origin', path.join(tmp, 'missing.git'));
+  const r = await workers.closeTask(task.id, 'c1');
+  assert.equal(r.closed, false);
+  assert.match(r.blockers[0], /2 个提交还没合并进主目录当前分支 main/);
+  for (const s of [r.message, await workers.worktreeNote(task), await router.statusBlock('c1')]) {
+    assert.match(s, /fetch 失败.*本地.*比较/);
+  }
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), wt.base);
 });
 
 // ---------- 跑完 ≠ 关闭 ----------
@@ -535,16 +688,16 @@ test('续接待关闭 / 已关闭的任务：回到进行中，照常 Pin；关�
   assert.equal(first.closedBy, 'resumed'); // 原来那次由续接接手，不再单独等关闭
   assert.deepEqual(pins, [`+${anchor}`, `+${anchor}`]); // 没有取消过，续接时照常 Pin
   // 还在跑：不能关
-  assert.match(workers.closeTask('s-a', 'c1').message, /s-a-2 还在运行/);
+  assert.match((await workers.closeTask('s-a', 'c1')).message, /s-a-2 还在运行/);
   await idle();
   assert.equal(second.status, 'done');
   assert.equal(isOpen(second), true);
   assert.deepEqual(pins, [`+${anchor}`, `+${anchor}`]);
   // 关 s-a 实际关的是 s-a-2；有没合并的提交要 force
-  assert.match(workers.closeTask('s-a', 'c1').message, /^s-a-2「继续」 还有没了结的事/);
-  assert.equal(workers.closeTask('s-a', 'c1', { force: true }).closed, true);
+  assert.match((await workers.closeTask('s-a', 'c1')).message, /^s-a-2「继续」 还有没了结的事/);
+  assert.equal((await workers.closeTask('s-a', 'c1', { force: true })).closed, true);
   assert.deepEqual(pins, [`+${anchor}`, `+${anchor}`, `-${anchor}`]);
-  assert.match(workers.closeTask('s-a-2', 'c1').message, /已经关闭/);
+  assert.match((await workers.closeTask('s-a-2', 'c1')).message, /已经关闭/);
 
   // 已关闭的任务再续接：新的一次回到进行中，重新 Pin
   const third = workers.start({ chatId: 'c1', prompt: '做事', resume: 's-a-2', title: '再继续' });
@@ -653,7 +806,7 @@ test('各条关闭路径都清掉 waiting、取消 Pin：/close force、owner �
   await idle();
   const a = T('p-a');
   assert.equal(a.waiting, '选哪个方案');
-  const r = workers.closeTask('p-a', 'c1', { force: true }); // /close p-a force 走的就是它
+  const r = await workers.closeTask('p-a', 'c1', { force: true }); // /close p-a force 走的就是它
   assert.equal(r.closed, true);
   assert.equal(a.waiting, undefined);
   assert.ok(pins.includes(`-${a.anchor}`));
@@ -693,7 +846,7 @@ test('续接的进程起不来：原来那次回到待关闭（遗留不跟着�
   assert.deepEqual([T('f-a-2').closedBy, Boolean(T('f-a-2').startError)], ['auto', true]);
   assert.deepEqual([isOpen(T('f-a')), T('f-a').closedBy], [true, undefined]);
   assert.deepEqual(pins, [`+${anchor}`]);
-  assert.equal(workers.closeTask('f-a', 'c1').task.id, 'f-a'); // 关的是它本身，不是没起来的那次
+  assert.equal((await workers.closeTask('f-a', 'c1')).task.id, 'f-a'); // 关的是它本身，不是没起来的那次
   assert.deepEqual(pins, [`+${anchor}`, `-${anchor}`]);
   // 发开始消息期间才报 spawn 错误：同样还回待关闭，Pin 不取消
   await user('做 B');
@@ -729,10 +882,10 @@ test('用户取消续接出来的任务：取消的这次照常关闭，原来�
   assert.deepEqual(pins, [`+${anchor}`, `+${anchor}`]); // 没有取消 Pin
   assert.equal(workers.latestOf(T('k-a')).id, 'k-a'); // 取消的那次不算接手
   // 关闭以原来那次为准：没合并的分支照样拦下
-  const r = workers.closeTask('k-a', 'c1');
+  const r = await workers.closeTask('k-a', 'c1');
   assert.deepEqual([r.closed, r.task.id], [false, 'k-a']);
   assert.match(r.message, /^k-a「标题k-a」 还有没了结的事/);
-  assert.equal(workers.closeTask('k-a', 'c1', { force: true }).closed, true);
+  assert.equal((await workers.closeTask('k-a', 'c1', { force: true })).closed, true);
   assert.deepEqual(pins, [`+${anchor}`, `+${anchor}`, `-${anchor}`]);
 });
 

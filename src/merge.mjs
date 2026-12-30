@@ -1,60 +1,13 @@
 // 把任务分支合并进项目主目录当前分支（可选：推送到上游）。纯脚本，不经过模型。
 // 规矩：能快进就快进；不能快进做普通合并，有冲突就 abort 恢复原状；不是快进的合并要验证通过才推送；
 // 绝不强推、不自动 pull、不重试。任何情况都不抛错，结果里的 text 是给 router 看的中文说明。
-import { spawn } from 'node:child_process';
+import { run, withRepoLock, IN_PROGRESS } from './git-run.mjs';
+import { inspectBranch } from './merge-check.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const short = (h) => String(h || '').slice(0, 7);
 const tailOf = (s, n = 1500) => { const t = String(s || '').trim(); return t.length > n ? '…' + t.slice(-n) : t; };
-
-/** 异步执行一条命令，永不 reject。group = 超时时连同它起的子进程一起杀掉。 */
-function run(cmd, args, { cwd, timeoutSec = 60, env = {}, group = false } = {}) {
-  return new Promise((resolve) => {
-    let out = '';
-    let err = '';
-    let all = '';
-    let timedOut = false;
-    let done = false;
-    const finish = (code, extra = '') => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve({ code, out: out.trimEnd(), err: (err + extra).trim(), all: (all + extra).trim(), timedOut });
-    };
-    let child;
-    let timer;
-    try {
-      child = spawn(cmd, args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env }, stdio: ['ignore', 'pipe', 'pipe'], detached: group });
-    } catch (e) { return finish(-1, String(e.message || e)); }
-    timer = setTimeout(() => {
-      timedOut = true;
-      try { if (group) process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* 已退出 */ } }
-    }, timeoutSec * 1000);
-    const keep = (s) => (s.length > 40_000 ? s.slice(-20_000) : s);
-    child.stdout.on('data', (d) => { out = keep(out + d); all = keep(all + d); });
-    child.stderr.on('data', (d) => { err = keep(err + d); all = keep(all + d); });
-    child.on('error', (e) => finish(-1, String(e.message || e)));
-    child.on('close', (code) => finish(code ?? -1));
-  });
-}
-
-// 同一个仓库的合并串行执行
-const locks = new Map();
-function withLock(key, fn) {
-  const prev = locks.get(key) || Promise.resolve();
-  const next = prev.then(fn, fn);
-  const tail = next.catch(() => {});
-  locks.set(key, tail);
-  tail.then(() => { if (locks.get(key) === tail) locks.delete(key); });
-  return next;
-}
-
-const IN_PROGRESS = [
-  ['MERGE_HEAD', '有一个合并正在进行'], ['CHERRY_PICK_HEAD', '有一个 cherry-pick 正在进行'], ['REVERT_HEAD', '有一个 revert 正在进行'],
-  ['rebase-merge', '有一个变基正在进行'], ['rebase-apply', '有一个变基（或 am）正在进行'], ['BISECT_LOG', '有一个 bisect 正在进行'],
-  ['index.lock', '仓库的 index.lock 存在（另一个 git 操作正在进行，或上次异常退出留下的）'],
-];
 
 /** 生成给 router 看的事件正文。 */
 export function describeMerge(r) {
@@ -80,7 +33,9 @@ export function describeMerge(r) {
     if (verifyLine()) parts.push(verifyLine());
     parts.push(pushLine());
   } else if (r.status === 'already') {
-    parts.push(`分支 ${r.branch} 早已包含在${where}里（HEAD ${r.after}），这次没有需要合并的。`);
+    parts.push(r.remoteMerged
+      ? `分支 ${r.branch} 的改动早已包含在上游 ${r.remoteMerged}，无需重复合并。`
+      : `分支 ${r.branch} 早已包含在${where}里（HEAD ${r.after}），这次没有需要合并的。`);
     if (verifyLine()) parts.push(verifyLine());
     if (r.pushed || r.pushSkipped) parts.push(pushLine());
   } else if (r.status === 'conflict') {
@@ -98,6 +53,7 @@ export function describeMerge(r) {
     parts.push(`合并出错：${r.reason || '未知错误'}。`);
     if (r.before) parts.push(r.restored ? `主目录保持在合并前的状态（HEAD ${r.before}）。` : `主目录可能处于不完整的状态（当前 HEAD ${r.after || '未知'}），需要人工检查。`);
   }
+  if (r.note) parts.push(`${r.note}。`);
   if (r.worktreeDirty) parts.push(`注意：任务的 worktree（${r.worktree}）里还有 ${r.worktreeDirty} 个文件的改动没有提交，这些不在这次合并里。`);
   if (r.cleanup) parts.push(r.cleanup.done ? `任务的 worktree（${r.worktree}）已清理${r.cleanup.reason ? `（${r.cleanup.reason}）` : ''}，分支 ${r.branch} 保留。` : `任务的 worktree（${r.worktree}）没有清理：${r.cleanup.reason}。`);
   return parts.join('\n');
@@ -106,9 +62,9 @@ export function describeMerge(r) {
 /**
  * 合并结果已经在远端后清理任务的 worktree：只用 git worktree remove（不加 --force），分支保留。
  * 正被别的任务使用、有没提交的改动、不在任务分支上、或里面有没合并进去的提交时不动。永不抛错，返回 { done, reason }。
- * mayClean(path)：调用方判断这个目录现在能不能删（比如有没有运行中的任务在用），删之前那一刻才问。
+ * mayClean(path)：调用方判断这个目录现在能不能删（比如有没有运行中的任务在用），删除前会再确认一次。
  */
-async function cleanWorktreeAfterPush({ repo, worktree, branch, head, mayClean, log }) {
+export async function cleanMergedWorktree({ repo, worktree, branch, head, mayClean, log }) {
   try {
     if (!fs.existsSync(worktree)) {
       await run('git', ['-C', repo, 'worktree', 'prune']);
@@ -124,6 +80,7 @@ async function cleanWorktreeAfterPush({ repo, worktree, branch, head, mayClean, 
     const wh = await run('git', ['-C', worktree, 'rev-parse', '--verify', '--quiet', 'HEAD']);
     if (wh.code !== 0 || !wh.out || !head) return { done: false, reason: '读不到它或主目录的 HEAD' };
     if ((await run('git', ['-C', repo, 'merge-base', '--is-ancestor', wh.out, head])).code !== 0) return { done: false, reason: '里面有没合并进去的提交' };
+    if (mayClean && !(await mayClean(worktree))) return { done: false, reason: '它正被运行中或排队的任务使用' };
     const rm = await run('git', ['-C', repo, 'worktree', 'remove', worktree], { timeoutSec: 600 }); // 目录大时删得慢，别中途杀掉
     if (rm.code !== 0) {
       log(`worktree cleanup failed: ${worktree} — ${tailOf(rm.err, 300).split('\n')[0]}`);
@@ -172,20 +129,35 @@ async function doMerge({ repo, branch, push = false, verify = '', worktree = '',
   if (h0.code !== 0) return refuse(`主目录 ${repo} 还没有任何提交`);
   r.beforeFull = r.afterFull = h0.out;
   r.before = r.after = short(h0.out);
-  let bs = await g('rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`);
+  const bs = await g('rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`);
   if (bs.code !== 0) return refuse(`分支 ${branch} 不存在`);
   const branchSha = bs.out;
   if (branch === r.target) return refuse(`要合并的分支 ${branch} 就是主目录当前所在的分支`);
+  // 任务 worktree 里没提交的改动不会被合并：提醒
+  if (worktree && fs.existsSync(worktree)) {
+    const ws = await run('git', ['-C', worktree, 'status', '--porcelain', '--untracked-files=normal']);
+    if (ws.code === 0 && ws.out) r.worktreeDirty = ws.out.split('\n').length;
+  }
+
+  // MR 可能已经合入（包括 squash），此时不再尝试本地合并或推送无关的本地提交。
+  const check = await inspectBranch({ repo, branch });
+  r.note = check?.note;
+  if (check?.remoteMerged) {
+    r.remoteMerged = check.upstream;
+    r.afterFull = await head();
+    r.after = short(r.afterFull);
+    if (push) r.pushSkipped = `上游 ${check.upstream} 已经包含这些提交，没有需要推送的`;
+    // 以本次确认已合入的任务分支快照为准。检查后若又有新提交，清理仍会被拦下。
+    if (cleanWorktree && worktree) r.cleanup = await cleanMergedWorktree({ repo, worktree, branch, head: check.tip, mayClean, log });
+    return done('already');
+  }
+  if (check?.tip !== branchSha || check.head !== h0.out || check.cur !== r.target || check.changed) {
+    return refuse('检查期间主目录或任务分支发生变化，请重新检查');
+  }
   for (const [name, what] of IN_PROGRESS) if (await exists(name)) return refuse(`主目录 ${repo} 里${what}，等它结束或处理完再合并`);
   const st = await g('status', '--porcelain', '--untracked-files=no');
   if (st.code !== 0) return refuse(`读不到主目录 ${repo} 的状态：${tailOf(st.err, 300)}`);
   if (st.out) return refuse(`主目录 ${repo} 有未提交的改动（${st.out.split('\n').length} 个文件：${st.out.split('\n').slice(0, 5).map((l) => l.slice(3)).join('、')}${st.out.split('\n').length > 5 ? ' 等' : ''}），先提交或处理掉再合并`);
-
-  // 任务 worktree 里没提交的改动不会被合并：提醒
-  if (worktree && fs.existsSync(worktree)) {
-    const ws = await run('git', ['-C', worktree, 'status', '--porcelain']);
-    if (ws.code === 0 && ws.out) r.worktreeDirty = ws.out.split('\n').length;
-  }
 
   // ---- 2 / 3. 合并 ----
   let merged = false; // 这次有没有产生合并（快进或合并提交）
@@ -277,7 +249,7 @@ async function doMerge({ repo, branch, push = false, verify = '', worktree = '',
   }
 
   // ---- 6. 清理任务 worktree：只在合并结果已经在远端时；失败只记下原因，不影响合并结果 ----
-  if (cleanWorktree && worktree && onRemote) r.cleanup = await cleanWorktreeAfterPush({ repo, worktree, branch, head: await head(), mayClean, log });
+  if (cleanWorktree && worktree && onRemote) r.cleanup = await cleanMergedWorktree({ repo, worktree, branch, head: await head(), mayClean, log });
   return done(r.status);
 }
 
@@ -286,10 +258,8 @@ async function doMerge({ repo, branch, push = false, verify = '', worktree = '',
  * status：merged | already | conflict | refused | verify-failed | failed
  */
 export async function mergeBranch(opts = {}) {
-  let key = String(opts.repo || '');
-  try { key = fs.realpathSync(key); } catch { /* 不存在的目录在 doMerge 里拒绝 */ }
   const safeLog = (...a) => { try { (opts.log || (() => {}))(...a); } catch { /* 日志出错不影响合并 */ } };
-  return withLock(key, async () => {
+  return withRepoLock(opts.repo, async () => {
     try { return await doMerge({ ...opts, log: safeLog }); } catch (e) {
       const r = {
         status: 'failed', ff: false, repo: opts.repo, branch: opts.branch, target: '', before: '', after: '', commits: 0, conflicts: [], verify: null,

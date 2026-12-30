@@ -380,7 +380,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
     }
     if (cmd === '/disband') { await disband(chatId); return true; }
     if (cmd === '/unbind') { await say(router.bind(chatId, '')); return true; }
-    if (cmd === '/clean') { await say(workers.cleanWorktree(arg, chatId, { force: forced })); return true; }
+    if (cmd === '/clean') { await say(await workers.cleanWorktree(arg, chatId, { force: forced })); return true; }
     if (cmd === '/close') {
       // /close 任务号 [force]；在任务的话题里可以不写任务号。这是 owner / 副 owner 自己发的指令，等于他确认关闭
       const inThreadForce = /^(force|-f|--force|强制)$/i.test(arg || '');
@@ -390,7 +390,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
         await say(open.length ? `待关闭的任务：\n${open.map((t) => `· ${t.id}  ${t.title}`).join('\n')}\n用法：/close 任务号（有没了结的事时会先列出来；仍要关闭用 /close 任务号 force）` : '没有待关闭的任务。用法：/close 任务号');
         return true;
       }
-      const r = workers.closeTask(id, chatId, { force: forced || inThreadForce, by: 'user' });
+      const r = await workers.closeTask(id, chatId, { force: forced || inThreadForce, by: 'user' });
       const mid = await say(r.message);
       // 记下这条结果属于哪个任务：用户回复它（或在上面点表情）时能对上
       if (mid && r.task && !opts?.replyTo) { (state.data.notices ||= {})[mid] = r.task.id; state.save(); }

@@ -11,7 +11,7 @@ import { tagSent, reactionCovers } from './sent.mjs';
 import { runClaudeStream, ClaudeSession, supportsSnapshotFlag } from './claude-proc.mjs';
 import { mergeBranch } from './merge.mjs';
 import { PROGRESS_PROMPT, progressContext, progressInput, parseProgress } from './observer.mjs';
-import { isOpen, isActive, isGone, closeBlockers, isCloseQuestion } from './close.mjs';
+import { isOpen, isActive, isGone, checkClose, isCloseQuestion } from './close.mjs';
 import { digestBlock } from './digest.mjs';
 
 /** 配置里各项开关的实际取值（缺的按缺省）。提示词和流程都按它分支，关掉某项就退回旧的做法和旧的说法。 */
@@ -104,7 +104,7 @@ ${f.progressDirect ? '<note>仅用于「[任务可能有问题 …]」的误报�
 - 项目：每个飞书会话（群）可以绑定一个项目目录。【当前项目】写着绑定的目录时，任务默认在那里跑，<task> 可以不写 cwd；用户明确说了别的项目才写 cwd。没有绑定且用户没说在哪个项目时先问。用户说「这个群绑定到 X / 以后都在 X 干活」时输出 <bind cwd="…"/>，说解绑时输出 <unbind/>。cwd 必须在 ${cfg.worker.workspaceRoot} 之下。
 - slug 必填：给任务起一个英文短名，小写字母加短横线，2 到 4 个词，概括这件事（如 upgrade-deps、fix-login-crash、count-daily-active）。它就是任务号，也是分支名（botproxy/<slug>），所以要让人一眼看出是什么任务；不要用 task-1、t2 这类编号。续接任务（resume）不用写 slug。
 - mode 必填：只是查看、分析、回答问题的任务用 mode="read"（在项目目录里直接跑，不建工作区和分支）；要改文件的用 mode="write"。mode 只决定工作方式，不决定权限：不管哪种 mode，这台机器上能执行的命令都能执行（kubectl、docker、数据库查询、云厂商 CLI 都行），bot 不额外限制，能做什么由机器环境决定；read 任务只是不建独立工作区，约定不改项目文件。write 任务在 git 仓库里会自动得到一个独立的 worktree 和新分支，所以同一个项目可以同时跑多个 write 任务而不互相覆盖。
-- write 任务结束时结果末尾的「[工作区]」写着分支、提交数和 worktree 位置：改动只在那个分支上，还没有合并进主目录，转述时要告诉用户分支名，并问要不要合并${f.merge ? '（【owner 定下的规则】写明这个项目改完默认合并的，不用问，直接按「合并」一条处理）' : ''}。${f.merge ? '用户要合并时输出 <merge task="任务号"/>，见下面「合并」一条' : '用户要合并时派一个 write 任务去做，或按用户的意思处理'}；用户说不要了，提醒他可以发 /clean <任务号> 清理。
+- write 任务结束时结果末尾的「[工作区]」写着分支、提交数、合入状态和 worktree 位置。以上游检查结果为准，已合入的不要再问或重复合并，主目录未快进不影响关闭。还有没合入的提交时，转述时告诉用户分支名，并问要不要合并${f.merge ? '（【owner 定下的规则】写明这个项目改完默认合并的，不用问，直接按「合并」一条处理）' : ''}。${f.merge ? '用户要合并时输出 <merge task="任务号"/>，见下面「合并」一条' : '用户要合并时派一个 write 任务去做，或按用户的意思处理'}；用户说不要了，提醒他可以发 /clean <任务号> 清理。
 - engine 可选 claude 或 codex，缺省 ${cfg.worker.defaultEngine}；用户点名才换。
 ${MODEL_RULE(cfg)}
 - 要在某个已结束的任务基础上继续（追问、接着改），用 <task resume="fix-login-crash" title="…">后续指令</task>，它会接上那个子代理的会话，不需要 cwd。
@@ -659,7 +659,13 @@ export class Router {
     } catch (e) { return `绑定失败：${e.message}`; }
   }
 
-  statusBlock(chatId, alertProject) {
+  async statusBlock(chatId, alertProject, task) {
+    const list = this.workers.recent(chatId);
+    const fetches = new Map();
+    const checks = new Map();
+    await Promise.all([...new Set([...list, task])].filter(isOpen).map(async t => {
+      checks.set(t, await checkClose(t, fetches));
+    }));
     const fmt = (t) => {
       if (t.status === 'queued') {
         const wait = Math.round((Date.now() - (t.queuedAt || Date.now())) / 1000);
@@ -672,13 +678,12 @@ export class Router {
       // 跑完 ≠ 关闭：待关闭的任务标出来，连同系统查到的未了结的事
       let close = '';
       if (isOpen(t)) {
-        const left = closeBlockers(t);
-        close = `·待关闭（未了结：${left.length ? left.join('；') : '没有'}${t.closeRefusedAt ? `；上次关闭被拦下，清单已发给用户，他仍坚持时用 force="true"` : ''}）`;
+        const { blockers: left, note } = checks.get(t) || {};
+        close = `·待关闭（未了结：${left ? left.join('；') || '没有' : '待检查'}${note ? `；${note}` : ''}${t.closeRefusedAt ? `；上次关闭被拦下，清单已发给用户，他仍坚持时用 force="true"` : ''}）`;
       } else if (t.closedAt) close = '·已关闭';
       const never = t.startError ? `·没有启动：${String(t.startError).slice(0, 120)}` : !t.startedAt ? '·没有启动' : '';
       return `- ${t.id} [${t.status}${never}${close}] ${t.mode || 'write'} ${t.engine} ${t.project || t.cwd}${wt} 「${t.title}」 ${sec}s${steps}`;
     };
-    const list = this.workers.recent(chatId);
     const pend = this.workers.pendingApprovals(chatId).map((a) => `- ${a.req}（任务 ${a.taskId}）${describeApproval(a)}`);
     const looks = (this.workers.lookupsRunning?.(chatId) || []).map((l) => `- ${l.id}${l.kind === 'run' ? '（执行）' : ''} 已运行 ${Math.round((Date.now() - l.startedAt) / 1000)}s：${brief(l.prompt)}`);
     const bound = this.state.data.bindings[chatId];
@@ -711,7 +716,13 @@ export class Router {
     } else {
       dirs += `\n\n【分工】你没有任何工具，只负责和用户交互、编排。以前的对话里你如果自己读过文件、执行过命令、合并过分支，那是旧的做法，现在不成立：一步能答的小查询 <lookup>，排查类（多步、查线上或数据）和成块的代码开发都派 <task> 开任务话题，其他要动手的（执行命令、小改动、清理）<run>${f.merge ? '，合并 <merge>' : ''}。以前如果说过「我没法执行命令」「只能你在机器上操作」，现在不成立：<run> 的小兵权限是完整的。`;
     }
-    return `\n\n【当前项目】${bound || '（未绑定）'}${dirs}\n\n【任务状态】\n${list.length ? list.map(fmt).join('\n') : '（没有任务）'}`
+    let close = '';
+    // 在实际处理结束事件时查一次，让待关闭提示和本轮任务状态使用同一个结果。
+    if (checks.has(task) && isOpen(task) && task.mode !== 'read') {
+      const { blockers: left, note } = checks.get(task);
+      close = `\n[待关闭] 这个任务还没有关闭，话题保持 Pin。系统查到的未了结的事：${left.length ? left.join('；') : '没有'}。${note ? `${note}。` : ''}${task.status !== 'done' ? '它没有正常完成：要 owner 决定重试还是放弃的，把这件事连同建议放进待决定清单，先不关；确实不用再做了就在这一轮直接 <close>。' : '没有要合并的改动、也没有要 owner 拍板的遗留，就在这一轮直接 <close>；改动要合并上线的，合并成功后再关；遗留要他拍板时把那件事连同建议放进待决定清单（不问「是否关闭」）。'}`;
+    }
+    return close + `\n\n【当前项目】${bound || '（未绑定）'}${dirs}\n\n【任务状态】\n${list.length ? list.map(fmt).join('\n') : '（没有任务）'}`
       + (looks.length ? `\n\n【后台查询】（正在查 / 正在执行，结果出来会以「[查询结果 …]」「[执行结果 …]」交给你；同一件事不要重复派）\n${looks.join('\n')}` : '')
       + (pend.length ? `\n\n【待确认】\n${pend.join('\n')}` : '')
       + digestBlock(this.state.data.digests?.[chatId])
@@ -1120,7 +1131,8 @@ export class Router {
       }
     } : undefined;
     try {
-      raw = await this.ask(chatId, input + this.statusBlock(chatId, ctx.kind === 'alert' ? ctxTask?.project : undefined), { onText, replied: () => early.length > 0, meta: t.io });
+      const status = await this.statusBlock(chatId, ctx.kind === 'alert' ? ctxTask?.project : undefined, ctx.kind === 'done' ? ctxTask : null);
+      raw = await this.ask(chatId, input + status, { onText, replied: () => early.length > 0, meta: t.io });
     } catch (e) {
       t.askMs = Date.now() - t.start;
       clearAck();
@@ -1282,8 +1294,8 @@ export class Router {
         if (c.force && ctx.reaction && ctx.reaction.taskId !== c.task) { log(`dropped <close task="${c.task}" force> from a reaction turn: the reacted message ${ctx.reaction.msgId} is not about it`); continue; }
         // force 只在这个任务之前被拦下过（清单已经给用户看过）时才算数；router 自己关时只关已了结的
         const r = boss
-          ? this.workers.closeTask(c.task, chatId, { force: c.force, by: 'user', needAsked: true })
-          : this.workers.closeTask(c.task, chatId, { by: 'router', onlyClean: true });
+          ? await this.workers.closeTask(c.task, chatId, { force: c.force, by: 'user', needAsked: true })
+          : await this.workers.closeTask(c.task, chatId, { by: 'router', onlyClean: true });
         if (!r.closed && !boss) { log(`<close task="${c.task}"> from the ${ctx.kind} turn not applied: ${r.blockers?.join('；') || r.message}`); continue; }
         const ct = r.task;
         if (ctx.kind === 'notice' && ctx.userMsgId) {
@@ -1632,17 +1644,17 @@ export class Router {
         if (r.cleanup?.done && rec.worktree) for (const o of Object.values(this.state.data.tasks)) if (o.worktree?.path === rec.worktree) o.worktreeRemoved = true;
         this.state.save();
         log(`merge ${rec.id} ${r.status}${r.pushed ? ' pushed' : ''} (${Math.round((Date.now() - rec.started) / 1000)}s)`);
-        return this.mergeEvent(rec, r.status, r.text, r.pushed);
+        return this.mergeEvent(rec, r.status, r.text, r.pushed, r.remoteMerged);
       });
     this.merging.set(rec.id, { rec, done });
     return done;
   }
 
   /** 把合并的结局作为一条事件交回 router，回复发回发起合并的位置。 */
-  mergeEvent(rec, status, body, pushed) {
+  mergeEvent(rec, status, body, pushed, remoteMerged) {
     const input = `[合并结果 任务=${rec.task}${rec.title ? `「${rec.title}」` : ''} 状态=${status}${rec.push ? ` 要求推送=是 已推送=${pushed ? '是' : '否'}` : ''}]\n${body || '（没有输出）'}`;
     // 合并成功（要求推送的也推送成功）：这一轮 router 可以直接关闭这个任务（没有遗留时）
-    const merged = (status === 'merged' || status === 'already') && (!rec.push || pushed) ? { mergedTask: rec.task } : {};
+    const merged = (status === 'merged' || status === 'already') && (!rec.push || pushed || remoteMerged) ? { mergedTask: rec.task } : {};
     return this.enqueue(rec.chatId, input, { ...rec.origin, kind: 'merge', ...merged }).catch((e) => log('merge event error', e));
   }
 
@@ -1701,14 +1713,10 @@ export class Router {
   taskDone(task, result) {
     const sec = Math.round((task.endedAt - task.startedAt) / 1000);
     // 跑完不取消 Pin：等关闭（用户确认或 router 关已了结的；只读任务转述后、已取消的任务直接关闭）时才取消
-    let close;
+    let close = '';
     if (task.startError && task.closedAt) close = '\n[关闭] 这个任务没有启动成功，什么都没做，已经自动关闭，不用问是否关闭。';
     else if (task.closedAt) close = '\n[关闭] 这个任务是用户取消的，已经自动关闭，不用问是否关闭。';
     else if (task.mode === 'read') close = '\n[关闭] 只读任务，你转述完会自动关闭，不用问是否关闭。';
-    else {
-      const left = closeBlockers(task);
-      close = `\n[待关闭] 这个任务还没有关闭，话题保持 Pin。系统查到的未了结的事：${left.length ? left.join('；') : '没有'}。${task.status !== 'done' ? '它没有正常完成：要 owner 决定重试还是放弃的，把这件事连同建议放进待决定清单，先不关；确实不用再做了就在这一轮直接 <close>。' : '没有要合并的改动、也没有要 owner 拍板的遗留，就在这一轮直接 <close>；改动要合并上线的，合并成功后再关；遗留要他拍板时把那件事连同建议放进待决定清单（不问「是否关闭」）。'}`;
-    }
     // 子代理进程根本没起来（找不到命令等）：照实说这件事没开始
     const never = task.startError ? `\n[没有启动成功] 子代理进程没能启动（${String(task.startError).slice(0, 200)}），这件事一点都没做。照实告诉用户原因，不要说做了什么。` : '';
     const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}${never}${close}`;

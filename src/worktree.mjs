@@ -37,7 +37,7 @@ export function createWorktree({ repo, rel, worktreeRoot, id, reusePath }) {
 export function summarize(wt) {
   try {
     const commits = Number(git(wt.path, 'rev-list', '--count', `${wt.base}..HEAD`));
-    const status = git(wt.path, 'status', '--porcelain');
+    const status = git(wt.path, 'status', '--porcelain', '--untracked-files=normal');
     const dirty = status ? status.split('\n').length : 0;
     const branch = git(wt.path, 'rev-parse', '--abbrev-ref', 'HEAD');
     return { commits, dirty, branch };
@@ -48,7 +48,7 @@ export function summarize(wt) {
  * 安全清理：只在没有未提交改动时移除 worktree，只在分支没有独有提交（或已合并）时删分支。
  * 返回 { removed, branchDeleted, reason }。
  */
-export function removeWorktree(wt) {
+export function removeWorktree(wt, merge) {
   const out = { removed: false, branchDeleted: false, reason: '' };
   if (fs.existsSync(wt.path)) {
     try { git(wt.repo, 'worktree', 'remove', wt.path); out.removed = true; } catch (e) {
@@ -59,8 +59,14 @@ export function removeWorktree(wt) {
     try { git(wt.repo, 'worktree', 'prune'); } catch { /* 忽略 */ }
     out.removed = true;
   }
+  // -d 检查的是任务分支自己的上游。只推了任务分支时也可能成功，squash 后反而可能失败。
+  if (merge?.remoteMerged) return out;
+  if (merge?.unmerged || merge?.changed) {
+    out.reason = merge.changed ? merge.blocker : `分支 ${wt.branch} 有还没合并的提交，保留`;
+    return out;
+  }
   try { git(wt.repo, 'branch', '-d', wt.branch); out.branchDeleted = true; } catch {
-    out.reason = `分支 ${wt.branch} 有还没合并的提交，保留`;
+    out.reason = 'git branch -d 未能安全删除分支，已保留';
   }
   return out;
 }

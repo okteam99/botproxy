@@ -9,9 +9,11 @@ import { fileURLToPath } from 'node:url';
 import { discoverMcp, spawnWithMcp } from './worker-mcp.mjs';
 import { paths, log, HOME, MODEL_DEFAULTS, RESUME_CHECK_DEFAULTS } from './config.mjs';
 const BIN = fileURLToPath(new URL('../bin/botproxy.mjs', import.meta.url));
+import { cleanMergedWorktree } from './merge.mjs';
+import { checkMerge } from './merge-check.mjs';
 import { repoInfo, createWorktree, summarize, removeWorktree } from './worktree.mjs';
 import { prefixFingerprint, promptChangeMin } from './session-prefix.mjs';
-import { isOpen, isActive, closeBlockers, migrateClosed, clearClosedWaiting } from './close.mjs';
+import { isOpen, isActive, checkClose, migrateClosed, clearClosedWaiting } from './close.mjs';
 
 /**
  * 查询小兵能用的工具。只读靠工具范围保证：没有 Edit / Write / NotebookEdit；Bash 不预先放行、也不接确认通道，
@@ -147,6 +149,7 @@ export class Workers {
     this.onLookupDone = onLookupDone || (() => {});
     this.lookups = new Map(); // 正在跑的后台查询：id -> { id, chatId, prompt, cwd, startedAt, steps }
     this.cfg = cfg.worker;
+    this.cleanMerged = cfg.router?.merge?.cleanWorktree !== false;
     this.state = state;
     this.onDone = onDone;
     this.onApproval = onApproval;
@@ -488,7 +491,7 @@ export class Workers {
     scheduleCheck();
 
     let finished = false;
-    const finish = (code, err) => {
+    const finish = async (code, err) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
@@ -512,6 +515,8 @@ export class Workers {
         const m = stdout.match(/"thread_id"\s*:\s*"([^"]+)"/) || stdout.match(/"session_id"\s*:\s*"([^"]+)"/);
         task.sessionId = m ? m[1] : (prev ? prev.sessionId : undefined);
       }
+      // 等待上游检查时仍算运行中，防止另一个请求提前关闭或复用这个 worktree。
+      const note = worktree ? await this.worktreeNote(task) : '';
       if (task.cancelled) task.status = 'cancelled';
       else if (task.timedOut) task.status = 'timeout';
       else task.status = code === 0 && !err ? 'done' : 'failed';
@@ -520,7 +525,7 @@ export class Workers {
       if (err && !task.stepCount && !task.cancelled) task.startError = String(err.message || err);
       const max = this.cfg.resultMaxChars;
       if (result.length > max) result = result.slice(0, max) + `\n…（已截断，共 ${result.length} 字）`;
-      if (worktree) result += this.worktreeNote(task);
+      result += note;
       // 用户自己取消的任务、进程根本没起来的任务不需要再确认，直接关闭
       // 没起来、或被用户取消：原来那次回到待关闭（它没合并的分支等遗留不能跟着消失）；先还回去，关闭时 Pin 才不会被取消
       if (task.startError || task.status === 'cancelled') giveBack();
@@ -803,7 +808,7 @@ export class Workers {
   }
 
   /** 任务结束时看 worktree 里留下了什么；什么都没留下就直接清掉。 */
-  worktreeNote(task) {
+  async worktreeNote(task) {
     const wt = task.worktree;
     const sum = summarize(wt);
     if (!sum) return `\n\n[工作区] 读不到 worktree ${wt.path} 的状态。`;
@@ -811,7 +816,11 @@ export class Workers {
       const r = removeWorktree(wt);
       if (r.removed) { task.worktreeRemoved = true; return '\n\n[工作区] 没有产生任何改动，worktree 已清理。'; }
     }
-    return `\n\n[工作区] 分支 ${sum.branch}：${sum.commits} 个新提交，${sum.dirty} 个文件有未提交的改动。worktree 保留在 ${wt.path}；主目录 ${wt.repo} 没有被改动，改动还没有合并。`;
+    const merge = sum.commits && sum.branch === wt.branch ? await checkMerge(wt) : null;
+    const status = !sum.commits ? '' : !merge ? '无法确认合入状态。'
+      : merge.blocker ? `${merge.blocker}。`
+      : `已合入${merge.remoteMerged ? '上游 ' + merge.upstream : '主目录当前分支 ' + merge.cur}。`;
+    return `\n\n[工作区] 分支 ${sum.branch}：${sum.commits} 个新提交，${sum.dirty} 个文件有未提交的改动。${status}${merge?.note ? `${merge.note}。` : ''}worktree 保留在 ${wt.path}。`;
   }
 
   /** 续接链上最新的那一次（x → x-2 → x-3）：关闭、清理都以它为准。 */
@@ -841,7 +850,7 @@ export class Workers {
    * onlyClean：router 自己关（没有 owner 同意）时用——有未了结的事就不关，也不记「被拦下」（清单没给用户看过，之后的 force 不能凭它算数）。
    * 返回 { closed, task, blockers, message }，message 是给用户看的一句话。
    */
-  closeTask(id, chatId, { force = false, by = 'user', needAsked = false, onlyClean = false } = {}) {
+  async closeTask(id, chatId, { force = false, by = 'user', needAsked = false, onlyClean = false, cleanup = this.cleanMerged } = {}) {
     let t = this.state.data.tasks[id];
     if (!t || t.chatId !== chatId) return { closed: false, message: `找不到任务 ${id || '（未指定）'}。` };
     if (t.closedBy === 'resumed') t = this.latestOf(t); // 已经被续接接手：要关的是最新的那一次
@@ -849,43 +858,63 @@ export class Workers {
     if (t.status === 'running') return { closed: false, task: t, message: `${t.id} 还在运行，跑完才能关闭；要停掉它发 /cancel ${t.id}。` };
     if (t.status === 'queued') return { closed: false, task: t, message: `${t.id} 还在排队，没有开始；不要了发 /cancel ${t.id}。` };
     if (t.closedAt) return { closed: false, task: t, message: `${t.id} 已经关闭。` };
-    const blockers = closeBlockers(t);
+    const { blockers, note, merge } = await checkClose(t);
+    if (t.closedAt) return { closed: false, task: t, message: `${t.id} 已经关闭。` };
+    let info = note ? `\n${note}。` : '';
     if (blockers.length && onlyClean) return { closed: false, task: t, blockers, message: '' };
     if (blockers.length && !(force && (!needAsked || t.closeRefusedAt))) {
       t.closeRefusedAt = Date.now();
       t.closeRefused = blockers;
       this.state.save();
-      return { closed: false, task: t, blockers, message: `${name} 还有没了结的事，先不关闭：\n${blockers.map((b) => `· ${b}`).join('\n')}\n仍要关闭吗？回复「仍然关闭」，或发 /close ${t.id} force。` };
+      return { closed: false, task: t, blockers, info, message: `${name} 还有没了结的事，先不关闭：\n${blockers.map((b) => `· ${b}`).join('\n')}${info}\n仍要关闭吗？回复「仍然关闭」，或发 /close ${t.id} force。` };
     }
     this.markClosed(t, by, blockers);
+    // 远端 MR 没走过系统的推送后清理。关闭时按同样的条件清理，保留分支。
+    if (cleanup && merge?.remoteMerged && !t.worktreeRemoved) {
+      const { repo, branch, path: worktree } = t.worktree;
+      const shared = () => Object.values(this.state.data.tasks).filter(o => o.worktree?.path === worktree);
+      const result = await cleanMergedWorktree({ repo, branch, worktree, head: merge.tip, mayClean: () => !shared().some(isActive), log });
+      if (result.done) {
+        for (const o of shared()) o.worktreeRemoved = true;
+        this.state.save();
+        info += `\nworktree 已清理，分支 ${branch} 保留。`;
+      } else info += `\nworktree 未清理（${result.reason}）。`;
+    }
     const keep = t.worktree && !t.worktreeRemoved && fs.existsSync(t.worktree.path) ? `worktree 还在，不需要了可以发 /clean ${t.id}。` : '';
-    return { closed: true, task: t, blockers, message: `✓ 已关闭 ${name}。${blockers.length ? `\n（按你的要求强制关闭，留下：${blockers.join('；')}）` : ''}${keep ? `\n${keep}` : ''}` };
+    return { closed: true, task: t, blockers, info, merge, message: `✓ 已关闭 ${name}。${info}${blockers.length ? `\n（按你的要求强制关闭，留下：${blockers.join('；')}）` : ''}${keep ? `\n${keep}` : ''}` };
   }
 
   /**
    * 用户确认不再需要某个任务的 worktree 时清理；有未提交改动或未合并提交时不删。
    * 任务还没关闭时，/clean 等于同时要求关闭：走和关闭一样的检查，有未了结的事就不关也不清理，force 才继续。
    */
-  cleanWorktree(id, chatId, { force = false } = {}) {
+  async cleanWorktree(id, chatId, { force = false } = {}) {
     const t = this.state.data.tasks[id];
     if (!t || t.chatId !== chatId || !t.worktree) return `${id || '（未指定）'} 没有 worktree。`;
     if (t.status === 'running') return `${id} 还在运行。`;
-    if (Object.values(this.state.data.tasks).some((o) => o.status === 'running' && o.worktree?.path === t.worktree.path)) return '这个 worktree 正被另一个任务使用。';
-    let closed = '';
+    const busy = () => Object.values(this.state.data.tasks).some(o => isActive(o) && o.worktree?.path === t.worktree.path);
+    if (busy()) return '这个 worktree 正被另一个任务使用。';
+    let closed = '', info = '', merge;
     const cur = this.latestOf(t);
     if (!cur.closedAt) {
-      const r = this.closeTask(cur.id, chatId, { force });
+      const r = await this.closeTask(cur.id, chatId, { force, cleanup: false });
       if (!r.closed) {
         return r.blockers
-          ? `${cur.id} 还没有关闭，而且有没了结的事，worktree 没有清理：\n${r.blockers.map((b) => `· ${b}`).join('\n')}\n仍要关闭并清理，发 /clean ${id} force。`
+          ? `${cur.id} 还没有关闭，而且有没了结的事，worktree 没有清理：\n${r.blockers.map((b) => `· ${b}`).join('\n')}${r.info}\n仍要关闭并清理，发 /clean ${id} force。`
           : r.message;
       }
       closed = `任务已关闭${r.blockers.length ? '（强制）' : ''}；`;
+      info = r.info;
+      merge = r.merge;
+    } else {
+      merge = await checkMerge(t.worktree);
+      if (merge?.note) info = `\n${merge.note}。`;
     }
-    const r = removeWorktree(t.worktree);
+    if (busy()) return '这个 worktree 正被另一个任务使用。';
+    const r = removeWorktree(t.worktree, merge);
     if (r.removed) t.worktreeRemoved = true;
     this.state.save();
-    return `${id}：${closed}worktree ${r.removed ? '已移除' : '未移除'}，分支 ${t.worktree.branch} ${r.branchDeleted ? '已删除' : '保留'}${r.reason ? `（${r.reason}）` : ''}。`;
+    return `${id}：${closed}worktree ${r.removed ? '已移除' : '未移除'}，分支 ${t.worktree.branch} ${r.branchDeleted ? '已删除' : '保留'}${r.reason ? `（${r.reason}）` : ''}。${info}`;
   }
 
   kill(id) {
@@ -908,7 +937,7 @@ export class Workers {
       this.markClosed(t, 'auto'); // 没开始，什么都没做：直接关闭，Pin 随之取消
       return 'queued';
     }
-    if (t.status !== 'running') return false;
+    if (t.status !== 'running' || !this.procs.has(id)) return false;
     t.cancelled = true;
     return this.kill(id);
   }
