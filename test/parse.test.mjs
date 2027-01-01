@@ -181,3 +181,84 @@ test('流式：回复写完的那个字就发出；引用不提前断开；和�
   assert.deepEqual(when(odd), [['按 ` 键', '<reply>按 ` 键</reply>\n'.length]]);
   for (const s of [src, quoted, odd]) assert.deepEqual(when(s).map(([r]) => r), parseRouterOutput(s).replies);
 });
+
+// ---------- 属性值里的大于号 ----------
+test('属性值里带大于号：双引号、单引号、自闭合，各属性都完整', () => {
+  for (const q of ['"', "'"]) {
+    const a = (name, v) => `${name}=${q}${v}${q}`;
+    const r = parseRouterOutput(`<reply>派了</reply>\n<task ${a('slug', 'x')} ${a('title', 'A -> B => C')} ${a('mode', 'read')} ${a('cwd', '/a')} ${a('model', 'opus')}>做 x</task>\n`
+      + `<lookup ${a('note', '1 > 0')} ${a('cwd', '/b')}>查</lookup><run ${a('note', '>')} ${a('cwd', '/c')}>跑</run>`
+      + `<merge ${a('note', 'a>b')} ${a('task', 'm')} ${a('push', 'true')}/><close ${a('why', '->')} ${a('task', 'c')} ${a('force', 'true')} /><cancel ${a('why', '>>')} ${a('id', 'd')}/>`
+      + `<allow ${a('notify', '推送 a -> b')} ${a('req', 'r1')}/><deny ${a('why', '>')} ${a('req', 'r2')}>不</deny><waiting ${a('why', '>')} ${a('task', 'w')}>等</waiting><bind ${a('why', '>')} ${a('cwd', '/d')}/>`);
+    assert.deepEqual(r.tasks, [{ prompt: '做 x', cwd: '/a', engine: '', title: 'A -> B => C', resume: '', slug: 'x', mode: 'read', model: 'opus' }], q);
+    assert.deepEqual([r.lookups, r.runs], [[{ prompt: '查', cwd: '/b' }], [{ prompt: '跑', cwd: '/c', resume: '' }]], q);
+    assert.deepEqual([r.merges, r.closes, r.cancels], [[{ task: 'm', push: true }], [{ task: 'c', force: true }], ['d']], q);
+    assert.deepEqual(r.decisions, [{ req: 'r1', allow: true, message: '', notify: '推送 a -> b' }, { req: 'r2', allow: false, message: '不' }], q);
+    assert.deepEqual([r.waits, r.bind, r.replies, r.unclear], [[{ task: 'w', what: '等' }], '/d', ['派了'], undefined], q);
+    const { items } = parseTags(`<image ${a('path', '/a>b.png')}/>\n<file ${a('path', '/a/>b')}/>\n<handoff ${a('title', 'A -> B')} ${a('project', '/p')}>交</handoff>`);
+    assert.deepEqual(items.map((t) => [t.name, t.attrs, t.body]), [['image', { path: '/a>b.png' }, ''], ['file', { path: '/a/>b' }, ''], ['handoff', { title: 'A -> B', project: '/p' }, '交']], q);
+  }
+  // 另一种引号、标签字样写在值里都只是文字；值里夹着没转义的引号，后面的属性照样在
+  const t = (attr) => parseRouterOutput(`<task ${attr} mode="read">做</task>`).tasks.map((x) => [x.title, x.mode, x.prompt]);
+  assert.deepEqual(t('title="it\'s A -> B"'), [["it's A -> B", 'read', '做']]);
+  assert.deepEqual(t('title=\'说 "A" -> B\''), [['说 "A" -> B', 'read', '做']]);
+  assert.deepEqual(t('title="修 <task> 和 </task> 标签"'), [['修 <task> 和 </task> 标签', 'read', '做']]);
+  assert.deepEqual(t('title="他说"好"了"'), [['他说"好"了', 'read', '做']]);
+  // 正文里引用的标签，属性带大于号也一样不执行、不影响配对
+  const body = '输出 <task title="A -> B" mode="read">x</task> 和 <task title="a/>b">y</task> 会断开';
+  assert.deepEqual(parseRouterOutput(`<task slug="a" title="C -> D">${body}</task>\n<close task="k"/>`).tasks.map((x) => [x.title, x.prompt]), [['C -> D', body]]);
+});
+
+test('引号没闭合：从它起都不执行，前面的照常，说明是哪件事；后面的内容不会被吞成属性或正文', () => {
+  const after = '\n<merge task="b" push="true"/>\n<task slug="c" title="丙" mode="read">做 c</task>';
+  const cases = {
+    标题少了收尾引号: ['<task slug="a" title="A -> B mode="write" cwd="/x">做 a</task>', 'task', 'A -> B'],
+    没有大于号也一样: ['<task slug="a" title="甲 mode="read">做 a</task>', 'task', '甲'],
+    最后一个属性没收尾: ['<task slug="a" mode="read" title="甲>做 a</task>', 'task', '甲>做 a'],
+    正文里有引号: ['<task slug="a" title="甲>看 "配置" 文件</task>', 'task', '甲>看'],
+    单引号: ["<task slug='a' title='甲 mode='read'>做 a</task>", 'task', '甲'],
+    自闭合: ['<close task="k/>', 'task', '丙'],
+    查询: ['<lookup cwd="/x>查一下</lookup>', 'lookup', '查一下'],
+    属性没写完就接了别的标签: ['<close task="k" force="true"', 'task', '丙'],
+  };
+  for (const [name, [out, kind, title]] of Object.entries(cases)) {
+    const r = parseRouterOutput(`<reply>派了</reply>\n<lookup>先查</lookup>\n${out}${after}`);
+    assert.deepEqual([r.replies, r.lookups.map((l) => l.prompt)], [['派了'], ['先查']], name);
+    assert.deepEqual([r.tasks, r.merges, r.closes], [[], [], []], name);
+    assert.deepEqual([r.unclear.quote, r.unclear.name, r.unclear.title], [true, kind, title], name);
+    assert.ok(r.unclear.names.includes('merge'), name);
+    assert.ok(r.unclear.text.startsWith(out) && r.unclear.text.endsWith('做 c</task>'), `${name}：原文都在`);
+  }
+  // 后面什么都没有：也要说出来
+  assert.deepEqual(parseRouterOutput('<cancel id="k/>').unclear, { names: ['cancel'], name: 'cancel', title: 'k/>', text: '<cancel id="k/>', quote: true });
+  assert.equal(parseRouterOutput('<reply>好</reply>\n<task slug="a" title="甲').unclear.title, '甲');
+  // 普通文字里提到的：还是当回复；正文里引用的：不影响外面这条
+  assert.equal(parseRouterOutput('可以写成 <task title="甲> 这样').reply, '可以写成 <task title="甲> 这样');
+  for (const body of ['漏写引号 <task title="甲> 会怎样', '漏写引号 <task title="甲>x</task> 会怎样']) {
+    const r = parseRouterOutput(`<task slug="a" title="乙">${body}</task>\n<close task="k"/>`);
+    assert.deepEqual([r.tasks.map((t) => t.prompt), r.closes.length, r.unclear], [[body], 1, undefined], body);
+  }
+});
+
+test('流式切在属性中间：不管从哪切、逐字喂，发出的回复和时机都和整段解析一致', () => {
+  const outs = [
+    '<reply>一</reply><task slug="a" title="A -> B" mode="read">引用 <reply>不是</reply></task><reply>二</reply>\n<close task="k"/>',
+    "<task title='A -> \"B\" <reply>不是</reply>' mode='read'>做</task>\n<reply>二</reply>",
+    '<image path="/a>b.png"/><reply>图 <reply x="1>0">引用</reply> 好了</reply><merge task="a/>b"/><reply>三</reply>',
+    '<reply>一</reply>\n<task slug="a" title="A -> B mode="read">做</task>\n<reply>不发</reply>',
+    '<reply>一</reply>\n<cancel id="k/>\n<reply>不发</reply>',
+  ];
+  for (const out of outs) {
+    const want = parseRouterOutput(out).replies;
+    const ends = (src) => { const s = replyStreamer(); return [...src].flatMap((ch, i) => s.push(ch).map((r) => [r, i + 1])); };
+    const each = ends(out);
+    assert.deepEqual(each.map(([r]) => r), want, out);
+    for (const [r, at] of each) assert.ok(out.slice(0, at).endsWith('</reply>'), `${r} 写完那个字就发出`);
+    for (let i = 1; i < out.length; i++) {
+      const s = replyStreamer();
+      const head = s.push(out.slice(0, i));
+      assert.deepEqual(head, each.filter(([, at]) => at <= i).map(([r]) => r), `切在 ${i}：${out}`);
+      assert.deepEqual([...head, ...s.push(out.slice(i))], want, `切在 ${i}：${out}`);
+    }
+  }
+});

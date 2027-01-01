@@ -19,12 +19,6 @@ export function cleanModel(v) {
   return /^[A-Za-z]+$/.test(s) ? s.toLowerCase() : s;
 }
 
-function attrs(s) {
-  const out = {};
-  for (const m of s.matchAll(/([a-zA-Z_-]+)\s*=\s*"([^"]*)"/g)) out[m[1]] = m[2];
-  return out;
-}
-
 /** 任务号 / 分支名用的英文短名：小写字母、数字、短横线，最长 32。 */
 export function slugify(v) {
   return String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32).replace(/-+$/, '');
@@ -42,14 +36,53 @@ const VOID = new Set(['cancel', 'allow', 'merge', 'close', 'bind', 'unbind', 'si
 /** 只是说话、不会让系统做事的标签。 */
 const SAYS = new Set(['reply', 'check', 'note', 'silent']);
 const known = (name) => BODY.has(name) || VOID.has(name);
+
+/**
+ * 从标签名后面（from）读到开始标签的结尾，返回 { attrs, rest, end }。引号里的 > 不算结尾，单引号、双引号都认；
+ * 值里夹着没转义的引号时，后面是空白或标签结尾的那个才算收尾。根本不是标签时 end = 0；还看不出来返回 null（final = 已经写完了，一定有结论）。
+ * 引号没闭合、后面的属性或正文会被它吞掉时带 bad：end 只算到最近的 < 或 > 为止，那个属性值也只取前面一截，够说清是哪件事就行。
+ */
+export function openTag(buf, from, final) {
+  const attrs = {};
+  const bad = (at, name, value = '') => {
+    if (name) attrs[name] = value.split(/["'<\n]/)[0].replace(/\s+[\w-]+\s*=\s*$/, '').trim();
+    const stop = at + buf.slice(at).search(/[<>]/);
+    const end = stop < at ? buf.length : stop;
+    return { attrs, rest: buf.slice(from, end), end: buf[end] === '>' ? end + 1 : end, bad: true };
+  };
+  const re = /(?:([\w-]+)\s*)?=\s*(["'])|[<>]/g;
+  re.lastIndex = from;
+  for (let m; (m = re.exec(buf)); ) {
+    const [hit, name, q] = m;
+    if (hit === '>') return { attrs, rest: buf.slice(from, m.index), end: re.lastIndex };
+    if (hit === '<') return bad(m.index);
+    const at = re.lastIndex;
+    const close = new RegExp(`${q}(?=\\s|/?>)`, 'g');
+    close.lastIndex = at;
+    const c = close.exec(buf);
+    const value = buf.slice(at, c ? c.index : buf.length);
+    // 值里有 > 又换了行，或者夹着引号和 >、夹着「属性名="」：这个收尾的引号多半是别处的
+    const eaten = value.includes('>') && (value.includes('\n') || (c && value.includes(q)));
+    if (eaten || (c ? new RegExp(`[\\w-]\\s*=\\s*${q}`).test(value) : final)) return bad(at, name, value);
+    if (!c) return null;
+    if (name) attrs[name] = value;
+    re.lastIndex = c.index + 1;
+  }
+  if (!final) return null;
+  return Object.keys(attrs).length ? bad(buf.length) : { attrs, rest: '', end: 0 };
+}
+/** 正则里用：标签名后面到结尾的 >，引号里的 > 不算；引号没闭合时到第一个 > 为止。 */
+const REST = `(?:(?:=\\s*(?:"[^"]*"|'[^']*')|=(?!\\s*["'])|[^>=])*|[^>]*)>`;
+const ENDS_WITH_TAG = new RegExp(`</?([a-z]+)(?=[\\s/>])${REST}$`);
+
 /** 一段文字里出现过的标签名（只看开始标签，去重）。 */
-const namesIn = (text) => [...new Set([...text.matchAll(/<([a-z]+)(?=[\s/>])[^>]*>/g)].map((m) => m[1]).filter(known))];
+const namesIn = (text) => [...new Set([...text.matchAll(/<([a-z]+)(?=[\s/>])/g)].map((m) => m[1]).filter(known))];
 
 /** 代码块里出现「结束标签紧跟着另一个标签」：多半是代码块忘了收尾、把后面真正的标签圈了进来，不能当代码。 */
 function crosses(region, name) {
   let depth = 0;
-  for (const m of region.matchAll(new RegExp(`<(/?)${name}(?=[\\s/>])([^>]*)>`, 'g'))) {
-    if (!m[1]) { if (!m[2].endsWith('/')) depth++; continue; }
+  for (const m of region.matchAll(new RegExp(`<(/?)${name}(?=[\\s/>])${REST}`, 'g'))) {
+    if (!m[1]) { if (!m[0].endsWith('/>')) depth++; continue; }
     if (depth) { depth--; continue; }
     const next = /^\s*<([a-z]+)(?=[\s/>])/.exec(region.slice(m.index + m[0].length));
     if (next && known(next[1])) return true;
@@ -87,7 +120,7 @@ function codeEnd(buf, i, from, name, final) {
 /** at 前面的同一行里有话：像是一句话里在提这个标签（紧跟在另一个标签后面的不算）。 */
 function saidBefore(buf, from, at) {
   const line = buf.slice(Math.max(from, buf.lastIndexOf('\n', at - 1) + 1), at).trim();
-  const tag = /<\/?([a-z]+)(?=[\s/>])[^>]*>$/.exec(line);
+  const tag = ENDS_WITH_TAG.exec(line);
   return Boolean(line) && !(tag && known(tag[1]));
 }
 /** end 后面的同一行里有话（紧跟着另一个标签、代码块收尾的不算）。 */
@@ -104,7 +137,7 @@ function saidAfter(buf, end) {
  */
 function bodyEnd(buf, from, name, final, partial) {
   if (!final && buf.indexOf(`</${name}`, from) < 0) return null;
-  const re = new RegExp(`\`+|<(/?)${name}(?=[\\s/>])([^>]*)>`, 'g');
+  const re = new RegExp(`\`+|<(/?)${name}(?=[\\s/>])`, 'g');
   re.lastIndex = from;
   let depth = 1;
   const marks = []; // 正文里的同名标签
@@ -115,8 +148,12 @@ function bodyEnd(buf, from, name, final, partial) {
       if (end) re.lastIndex = end;
       continue;
     }
-    if (!m[1] && m[2].endsWith('/')) continue;
-    marks.push({ open: !m[1], at: m.index, end: m.index + m[0].length });
+    const t = m[1] ? { rest: '', end: buf.indexOf('>', re.lastIndex) + 1 } : openTag(buf, re.lastIndex, final);
+    if (!t) return null;
+    if (!t.end) continue;
+    re.lastIndex = t.end;
+    if (t.rest.endsWith('/')) continue;
+    marks.push({ open: !m[1], at: m.index, end: t.end });
     depth += m[1] ? -1 : 1;
     if (!depth) return marks.at(-1);
   }
@@ -176,7 +213,7 @@ class Scanner {
 
   next(final) {
     const { buf, items } = this;
-    const re = /`+|<(\/?)([a-z]+)(?=[\s/>])([^>]*)>/g;
+    const re = /`+|<(\/?)([a-z]+)(?=[\s/>])/g;
     re.lastIndex = this.pos;
     const m = re.exec(buf);
     if (!m) return false;
@@ -189,42 +226,52 @@ class Scanner {
       this.pos = e || end;
       return true;
     }
-    const [, closing, name, rest] = m;
-    // <file> 要带 path 才算：命令用法里常写「cat <file>」这种占位，不能因此把整段回复吞掉
-    if (!known(name) || (!closing && name === 'file' && !/\bpath\s*=\s*"[^"]+"/.test(rest))) { this.pos = i + 1; return true; }
+    const [, closing, name] = m;
+    const skip = () => { this.pos = i + 1; return true; };
+    if (!known(name)) return skip();
     if (closing) {
-      this.pos = end;
+      const gt = buf.indexOf('>', end);
+      if (gt < 0) return final ? skip() : false;
+      this.pos = gt + 1;
       const k = items.findLastIndex((x) => x.name === name && x.closed);
       // 多出来的结束标签：前面那个同名标签的正文里引用过它，结尾认早了。回复后面紧跟着重复写一个的不算
       if (k >= 0 && !(name === 'reply' && k === items.length - 1 && !buf.slice(items[k].end, i).trim())) this.doubt(k);
       return true;
     }
-    const item = { name, attrText: rest.replace(/\/$/, ''), body: '', start: i, end };
-    if (BODY.has(name) && !rest.endsWith('/')) {
-      const b = bodyEnd(buf, end, name, final, this.partial);
+    const t = openTag(buf, end, final);
+    if (!t) return false;
+    // <file> 要带 path 才算：命令用法里常写「cat <file>」这种占位，不能因此把整段回复吞掉
+    if (!t.end || (name === 'file' && !t.attrs.path)) return skip();
+    const item = { name, attrs: t.attrs, attrText: t.rest.replace(/\/$/, ''), body: '', start: i, end: t.end };
+    if (t.bad) {
+      if (!final) return false; // 从它起都不执行，后面的回复也就不能提前发
+      const closers = [...buf.slice(t.end).matchAll(new RegExp(`</${name}\\s*>`, 'g'))].map((c) => ({ at: t.end + c.index, end: t.end + c.index + c[0].length }));
+      return this.unclosed(Object.assign(item, { bad: true }), closers);
+    }
+    if (BODY.has(name) && !t.rest.endsWith('/')) {
+      const b = bodyEnd(buf, t.end, name, final, this.partial);
       if (!b) return false;
       if (b.closers) return this.unclosed(item, b.closers);
-      Object.assign(item, { body: buf.slice(end, b.at), end: b.end, closed: true });
+      Object.assign(item, { body: buf.slice(t.end, b.at), end: b.end, closed: true });
     }
     this.checkGap(i);
-    item.attrs = attrs(item.attrText);
     items.push(item);
     this.pos = item.end;
     return true;
   }
 
-  /** 写完了还没找到结尾（没写结束标签、输出断在半路，或配不上）。 */
+  /** 写完了还没找到结尾（没写结束标签、输出断在半路，或配不上），或者开始标签里的引号没闭合（bad）。 */
   unclosed(item, closers) {
     const { buf, items } = this;
     const { name, end } = item;
     const before = buf.slice(items.at(-1)?.end ?? 0, item.start).split('\n').at(-1).trim();
+    const loose = !closers.length && !(item.bad && namesIn(buf.slice(end)).length); // 引号没闭合、后面还有标签：不能当文字放过去
     // 核对单只进日志；普通文字里提到一个标签名：当文字
-    if (name === 'check' || name === 'note' || (!closers.length && (before || (!items.length && !this.partial && name !== 'reply' && !item.attrText.trim())))) {
+    if (name === 'check' || name === 'note' || (loose && (before || (!items.length && !this.partial && name !== 'reply' && !item.attrText.trim())))) {
       this.pos = end;
       return true;
     }
     this.checkGap(item.start);
-    item.attrs = attrs(item.attrText);
     items.push(item);
     this.pos = buf.length;
     if (name !== 'reply' || this.partial) {
@@ -243,7 +290,7 @@ class Scanner {
 
 /**
  * 整段解析出顶层的标签：{ items: [{ name, attrs, body, … }], unclear? }。partial = 输出断在半路（router 中途出错）。
- * unclear：边界拿不准、没有执行的那一段 { names: 里面出现的标签名, name, title: 打头那件事, text: 原文 }；没有这种情况就不带。
+ * unclear：边界拿不准、没有执行的那一段 { names: 里面出现的标签名, name, title: 打头那件事, text: 原文, quote?: 是因为引号没闭合 }；没有这种情况就不带。
  */
 export function parseTags(text, { partial = false } = {}) {
   const s = new Scanner({ partial });
@@ -255,13 +302,14 @@ export function parseTags(text, { partial = false } = {}) {
   if (s.cut === Infinity) return { items: s.items };
   const first = s.items[s.cut];
   const rest = s.buf.slice(first ? first.start : s.items[s.cut - 1].end);
-  const names = namesIn(rest);
+  const names = [...new Set([...(first ? [first.name] : []), ...namesIn(rest)])];
   // 打头的那件事：从拿不准的地方起第一个会让系统做事的标签
   const head = names.find((n) => ORDER.has(n)) || names.find((n) => !SAYS.has(n)) || '';
-  const tag = head ? new RegExp(`<${head}(?=[\\s/>])([^>]*)>([^<]*)`).exec(rest) : null;
-  const a = attrs(tag?.[1] || '');
-  const title = a.title || a.task || a.id || a.req || String(tag?.[2] || '').replace(/\s+/g, ' ').trim().slice(0, 30);
-  return { items: s.items.slice(0, s.cut), unclear: { names: names.filter((n) => !SAYS.has(n)), name: head, title, text: rest.trim() } };
+  const tag = head ? new RegExp(`<${head}(?=[\\s/>])`).exec(rest) : null;
+  const { attrs: a, end = 0 } = tag ? openTag(rest, tag.index + tag[0].length, true) : { attrs: {} };
+  const title = a.title || a.task || a.id || a.req || (end ? rest.slice(end).split('<')[0].replace(/\s+/g, ' ').trim().slice(0, 30) : '');
+  const quote = Boolean((first || s.items[s.cut - 1]).bad);
+  return { items: s.items.slice(0, s.cut), unclear: { names: names.filter((n) => !SAYS.has(n)), name: head, title, text: rest.trim(), ...(quote && { quote }) } };
 }
 export function parseRouterOutput(text, opts) {
   const { items, unclear } = parseTags(text, opts);

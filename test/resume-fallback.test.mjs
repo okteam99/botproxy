@@ -72,11 +72,29 @@ const { Workers, resumeRejected } = await import('../src/workers.mjs');
 const { State, ensureHome } = await import('../src/config.mjs');
 ensureHome();
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const realTimeout = globalThis.setTimeout;
+const sleep = (ms) => new Promise((r) => realTimeout(r, ms));
 const until = async (cond, what, ms = 15_000) => { const t0 = Date.now(); while (!cond()) { if (Date.now() - t0 > ms) throw new Error(`等待超时：${what}`); await sleep(5); } };
+/** 假时钟：被测代码的计时只在 tick 时往前走，和机器快慢无关；子进程照常真跑。 */
+function fakeClock(ctx) {
+  let now = 1000;
+  const timers = new Set();
+  const realClear = globalThis.clearTimeout;
+  ctx.mock.method(performance, 'now', () => now);
+  ctx.mock.method(globalThis, 'setTimeout', (fn, ms) => { const t = { at: now + ms, fn, ref: () => t, unref: () => t }; timers.add(t); return t; });
+  ctx.mock.method(globalThis, 'clearTimeout', (t) => { if (!timers.delete(t)) realClear(t); });
+  return { tick(ms) {
+    const end = now + ms;
+    for (let t; (t = [...timers].filter((x) => x.at <= end).sort((a, b) => a.at - b.at)[0]); ) { timers.delete(t); now = t.at; t.fn(); }
+    now = end;
+  } };
+}
 const both = (fn) => Promise.all(['claude', 'codex'].map(fn));
 const callsOf = (id) => fs.readFileSync(callLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((c) => c.task === id);
 let n = 0;
+const rigs = [];
+// 断言失败时还挂着的假引擎：结束掉，否则这个文件一直退不出去
+test.after(() => { for (const w of rigs) for (const id of [...w.procs.keys()]) w.kill(id); });
 
 function rig({ limit = 60_000, worker = {} } = {}) {
   const file = path.join(tmp, `state-${++n}.json`);
@@ -86,8 +104,9 @@ function rig({ limit = 60_000, worker = {} } = {}) {
   const state = new State(file);
   const done = []; // 报给 router 的任务结束
   const w = new Workers(cfg, state, (t, result) => done.push({ id: t.id, status: t.status, result }), () => {}, () => {}, () => {});
+  rigs.push(w);
   const sent = [];
-  new Router(cfg, state, w, async (chatId, text, opts = {}) => { sent.push({ text, ...opts }); return `m${++n}`; });
+  const router = new Router(cfg, state, w, async (chatId, text, opts = {}) => { sent.push({ text, ...opts }); return `m${++n}`; });
   const start = (engine, prompt, extra = {}) => w.start({ chatId: 'c1', prompt, title: '标题', mode: 'read', engine, slug: `t${++n}`, ...extra });
   const ended = (t) => until(() => t.status !== 'running' && t.status !== 'queued', `${t.id} 结束`);
   const saved = (id) => JSON.parse(fs.readFileSync(file, 'utf8')).tasks[id];
@@ -100,7 +119,7 @@ function rig({ limit = 60_000, worker = {} } = {}) {
     t.anchor = `topic-${t.id}`;
     return { t, sid: t.sessionId };
   };
-  return { w, state, done, sent, start, ended, saved, lost };
+  return { w, state, router, done, sent, start, ended, saved, lost };
 }
 
 test('判断「会话接不上」：只认两个 CLI 实际给出的报错', () => {
@@ -182,24 +201,29 @@ test('取消：重试期间取消能停掉新会话；报错之前就取消的�
   assert.deepEqual([r.w.procs.size, r.w.clocks.size], [0, 0]);
 }));
 
-test('重试期间只占一个名额，总时长从最开始算、不重新计', () => both(async (engine) => {
-  const LIMIT = 2500;
-  const r = rig({ limit: LIMIT, worker: { maxConcurrent: 1 } });
-  const { t } = await r.lost(engine);
-  const next = r.start(engine, 'SLOW HOLD', { resume: t.id });
-  const waiting = r.start(engine, '排队的');
-  await until(() => next.freshReason, '换了新会话');
-  const left = LIMIT - (Date.now() - next.startedAt);
-  assert.ok(left < LIMIT - 600);
-  assert.deepEqual([next.status, waiting.status, r.w.running().length, r.w.clocks.size], ['running', 'queued', 1, 1]);
-  const t0 = Date.now();
-  await until(() => next.timedOut, '到点');
-  assert.ok(Date.now() - t0 < left + 300, '没有从头计时');
-  await r.ended(next);
-  assert.equal(next.status, 'timeout');
-  await r.ended(waiting);
-  assert.equal(waiting.status, 'done');
-}));
+test('重试期间只占一个名额，总时长从最开始算、不重新计', async (ctx) => {
+  const { tick } = fakeClock(ctx);
+  const LIMIT = 60_000, BEFORE = 50_000; // 旧会话报错之前已经用掉的
+  const cases = await both(async (engine) => { const r = rig({ limit: LIMIT, worker: { maxConcurrent: 1 } }); return { r, engine, t: (await r.lost(engine)).t }; });
+  for (const c of cases) {
+    c.next = c.r.start(c.engine, 'SLOW HOLD', { resume: c.t.id });
+    c.waiting = c.r.start(c.engine, '排队的');
+  }
+  tick(BEFORE);
+  assert.ok(cases.every(({ next }) => !next.freshReason), '还没换会话');
+  await until(() => cases.every(({ next }) => next.freshReason && next.sessionId), '换了新会话');
+  tick(LIMIT - BEFORE - 1);
+  for (const { r, next, waiting } of cases) assert.deepEqual([next.status, next.timedOut, waiting.status, r.w.running().length, r.w.clocks.size], ['running', undefined, 'queued', 1, 1]);
+  tick(1);
+  for (const { next } of cases) assert.equal(next.timedOut, true, '没有从头计时');
+  await both(async (engine) => {
+    const { r, next, waiting } = cases.find((c) => c.engine === engine);
+    await r.ended(next);
+    assert.equal(next.status, 'timeout');
+    await r.ended(waiting);
+    assert.equal(waiting.status, 'done');
+  });
+});
 
 test('换新会话时进程当场起不来：按没有启动收尾，不会卡在运行中', () => both(async (engine) => {
   const r = rig();
@@ -224,3 +248,23 @@ test('codex 的会话号不是 UUID：codex 会自己开一个没有上下文的
   assert.deepEqual([next.status, calls.length, calls[0].old, t.sessionId], ['done', 1, '', undefined]);
   assert.ok(calls[0].input.startsWith('[接续说明]') && calls[0].input.includes('[这次的指令]\n接着做'));
 });
+
+test('「是不是 owner 交代的」在换新会话、排队后才换的情况下都还在：落了盘，结束事件也带着', () => both(async (engine) => {
+  for (const queue of [false, true]) {
+    const r = rig(queue ? { worker: { maxConcurrent: 1 } } : {});
+    r.state.data.bindings = { c1: root };
+    const { t } = await r.lost(engine);
+    const busy = queue ? r.start(engine, 'HOLD') : null;
+    const outs = [`<task resume="${t.id}" title="接着">这次的指令</task>`, '<silent/>'];
+    r.router.ask = async () => outs.shift();
+    await r.router.enqueue('c1', '[用户消息]\n接着做', { msgId: 'u1', senderId: 'owner', owner: true });
+    const next = Object.values(r.state.data.tasks).find((x) => x.resumeOf === t.id || x.pending?.resume === t.id);
+    if (busy) { assert.equal(next.status, 'queued'); r.w.cancel(busy.id, 'c1'); }
+    await r.ended(next);
+    assert.deepEqual([next.status, next.freshReason, next.boss, r.saved(next.id).boss], ['done', '原会话接不上', true, true], `${engine} 排队=${queue}`);
+    let ctx;
+    r.router.enqueue = async (chatId, input, c) => { ctx = c; };
+    await r.router.taskDone(next, '做完了');
+    assert.deepEqual([ctx.kind, ctx.taskId, ctx.boss], ['done', next.id, true]);
+  }
+}));

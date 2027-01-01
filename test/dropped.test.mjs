@@ -216,6 +216,25 @@ test('分不清边界的输出：回复立刻发出，任务和后面的标签�
   assert.match(q.asked[1], /【没有启动的事】[\s\S]*- 回复：回复里直接写了标签原文/);
 });
 
+test('引号没闭合：那一条和后面的都不执行，@ owner 说明是引号的问题，大总管下一轮知道；取消、发图这类也通知', async () => {
+  const r = rig(['<reply>派了</reply>\n<task slug="p" title="A -> B mode="read">做 p</task>\n<merge task="k"/>', '<silent/>']);
+  await r.say();
+  assert.deepEqual([r.T, r.router.merging.size, r.sent[0].text], [{}, 0, '派了']);
+  assert.match(r.blocked()[0].text, /^没有启动：任务「A -> B」。原因：标签的引号没有闭合，.*merge 也没有执行/);
+  await r.say({ ...OWNER, msgId: 'u2' });
+  assert.match(r.asked[1], /引号没闭合的补上[\s\S]*- 任务「A -> B」：标签的引号没有闭合/);
+  for (const [tag, what] of [['<cancel id="k/>', '取消任务「k/>」'], ['<image path="/a.png/>', '发图片']]) {
+    const c = rig([`<reply>好</reply>${tag}`]);
+    await c.say();
+    assert.ok(c.blocked()[0].text.startsWith(`没有启动：${what}。`), c.blocked()[0].text);
+  }
+  const ok = rig(['<task slug="p" title="A -> B" mode="read">做 p</task>', "<remember scope='global'>以后都用中文</remember>"]);
+  await ok.say();
+  assert.deepEqual([ok.T.p.title, ok.T.p.mode, ok.blocked()], ['A -> B', 'read', []]);
+  await ok.say({ ...OWNER, msgId: 'u2' });
+  assert.equal(ok.state.data.rules.length, 1);
+});
+
 test('指令里引用的标签：经过大总管这一轮，任务收到完整正文，引用的都不执行', async () => {
   const body = '它输出了 <task slug="x" title="y">做 x</task>，还有 <image path="/x.png"/>、<dm>私聊</dm>、<disband/>、<remember scope="global">记</remember>、<unwatch/>、<deputy action="add" name="z"/>、<merge task="t"/>';
   const r = rig([`<reply>派了</reply><task slug="q" mode="read" title="查">${body}</task>`]);

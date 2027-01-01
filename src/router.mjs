@@ -315,10 +315,10 @@ const brief = (text, n = 60) => { const t = String(text || '').replace(/\s+/g, '
 
 /** 认「同一件事」用的记号：任务看英文短名和标题（续接的连同接的是哪个任务，标题常常只是「继续」），查询和执行看指令。 */
 const unstartedKeys = (kind, x) => (kind === 'task' ? [x.slug && `slug:${x.slug}`, `title:${x.resume || ''}:${brief(x.title, 200)}`].filter(Boolean) : [`${kind}:${brief(x.prompt, 200)}`]);
-const KIND_NAMES = { task: '任务', run: '执行', lookup: '查询', merge: '合并', handoff: '转交', close: '关闭任务' };
+const KIND_NAMES = { task: '任务', run: '执行', lookup: '查询', merge: '合并', handoff: '转交', close: '关闭任务', cancel: '取消任务', allow: '同意确认请求', deny: '拒绝确认请求', bind: '绑定目录', unbind: '解除绑定', dm: '私聊', image: '发图片', file: '发文件', deputy: '改副 owner', remember: '记规则', rescope: '改规则范围', forget: '删规则', watch: '观察群', unwatch: '停止观察群', disband: '解散群' };
 const unstartedName = (x) => `${KIND_NAMES[x.kind] || x.kind || '回复'}${x.name ? `「${x.name}」` : ''}`;
 /** 上一轮被拦下、没有启动的事，附在大总管的下一轮输入里。 */
-const unstartedBlock = (list) => (list.length ? `\n\n【没有启动的事】（系统告诉你的，不是用户说的。你之前输出的下面这些没有执行，一点都没做；标着「已告诉 owner」的不用再通知一遍。不要因为看到这一段就重派：owner 说了要做、或这一轮本来就该接着办时才派；分不清标签边界的，把指令里的标签改成只写名字、不写尖括号再派）\n${list.map((x) => `- ${unstartedName(x)}：${x.why}${x.quiet || x.unsent ? '' : '（已告诉 owner）'}`).join('\n')}` : '');
+const unstartedBlock = (list) => (list.length ? `\n\n【没有启动的事】（系统告诉你的，不是用户说的。你之前输出的下面这些没有执行，一点都没做；标着「已告诉 owner」的不用再通知一遍。不要因为看到这一段就重派：owner 说了要做、或这一轮本来就该接着办时才派；分不清标签边界的，把指令里的标签改成只写名字、不写尖括号，引号没闭合的补上，再派）\n${list.map((x) => `- ${unstartedName(x)}：${x.why}${x.quiet || x.unsent ? '' : '（已告诉 owner）'}`).join('\n')}` : '');
 
 /** 每个飞书会话一个持久的无工具 claude 会话，轮次串行执行。 */
 /** 续接时换了新会话：说明原因的那句话。 */
@@ -1370,10 +1370,10 @@ export class Router {
     const stuck = [];
     const block = (kind, list, why) => { for (const x of list) stuck.push({ kind, name: x.title || brief(x.prompt, 40), why, keys: unstartedKeys(kind, x) }); };
     if (parsed.unclear) {
-      const { names, name, title, text } = parsed.unclear;
+      const { names, name, title, text, quote } = parsed.unclear;
       const others = names.filter((n) => n !== name);
       log(`tag boundary unclear in chat=${chatId}, not executed: ${names.join(', ') || '(text only)'}: ${brief(text, 300)}`);
-      const why = partial ? '大总管这一轮中途出错，这一段没有写完' : name ? '指令里直接写了标签原文，分不清写到哪里结束，为免做错没有执行' : '回复里直接写了标签原文，可能只发出了前半截';
+      const why = partial ? '大总管这一轮中途出错，这一段没有写完' : quote ? '标签的引号没有闭合，分不清写到哪里结束，为免做错没有执行' : name ? '指令里直接写了标签原文，分不清写到哪里结束，为免做错没有执行' : '回复里直接写了标签原文，可能只发出了前半截';
       // 没有动作被拦（只是回复被截断，或只有 waiting 这类记录用的标签）：只告诉大总管，不打扰 owner
       stuck.push({ kind: name, name: title, why: `${why}${others.length ? `（同一段里的 ${others.join('、')} 也没有执行）` : ''}`, keys: [`unclear:${name}:${title || brief(text, 60)}`, ...(name === 'task' ? [`title::${title}`] : [])], quiet: !KIND_NAMES[name] });
     }

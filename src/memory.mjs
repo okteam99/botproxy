@@ -83,7 +83,7 @@ export function applyMemory(state, raw, opts = {}) {
   let changed = false;
   if (review) state.data.reviewedRuleSeq = review.ruleSeq;
   // 只认顶层的标签：回复中展示的示例和待确认方案、写给子代理的指令里引用的都不能当成操作。
-  const tags = (opts.tags || parseTags(raw).items).filter((t) => MEMORY_TAG.test(`<${t.name}`) && /^(?:\s+\w+\s*=\s*"[^"]*")*\s*$/.test(t.attrText));
+  const tags = (opts.tags || parseTags(raw).items).filter((t) => MEMORY_TAG.test(`<${t.name}`) && /^(?:\s+\w+\s*=\s*(?:"[^"]*"|'[^']*'))*\s*$/.test(t.attrText));
   const label = (scope) => scopeLabel(state, scope, chatId);
   const additions = [];
   const removals = new Set();

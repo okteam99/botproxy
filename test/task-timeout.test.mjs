@@ -57,17 +57,36 @@ const { Workers, countdown } = await import('../src/workers.mjs');
 const { State, ensureHome } = await import('../src/config.mjs');
 ensureHome();
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const until = async (cond, what, ms = 8000) => { const t0 = Date.now(); while (!cond()) { if (Date.now() - t0 > ms) throw new Error(`等待超时：${what}`); await sleep(5); } };
+const realTimeout = globalThis.setTimeout; // 换上假时钟之后，等子进程仍然用真的
+const sleep = (ms) => new Promise((r) => realTimeout(r, ms));
+const until = async (cond, what, ms = 60_000) => { const t0 = Date.now(); while (!cond()) { if (Date.now() - t0 > ms) throw new Error(`等待超时：${what}`); await sleep(5); } };
+/** 假时钟：被测代码的计时只在 tick 时往前走，和机器快慢无关；子进程照常真跑，用 until 等它真实的输出和退出。 */
+function fakeClock(ctx) {
+  let now = 1000;
+  const timers = new Set();
+  const realClear = globalThis.clearTimeout;
+  ctx.mock.method(performance, 'now', () => now);
+  ctx.mock.method(globalThis, 'setTimeout', (fn, ms) => { const t = { at: now + ms, fn, ref: () => t, unref: () => t }; timers.add(t); return t; });
+  ctx.mock.method(globalThis, 'clearTimeout', (t) => { if (!timers.delete(t)) realClear(t); });
+  return { tick(ms) {
+    const end = now + ms;
+    for (let t; (t = [...timers].filter((x) => x.at <= end).sort((a, b) => a.at - b.at)[0]); ) { timers.delete(t); now = t.at; t.fn(); }
+    now = end;
+  } };
+}
 const ENGINES = ['claude', 'codex'];
 const minutes = (ms) => ms / 60_000;
 let n = 0;
+const rigs = [];
+// 断言失败时还挂着的假引擎：结束掉，否则这个文件一直退不出去
+test.after(() => { for (const w of rigs) for (const id of [...w.procs.keys()]) w.kill(id); });
 
 /** 一套独立的状态文件和 Workers；limit、approval 是任务总时长和确认请求的上限（毫秒）。 */
 function rig({ limit = 60_000, approval = 60_000, file = path.join(tmp, `state-${++n}.json`) } = {}) {
   const w = new Workers({ worker: { workspaceRoot: root, defaultCwd: root, worktreeRoot: path.join(tmp, 'wts'), defaultEngine: 'claude', maxConcurrent: 100, maxPerProject: 20,
     timeoutMin: minutes(limit), approvalTimeoutMin: minutes(approval), resultMaxChars: 6000, claudeArgs: [], codexArgs: [], progressMin: [] } },
   new State(file), () => {}, () => {}, () => {}, () => {});
+  rigs.push(w);
   const start = (engine, prompt, extra = {}) => w.start({ chatId: 'c1', prompt, title: prompt, mode: 'read', engine, slug: `t${++n}`, ...extra });
   const saved = (id) => JSON.parse(fs.readFileSync(file, 'utf8')).tasks[id];
   const ended = (t) => until(() => t.status !== 'running', `${t.id} 结束`);
@@ -79,72 +98,78 @@ const argsOf = (id) => fs.readFileSync(argLog, 'utf8').trim().split('\n').map((l
 const resumedFrom = (engine, id) => { const a = argsOf(id); const i = a.indexOf(engine === 'claude' ? '--resume' : 'resume'); return i < 0 ? undefined : a[i + 1]; };
 
 // ---------- 暂停计时 ----------
-test('倒计时：暂停后不触发，恢复后只计剩余时间；重复暂停 / 恢复不出错；clear 之后再恢复也不触发', async () => {
+test('倒计时：暂停后不触发，恢复后只计剩余时间；重复暂停 / 恢复不出错；clear 之后再恢复也不触发', (ctx) => {
+  const clock = fakeClock(ctx);
   let fired = 0;
   const c = countdown(300, () => { fired++; });
-  await sleep(150);
+  clock.tick(120);
   c.pause(); c.pause();
-  await sleep(450);
+  clock.tick(450);
   assert.equal(fired, 0);
-  const t0 = performance.now();
   c.resume(); c.resume();
-  await until(() => fired, '恢复后触发');
-  assert.ok(performance.now() - t0 < 290, '没有从头计');
+  clock.tick(179);
+  assert.equal(fired, 0, '剩余时间没有少给');
+  clock.tick(1);
+  assert.equal(fired, 1, '没有从头计');
   c.resume();
-  await sleep(350);
+  clock.tick(350);
   assert.equal(fired, 1);
 
   const d = countdown(60, () => { fired++; });
   d.pause(); d.clear(); d.resume();
-  await sleep(150);
+  clock.tick(150);
   assert.equal(fired, 1);
 });
 
-test('等确认期间不会超时；同意、拒绝、过期之后都从剩余时间接着计（claude 和 codex）', async () => {
-  const LIMIT = 1500, RAN = 900;
-  const one = async (engine, outcome) => {
-    const r = rig({ limit: LIMIT, approval: outcome === 'expire' ? LIMIT + 500 : 60_000 });
-    const t = r.start(engine, 'HOLD');
-    const t0 = performance.now();
-    await sleep(RAN);
-    const ran = performance.now() - t0;
-    const { promise } = r.w.requestApproval(t, '要推送到远端');
+test('等确认期间不会超时；同意、拒绝、过期之后都从剩余时间接着计（claude 和 codex）', async (ctx) => {
+  const clock = fakeClock(ctx);
+  const LIMIT = 60_000, RAN = 36_000, WAIT = LIMIT * 2; // 光等确认就超过了总时长上限
+  const cases = ENGINES.flatMap((engine) => ['allow', 'deny', 'expire'].map((outcome) => {
+    const r = rig({ limit: LIMIT, approval: outcome === 'expire' ? WAIT : WAIT * 10 });
+    return { r, outcome, t: r.start(engine, 'HOLD'), name: `${engine} ${outcome}` };
+  }));
+  const running = (when) => { for (const { t, name } of cases) assert.deepEqual([t.status, t.timedOut], ['running', undefined], `${name}：${when}`); };
+  await until(() => cases.every(({ t }) => t.sessionId), '进程都起来了');
+  clock.tick(RAN);
+  for (const c of cases) c.answer = c.r.w.requestApproval(c.t, '要推送到远端').promise;
+  clock.tick(WAIT - 1);
+  running('等确认时没有超时');
+  for (const { r } of cases) assert.equal(r.w.pendingApprovals('c1').length, 1);
+  clock.tick(1); // expire 的几条在这一刻过期，其余的这时答复
+  for (const { r, outcome } of cases) {
     const [a] = r.w.pendingApprovals('c1');
-    if (outcome !== 'expire') {
-      await sleep(LIMIT + 300); // 光等确认就超过了总时长上限
-      assert.equal(t.status, 'running');
-      r.w.decide(a.req, outcome === 'allow');
-    }
-    assert.equal((await promise).allow, outcome === 'allow');
-    const back = performance.now();
-    assert.deepEqual([t.status, t.timedOut], ['running', undefined], `${engine} ${outcome}：等确认时没有超时`);
-    await until(() => t.timedOut, '剩余时间用完');
-    const rest = performance.now() - back;
-    assert.ok(rest > LIMIT - ran - 100, `${engine} ${outcome}：剩余时间没有少给（${rest}）`);
-    assert.ok(rest < LIMIT - 100, `${engine} ${outcome}：没有从头计（${rest}）`);
-    await r.ended(t);
-    assert.equal(t.status, 'timeout');
-    assert.equal(r.w.clocks.size, 0);
-  };
-  await Promise.all(ENGINES.flatMap((e) => ['allow', 'deny', 'expire'].map((o) => one(e, o))));
+    assert.equal(Boolean(a), outcome !== 'expire');
+    if (a) r.w.decide(a.req, outcome === 'allow');
+  }
+  for (const { answer, outcome, name } of cases) assert.equal((await answer).allow, outcome === 'allow', name);
+  clock.tick(LIMIT - RAN - 1);
+  running('剩余时间没有少给');
+  clock.tick(1);
+  for (const { t, name } of cases) assert.equal(t.timedOut, true, `${name}：没有从头计`);
+  await Promise.all(cases.map(({ r, t }) => r.ended(t)));
+  for (const { r, t, name } of cases) assert.deepEqual([t.status, r.w.clocks.size], ['timeout', 0], name);
 });
 
-test('同时等着几条确认：全部有了结果才接着计时', async () => {
+test('同时等着几条确认：全部有了结果才接着计时', async (ctx) => {
+  const clock = fakeClock(ctx);
   const LIMIT = 600;
   const r = rig({ limit: LIMIT });
   const t = r.start('claude', 'HOLD');
+  await until(() => t.sessionId, '进程起来了');
   r.w.requestApproval(t, '要推送');
   r.w.requestApproval(t, '要发布');
   const [a, b] = r.w.pendingApprovals('c1');
   r.w.decide(a.req, true);
-  await sleep(LIMIT + 300);
+  clock.tick(LIMIT + 300);
   assert.deepEqual([t.status, t.timedOut], ['running', undefined]); // 还有一条在等：仍然停表
   r.w.decide(b.req, false);
+  clock.tick(LIMIT);
   await r.ended(t);
   assert.equal(t.status, 'timeout');
 });
 
-test('等确认时任务被取消：计时器清干净，之后到的答复也不会让它再触发', async () => {
+test('等确认时任务被取消：计时器清干净，之后到的答复也不会让它再触发', async (ctx) => {
+  const clock = fakeClock(ctx);
   const LIMIT = 400;
   const r = rig({ limit: LIMIT });
   const tasks = ENGINES.map((e) => r.start(e, 'HOLD LINGER'));
@@ -154,25 +179,30 @@ test('等确认时任务被取消：计时器清干净，之后到的答复也�
   await until(() => tasks.every((t) => t.sessionId), '进程都起来了');
   for (const t of tasks) assert.equal(r.w.cancel(t.id, 'c1'), true);
   r.w.decide(late.req, true); // 已经取消、进程还没退出时答复才到
+  clock.tick(LIMIT + 200); // 退出拖得比总时长上限还久，也没有再触发
+  assert.deepEqual(tasks.map((t) => [t.status, t.timedOut]), [['running', undefined], ['running', undefined]]);
   await Promise.all(tasks.map(r.ended));
   assert.equal((await waits[1]).allow, false); // 没答复的那条随任务作废
   assert.deepEqual([r.w.clocks.size, r.w.approvals.size], [0, 0]);
-  assert.deepEqual(tasks.map((t) => t.timedOut), [undefined, undefined]); // 退出拖得比总时长上限还久，也没有再触发
   for (const c of clocks) c.resume();
-  await sleep(LIMIT + 200);
+  clock.tick(LIMIT + 200);
   for (const t of tasks) assert.deepEqual([t.status, t.timedOut], ['cancelled', undefined]);
 });
 
 // ---------- 会话号 ----------
-test('没有结果行就超时 / 被取消 / 异常退出：会话号在运行中已经落盘，续接时接上同一个会话（claude 和 codex）', async () => {
+test('没有结果行就超时 / 被取消 / 异常退出：会话号在运行中已经落盘，续接时接上同一个会话（claude 和 codex）', async (ctx) => {
+  const clock = fakeClock(ctx);
+  const LIMIT = 1200;
+  let holding = 0; // 会话号都落盘之后才到点
   const one = async (engine, how) => {
-    const r = rig({ limit: how === 'timeout' ? 1200 : 60_000 });
+    const r = rig({ limit: how === 'timeout' ? LIMIT : 60_000 });
     const t = r.start(engine, how === 'failed' ? 'CRASH' : 'HOLD');
     const sid = engine === 'codex' ? codexSid(t.id) : `claude-${t.id}`;
     if (how !== 'failed') {
       await until(() => r.saved(t.id).sessionId, '会话号落盘');
       assert.deepEqual([t.status, r.saved(t.id).sessionId], ['running', sid]);
       if (how === 'cancelled') r.w.cancel(t.id, 'c1');
+      else if (++holding === ENGINES.length) clock.tick(LIMIT);
     }
     await r.ended(t);
     assert.deepEqual([t.status, t.sessionId, r.saved(t.id).sessionId], [how, sid, sid]);

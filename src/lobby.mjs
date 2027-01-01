@@ -1,5 +1,6 @@
 // 私聊 = 前台。这里不派任务，只做一件事：问清用户要处理哪个项目（目录或 git 地址），
 // 找到或新建那个项目的群，把用户带过去。干活都在项目群里。
+import { openTag } from './parse.mjs';
 import { rulesBlock, ruleReview, applyMemory, MEMORY_TAG, MEMORY_PROMPT } from './memory.mjs';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -144,14 +145,16 @@ export class Lobby {
     let raw;
     const review = ruleReview(this.state, text);
     try { raw = await this.ask(chatId, input + (review?.prompt || '')); } catch (e) { return send(`出错了：${e.message}`); }
-    if (MEMORY_TAG.test(raw) && /\bchat="/.test(raw)) await this.refreshChats?.();
+    if (MEMORY_TAG.test(raw) && /\bchat\s*=\s*["']/.test(raw)) await this.refreshChats?.();
     const note = applyMemory(this.state, raw, {
       by: senderId, workspaceRoot: this.cfg.worker.workspaceRoot, resolveChat: this.resolveChat, review,
     });
     const replies = [...raw.matchAll(/<reply>([\s\S]*?)<\/reply>/g)].map((m) => m[1].trim()).filter(Boolean);
-    const attr = (tag, name) => (tag.match(new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"`)) || [])[1];
     const here = /<here\b[^>]*\/?>/.test(raw) && Boolean(this.onHere);
-    const targets = [...raw.matchAll(/<open\b[^>]*\/?>/g)].map((m) => ({ target: attr(m[0], 'target'), create: Boolean(attr(m[0], 'create')), need: attr(m[0], 'need') })).filter((x) => x.target);
+    const opens = [...raw.matchAll(/<open(?=[\s/>])/g)].map((m) => openTag(raw, m.index + m[0].length, true));
+    const targets = opens.filter((t) => !t.bad && t.attrs.target).map(({ attrs: a }) => ({ target: a.target, create: Boolean(a.create), need: a.need }));
+    // 引号没闭合：分不清要打开什么，不执行，但要说出来
+    for (const t of opens) if (t.bad) { log(`lobby: <open> with an unclosed quote not executed: ${t.rest.trim().slice(0, 200)}`); replies.push(`没有打开项目${t.attrs.target ? `「${t.attrs.target}」` : ''}：标签的引号没有闭合，分不清内容。要做的话再说一声。`); }
     if (!replies.length && !targets.length && !here && !MEMORY_TAG.test(raw) && raw.trim()) replies.push(raw.trim());
     if (note) replies.unshift(note); // 「记为规则」和回复并成一条
     if (replies.length) await send(replies.join('\n\n'));
