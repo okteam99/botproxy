@@ -310,6 +310,9 @@ const PEEK_MS = 1000;
 const brief = (text, n = 60) => { const t = String(text || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
 
 /** 每个飞书会话一个持久的无工具 claude 会话，轮次串行执行。 */
+/** 续接时换了新会话：说明原因的那句话。 */
+const freshNote = (task) => `${task.freshReason}，已换新会话并带上原任务的指令和上次的结果。`;
+
 export class Router {
   constructor(cfg, state, workers, send) {
     this.cfg = cfg;
@@ -333,6 +336,7 @@ export class Router {
     workers.onClosed = (t) => this.pin(t.chatId, t.anchor, false);
     // 排队的任务有了名额自动启动 / 启动失败
     workers.onQueueStart = (t, waitedMs) => this.queueStarted(t, waitedMs);
+    workers.onSessionLost = (t) => this.sessionLost(t);
     workers.onStartFailed = (t, reason, waitedMs) => this.startFailed(t.chatId, [{ id: t.id, title: t.title, reason, waitedMs }], { taskId: t.id }, t.anchor);
   }
 
@@ -1461,7 +1465,7 @@ export class Router {
       const where = this.whereOf(task);
       const prevAnchor = threadOf(t.resume);
       // 续接时换了新会话（旧会话过大 / 空闲过久）：在开始那条消息里说明原因
-      const fresh = task.freshReason ? `\n${task.freshReason}，已换新会话并带上原任务的指令和上次的结果。` : '';
+      const fresh = task.freshReason ? `\n${freshNote(task)}` : '';
       // 超过并发上限：没有启动而是在排队，有名额时自动启动
       const wait = queued ? `\n⏳ 排队中：${task.queueReason}，前面还有 ${this.workers.queueAhead(task)} 个排队的任务。有名额时自动开始，不要了发 /cancel ${task.id}。` : '';
       if (prevAnchor) {
@@ -1498,9 +1502,15 @@ export class Router {
   /** 排队的任务有了名额、已经启动：在它的话题里说一声（话题还没建好时发在主聊天流）。router 从【任务状态】看得到。 */
   queueStarted(task, waitedMs = 0) {
     const min = Math.max(1, Math.round(waitedMs / 60_000));
-    const fresh = task.freshReason ? `\n${task.freshReason}，已换新会话并带上原任务的指令和上次的结果。` : '';
+    const fresh = task.freshReason ? `\n${freshNote(task)}` : '';
     const text = `▶ ${task.id} 排队约 ${min} 分钟后已开始（${this.whereOf(task)}）${fresh}`;
     return Promise.resolve(this.send(task.chatId, text, task.anchor ? { replyTo: task.anchor } : {})).catch((e) => log(`queue start notice of ${task.id} failed:`, e.message));
+  }
+
+  /** 续接的任务启动后才发现旧会话接不上、已自动换成新会话：在它的话题里说一声。任务还在跑，不用惊动 router。 */
+  sessionLost(task) {
+    const text = `↻ ${task.id} ${freshNote(task)}`;
+    return Promise.resolve(this.send(task.chatId, text, task.anchor ? { replyTo: task.anchor } : {})).catch((e) => log(`session lost notice of ${task.id} failed:`, e.message));
   }
 
   /**
