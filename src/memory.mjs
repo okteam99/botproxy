@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { parseTags } from './parse.mjs';
 
 // 大总管的记忆：owner / 副 owner 说过的、以后都适用的规则。存在 state.data.rules 里，每一轮都带给大总管。
 export const chatScope = (chatId) => `chat:${chatId}`;
@@ -81,20 +82,19 @@ export function applyMemory(state, raw, opts = {}) {
   const out = [];
   let changed = false;
   if (review) state.data.reviewedRuleSeq = review.ruleSeq;
-  // 回复中展示的示例和待确认方案不能当成操作。
-  const src = raw.replace(/<reply\b[^>]*>[\s\S]*?<\/reply>/g, '');
+  // 只认顶层的标签：回复中展示的示例和待确认方案、写给子代理的指令里引用的都不能当成操作。
+  const tags = (opts.tags || parseTags(raw).items).filter((t) => MEMORY_TAG.test(`<${t.name}`) && /^(?:\s+\w+\s*=\s*"[^"]*")*\s*$/.test(t.attrText));
   const label = (scope) => scopeLabel(state, scope, chatId);
   const additions = [];
   const removals = new Set();
   let invalid = false;
   let blocked = false;
   // 自动提醒可能恰好遇到主人交代新规则；单独新增照常记，删旧再记新的组合一并拦住。
-  const movesOnly = review && (review.requested || /<forget\b/.test(src));
-  for (const m of src.matchAll(/<(remember|rescope|forget)\b((?:\s+\w+\s*=\s*"[^"]*")*)\s*(?:>([\s\S]*?)<\/\1>|\/?>)/g)) {
-    const moving = m[1] === 'rescope';
+  const movesOnly = review && (review.requested || tags.some((t) => t.name === 'forget'));
+  for (const { name, attrs, body } of tags) {
+    const moving = name === 'rescope';
     if (!moving && movesOnly) { blocked = true; continue; }
-    const attrs = Object.fromEntries([...m[2].matchAll(/(\w+)\s*=\s*"([^"]*)"/g)].map(([, k, v]) => [k, v]));
-    if (m[1] === 'forget') {
+    if (name === 'forget') {
       if (/^\d+$/.test(attrs.id)) removals.add(Number(attrs.id));
       continue;
     }
@@ -108,7 +108,7 @@ export function applyMemory(state, raw, opts = {}) {
         rule.scope = scope;
         changed = true;
       } else {
-        const text = (m[3] || '').trim().replace(/\s+/g, ' ').slice(0, 500);
+        const text = body.trim().replace(/\s+/g, ' ').slice(0, 500);
         if (!text) throw new Error('缺少规则内容。');
         additions.push({ scope, text });
       }

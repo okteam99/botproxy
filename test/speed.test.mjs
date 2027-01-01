@@ -297,7 +297,9 @@ test('进程中途死掉：已经发出去的回复不重发，也不重做这�
   const cfg = makeCfg({ router: { persistent: { enabled: false } } });
   const a = setup({ cfg });
   await a.router.enqueue('c1', '[用户消息]\nDIEMID SAY[<reply>先回一句</reply><cancel id="zz"/><task slug="x" title="半截">没写完]END', { msgId: 'u1', owner: true });
-  assert.deepEqual(a.sent.map((m) => m.text), ['先回一句', 'zz 不在运行，无法取消']); // 完整的标签照常执行，半截的任务丢掉
+  // 完整的标签照常执行；半截的任务不启动，并告诉 owner
+  assert.deepEqual(a.sent.map((m) => m.text.split('\n')[0]), ['先回一句', 'zz 不在运行，无法取消', '没有启动：任务「半截」。原因：大总管这一轮中途出错，这一段没有写完。']);
+  assert.deepEqual(a.state.data.tasks, {});
   const b = setup({ cfg });
   await b.router.enqueue('c1', '[用户消息]\nCRASH', { msgId: 'u1', owner: true });
   assert.equal(b.sent.length, 1);
@@ -774,8 +776,8 @@ test('进度检查由小模型在队列外判断：值得说直接发到任务�
   await router.progress(tasks.t1, info);
   await router.drain();
   assert.match(asked[0], /^\[任务可能有问题 任务=t1「修登录」 已运行 5 分钟，共 12 步\]\n观察员的看法：同一个测试连续失败了 6 次/);
-  assert.deepEqual(sent.slice(1).map((m) => [m.text.split('\n')[0], m.mention]), [['【t1 修登录】', 'owner'], ['任务好像卡住了，要取消吗？', undefined], ['【t1 修登录】', 'owner']]);
-  assert.match(sent.at(-1).text, /接下来我想接着做：「别派」/); // 这一轮不许派任务
+  assert.deepEqual(sent.slice(1).map((m) => [m.text.split('\n')[0], m.mention]), [['【t1 修登录】', 'owner'], ['任务好像卡住了，要取消吗？', undefined], ['【t1 修登录】', 'owner'], ['没有启动：任务「别派」。原因：任务事件触发的这一轮不能直接接着派任务。', undefined]]);
+  assert.match(sent.at(-2).text, /没有启动：任务「别派」/); // 这一轮不许派任务：主聊天流 @ owner，话题里留一份
   assert.ok(state.data.tasks.t1.alertedAt);
 });
 

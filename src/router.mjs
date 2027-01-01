@@ -4,7 +4,7 @@ import { paths, log, HOME, MODEL_DEFAULTS, ROTATE_DEFAULTS } from './config.mjs'
 const FILES_DIR = `${HOME}/files`;
 import path from 'node:path';
 import fs from 'node:fs';
-import { stripCheck, splitNote, parseRouterOutput, slugify, replyStreamer, topLevel } from './parse.mjs';
+import { parseTags, parseRouterOutput, slugify, replyStreamer } from './parse.mjs';
 import { findTranscript, transcriptTail, promptChangeMin } from './session-prefix.mjs';
 import { rulesBlock, ruleReview, applyMemory, MEMORY_TAG, MEMORY_PROMPT } from './memory.mjs';
 import { tagSent, reactionCovers } from './sent.mjs';
@@ -101,6 +101,8 @@ ${f.progressDirect ? '<note>仅用于「[任务可能有问题 …]」的误报�
 规则：
 - 需要回复时先输出 <reply>，再输出其他标签：一个 <reply> 写完系统就立刻发给用户，不等你这一轮结束。
 - 子代理看不到这段对话。<task> 里的指令必须自带全部背景、目标、约束和「做完后汇报什么」。
+- 写给子代理的指令里提到这些标签时只写名字，不写尖括号（写 task 标签、merge 标签），否则系统可能分不清指令写到哪里结束。
+- 输入末尾的【没有启动的事】列着你之前输出、被系统拦下没有执行的事：照实对待，不要说已经在做，也不要只因为看到它就重派。
 - 项目：每个飞书会话（群）可以绑定一个项目目录。【当前项目】写着绑定的目录时，任务默认在那里跑，<task> 可以不写 cwd；用户明确说了别的项目才写 cwd。没有绑定且用户没说在哪个项目时先问。用户说「这个群绑定到 X / 以后都在 X 干活」时输出 <bind cwd="…"/>，说解绑时输出 <unbind/>。cwd 必须在 ${cfg.worker.workspaceRoot} 之下。
 - slug 必填：给任务起一个英文短名，小写字母加短横线，2 到 4 个词，概括这件事（如 upgrade-deps、fix-login-crash、count-daily-active）。它就是任务号，也是分支名（botproxy/<slug>），所以要让人一眼看出是什么任务；不要用 task-1、t2 这类编号。续接任务（resume）不用写 slug。
 - mode 必填：只是查看、分析、回答问题的任务用 mode="read"（在项目目录里直接跑，不建工作区和分支）；要改文件的用 mode="write"。mode 只决定工作方式，不决定权限：不管哪种 mode，这台机器上能执行的命令都能执行（kubectl、docker、数据库查询、云厂商 CLI 都行），bot 不额外限制，能做什么由机器环境决定；read 任务只是不建独立工作区，约定不改项目文件。write 任务在 git 仓库里会自动得到一个独立的 worktree 和新分支，所以同一个项目可以同时跑多个 write 任务而不互相覆盖。
@@ -119,7 +121,7 @@ ${MODEL_RULE(cfg)}
 - 后台执行：<run> 派出一个动手小兵（完整权限：读写文件、执行任何命令、上网，还能自己再分 subagent），直接在 cwd 里干活——不建 worktree、不开分支，改动立刻生效。和 <lookup> 一样在后台跑，你这一轮立刻结束；它不是任务：没有任务号、不开话题，编号是 R 开头；互不相关的几件事可以一次派多个。小兵看不到这段对话，指令必须自带全部背景、要做到什么程度、做完汇报什么。派出去的同时带一句简短的 <reply>（比如「我去处理」）。
   · 用它做：执行一条或几条命令、改一两处配置或文案、清理目录或 worktree、安装工具、查清楚并顺手修掉的小问题。成块的代码开发仍然派 <task>（要隔离的工作区、分支和合并）；纯查看仍然用 <lookup>（更快、不会误改）。
   · 不可逆或对外可见的事（见上面「只有确实要 owner 或副 owner 拍板的才找他」一条）先问清楚、得到明确同意，再把「已获同意，可以做什么」写进指令；指令里没写的这类事小兵不会做，会停下来汇报。
-  · <run> 只对 owner / 副 owner 交代的事有效：他说话的那一轮，以及这件事的查询结果、执行结果回来的那一轮（咨询群里、提问人起头的事无效）。
+  · <run> 只对 owner / 副 owner 交代的事有效：他说话的那一轮，以及这件事的后续（查询结果、执行结果、合并结果回来，他交代的任务结束）的那一轮（咨询群里、提问人起头的事无效）。
   · 接着上一次做：<run resume="R3">新的指令</run> 会接着 R3 的会话继续（它记得上次做过什么），用于「没做完接着做」「按结果再调整」；cwd 沿用那一次的。
 - 以「[执行结果 …]」开头的输入不是用户说的，是动手小兵的结果：照实转述做了什么、结果如何；状态不是 done 时（failed、timeout、未启动、中断）事情可能只做了一半，照实说，必要时先 <lookup> 查清现场。没做完、要换做法的，自己判断接着派（<run resume="R…"> 或新的 <run> / <task>），不用回头问已经交代过的事。
 - 重启 bot：派 <run>，指令写「重启 botproxy 守护进程」即可，小兵知道怎么做（安排一个脱离自己的延时重启，然后先把结果报回来）。只在没有任务、查询在跑时做；有的话先告诉用户会被打断，他同意再派。重启后想确认，等用户下一句话时用 <lookup> 看一眼状态。
@@ -261,15 +263,17 @@ export function describeApproval({ text }) {
   return String(text || '').replace(/\s+/g, ' ').trim().slice(0, 600);
 }
 
-/** 这一轮属于某个任务时，那个任务的话题锚点。 */
-const tasksAnchor = (state, ctx) => (ctx.taskId ? state.data.tasks[ctx.taskId]?.anchor || null : null);
-
 /** 用户说话触发的轮次（普通消息、回复任务通知、在任务话题里说）。 */
 const isUserTurn = (ctx) => !ctx.kind || ctx.kind === 'notice' || ctx.kind === 'thread';
 /** 后台查询、合并的结果回来的轮次：回复位置沿用发起它的那一轮。 */
 const isFollowUp = (ctx) => ctx.kind === 'lookup' || ctx.kind === 'merge';
 /** owner / 副 owner 亲口说话的一轮：只有这种轮次能放行需要用户拍板的操作、触发合并。 */
 const isBossTurn = (ctx) => isUserTurn(ctx) && !ctx.guest && Boolean(ctx.owner || ctx.kind === 'thread' || ctx.kind === 'notice');
+/**
+ * 这一轮办的事是不是 owner / 副 owner 交代的：他亲口说话，或他交代的事的后续（查询、执行、合并的结果，任务结束，没启动）。按人分，不按群。
+ * 后续轮次的 boss 来自发起那一轮（originOf）或任务上的记录（task.boss）；没有记录的一律不算。
+ */
+const isBossWork = (ctx) => isBossTurn(ctx) || ((isFollowUp(ctx) || ctx.kind === 'startfail' || ctx.kind === 'done') && ctx.boss === true);
 /** 两条排队中的用户消息能不能合成一轮：同一个人、同一种入口、回到同一个位置。提问人和 owner 的消息不会合到一起。 */
 const sameLane = (a, b) => isUserTurn(a.ctx) && isUserTurn(b.ctx) && Boolean(a.ctx.msgId && b.ctx.msgId)
   && (a.ctx.kind || '') === (b.ctx.kind || '') && a.ctx.taskId === b.ctx.taskId && a.ctx.replyTo === b.ctx.replyTo
@@ -309,6 +313,13 @@ const PEEK_MS = 1000;
 /** 查询指令的一行摘要。 */
 const brief = (text, n = 60) => { const t = String(text || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
 
+/** 认「同一件事」用的记号：任务看英文短名和标题（续接的连同接的是哪个任务，标题常常只是「继续」），查询和执行看指令。 */
+const unstartedKeys = (kind, x) => (kind === 'task' ? [x.slug && `slug:${x.slug}`, `title:${x.resume || ''}:${brief(x.title, 200)}`].filter(Boolean) : [`${kind}:${brief(x.prompt, 200)}`]);
+const KIND_NAMES = { task: '任务', run: '执行', lookup: '查询', merge: '合并', handoff: '转交', close: '关闭任务' };
+const unstartedName = (x) => `${KIND_NAMES[x.kind] || x.kind || '回复'}${x.name ? `「${x.name}」` : ''}`;
+/** 上一轮被拦下、没有启动的事，附在大总管的下一轮输入里。 */
+const unstartedBlock = (list) => (list.length ? `\n\n【没有启动的事】（系统告诉你的，不是用户说的。你之前输出的下面这些没有执行，一点都没做；标着「已告诉 owner」的不用再通知一遍。不要因为看到这一段就重派：owner 说了要做、或这一轮本来就该接着办时才派；分不清标签边界的，把指令里的标签改成只写名字、不写尖括号再派）\n${list.map((x) => `- ${unstartedName(x)}：${x.why}${x.quiet || x.unsent ? '' : '（已告诉 owner）'}`).join('\n')}` : '');
+
 /** 每个飞书会话一个持久的无工具 claude 会话，轮次串行执行。 */
 export class Router {
   constructor(cfg, state, workers, send) {
@@ -333,7 +344,7 @@ export class Router {
     workers.onClosed = (t) => this.pin(t.chatId, t.anchor, false);
     // 排队的任务有了名额自动启动 / 启动失败
     workers.onQueueStart = (t, waitedMs) => this.queueStarted(t, waitedMs);
-    workers.onStartFailed = (t, reason, waitedMs) => this.startFailed(t.chatId, [{ id: t.id, title: t.title, reason, waitedMs }], { taskId: t.id }, t.anchor);
+    workers.onStartFailed = (t, reason, waitedMs) => this.startFailed(t.chatId, [{ id: t.id, title: t.title, reason, waitedMs }], { taskId: t.id, boss: t.boss === true }, t.anchor);
   }
 
   /**
@@ -1065,6 +1076,7 @@ export class Router {
       return id;
     };
     let raw;
+    let partial = false; // 输出断在半路
     let memoNote = '';
     // 用户说了话而大总管要看一会儿（读文件、查资料）：先回一句，别让人以为没反应
     const userTurn = isUserTurn(ctx);
@@ -1138,7 +1150,9 @@ export class Router {
     });
     try {
       const status = await this.statusBlock(chatId, ctx.kind === 'alert' ? ctxTask?.project : undefined, ctx.kind === 'done' ? ctxTask : null);
-      raw = await this.ask(chatId, input + status + (review?.prompt || ''), { onText, replied: () => early.length > 0, meta: t.io });
+      const missed = this.untold(chatId);
+      raw = await this.ask(chatId, input + status + unstartedBlock(missed) + (review?.prompt || ''), { onText, replied: () => early.length > 0, meta: t.io });
+      if (missed.length) { for (const x of missed) x.told = true; this.state.save(); }
     } catch (e) {
       t.askMs = Date.now() - t.start;
       clearAck();
@@ -1149,35 +1163,38 @@ export class Router {
         return;
       }
       // 已经有回复发出去了：不重做这一轮，把写到一半的输出里完整的标签照常执行
+      partial = true;
       log(`router failed after ${early.length} reply(ies) were sent, using the partial output: ${e.message}`);
       raw = streamer.text;
     }
     t.askMs ||= Date.now() - t.start;
     t.out = raw.length;
+    // 只认顶层的标签：正文（写给子代理的指令、回复等）里出现的标签字样不是 router 的意图
+    const { items: tags } = parseTags(raw, { partial });
+    const tagged = (name) => tags.filter((x) => x.name === name);
+    const parsed = parseRouterOutput(raw, { partial });
     // 判断过程只进日志，不发给任何人
-    for (const m of raw.matchAll(/<check\b[^>]*>([\s\S]*?)<\/check>/g)) log(`router check chat=${chatId}: ${m[1].replace(/\s+/g, ' ').trim().slice(0, 600)}`);
-    const output = splitNote(stripCheck(raw));
-    raw = output.raw;
+    for (const c of tagged('check')) log(`router check chat=${chatId}: ${c.body.replace(/\s+/g, ' ').trim().slice(0, 600)}`);
     clearAck();
     await chain;
     // 误报说明只接受独立的 <note>，不允许模型指定话题。
-    if (output.note && ctx.kind === 'alert' && ctxTask?.chatId === chatId) {
+    if (parsed.note && ctx.kind === 'alert' && ctxTask?.chatId === chatId) {
       // 已核实的误报不占用十分钟提醒间隔，避免随后真的卡住却报不上来。
       if (ctxTask.alertedAt === ctx.alertedAt) delete ctxTask.alertedAt;
-      const text = output.note.replace(/<\/?at\b[^>]*>/gi, '').trim().slice(0, 300);
+      const text = parsed.note.replace(/<\/?at\b[^>]*>/gi, '').trim().slice(0, 300);
       if (text && ctxTask.anchor) await send(text, { replyTo: ctxTask.anchor, threadOnly: true });
       return;
     }
-    // 只认顶层的标签：写给子代理的指令（<task>、<lookup> 的正文）里出现的标签字样不是 router 的意图
-    const outer = topLevel(raw);
     // 任务结果已经交到 router 手里（由它转述给用户）
     if (ctx.kind === 'done' && tasksById[ctx.taskId]) tasksById[ctx.taskId].relayedAt = Date.now();
     // 记忆：只有 owner / 副 owner 说话的那一轮才能记规则
-    if (review || MEMORY_TAG.test(outer)) {
+    const memoTags = tags.filter((x) => MEMORY_TAG.test(`<${x.name}`));
+    if (review || memoTags.length) {
       if (!memoryTurn) log('dropped memory tags from a non-owner turn');
       else {
-        if (/\bchat="/.test(outer)) await this.refreshChats?.();
-        const note = applyMemory(this.state, outer, {
+        if (memoTags.some((x) => x.attrs.chat)) await this.refreshChats?.();
+        const note = applyMemory(this.state, raw, {
+          tags,
           dir, workspaceRoot: this.cfg.worker.workspaceRoot, by: ctx.senderId, chatId, resolveChat: (n) => this.resolveChat(n), review,
         });
         // 要引用用户消息的一轮：「记为规则」并进那条引用回复里，不另发一条
@@ -1186,7 +1203,6 @@ export class Router {
       }
     }
     if (memoNote) homeLines.push(memoNote);
-    const parsed = parseRouterOutput(raw);
     const { reply, tasks, lookups, runs = [], merges, cancels, decisions, closes } = parsed;
     // 「是否关闭这个任务」不算等用户决定的事
     const waits = parsed.waits.filter((w) => !isCloseQuestion(w.what));
@@ -1196,14 +1212,14 @@ export class Router {
     const rest = unsent.join('\n\n');
     let { bind } = parsed;
     // 这一轮的事是不是 owner / 副 owner 交代的（他亲口说话，或他交代的事的结果回来）：按人分权限，不按群
-    const bossWork = isBossTurn(ctx) || ((isFollowUp(ctx) || ctx.kind === 'startfail') && Boolean(ctx.boss));
+    const bossWork = isBossWork(ctx);
     if (consult) {
       bind = undefined; // 咨询群不绑定项目
       // 提问人触发的轮次不能做决定：对确认请求的答复、取消任务都丢掉（规则里也写了，这里兜底）
       if (ctx.guest) { if (decisions.length) log(`dropped ${decisions.length} decision(s) from a guest turn`); decisions.length = 0; cancels.length = 0; }
       const excluded = (this.cfg.consult?.excludeProjects || []).map((n) => path.join(path.resolve(this.cfg.worker.workspaceRoot), n));
       for (const t of tasks) {
-        if (bossWork) { t.boss = true; continue; } // owner / 副 owner 交代的：和干活群一样，就在这个群里开话题做
+        if (bossWork) continue; // owner / 副 owner 交代的：和干活群一样，就在这个群里开话题做
         t.mode = 'read'; // 别人（提问人）起头的任务是排查类：不建工作区和分支，不落改动（要改的由主人确认后转干活群）
         if (this.cfg.consult?.guestReadOnly) t.locked = true; // 配置里要求收紧时才限制工具；缺省不限制，和主人交代的排查一样
         const abs = t.cwd ? path.resolve(t.cwd) : '';
@@ -1211,9 +1227,8 @@ export class Router {
       }
       // 把改动交到干活群：只有主人说话的这一轮才算数
       // <dm>：私聊告诉主人（群规范里写了「私聊我」时用）
-      for (const m of raw.matchAll(/<dm>([\s\S]*?)<\/dm>/g)) { const t = m[1].trim(); if (t) await this.onDm?.(chatId, t); }
-      const handoffs = [...raw.matchAll(/<handoff\b([^>]*)>([\s\S]*?)<\/handoff>/g)].map((m) => ({
-        project: (m[1].match(/\bproject\s*=\s*"([^"]*)"/) || [])[1] || '', title: (m[1].match(/\btitle\s*=\s*"([^"]*)"/) || [])[1] || '', body: m[2].trim() }));
+      for (const { body } of tagged('dm')) if (body.trim()) await this.onDm?.(chatId, body.trim());
+      const handoffs = tagged('handoff').map(({ attrs, body }) => ({ project: attrs.project || '', title: attrs.title || '', body: body.trim() }));
       if (handoffs.length && !ctx.owner) log(`dropped ${handoffs.length} handoff(s) from a non-owner turn`);
       else for (const h of handoffs) await this.onHandoff?.(chatId, h);
     }
@@ -1328,7 +1343,7 @@ export class Router {
       if (inTopic) return ctxTask.anchor ? { replyTo: ctxTask.anchor } : {};
       return ctx.userInThread && ctx.userMsgId ? { replyTo: ctx.userMsgId } : {}; // 用户在通知下开的话题里回复
     };
-    for (const [, tag, file] of outer.matchAll(/<(image|file)\b[^>]*\bpath\s*=\s*"([^"]+)"[^>]*\/?>/g)) {
+    for (const { name: tag, attrs: { path: file } } of tags.filter((x) => (x.name === 'image' || x.name === 'file') && x.attrs.path)) {
       if (tag === 'image') {
         try {
           if (!this.sendImage) throw new Error('当前通道不支持发图片');
@@ -1347,66 +1362,77 @@ export class Router {
     }
     await flushThreads();
 
+    // 想启动、被系统拦下的事：攒着，一起 @ owner 说一次，并在下一轮输入里告诉大总管
+    const stuck = [];
+    const block = (kind, list, why) => { for (const x of list) stuck.push({ kind, name: x.title || brief(x.prompt, 40), why, keys: unstartedKeys(kind, x) }); };
+    if (parsed.unclear) {
+      const { names, name, title, text } = parsed.unclear;
+      const others = names.filter((n) => n !== name);
+      log(`tag boundary unclear in chat=${chatId}, not executed: ${names.join(', ') || '(text only)'}: ${brief(text, 300)}`);
+      const why = partial ? '大总管这一轮中途出错，这一段没有写完' : name ? '指令里直接写了标签原文，分不清写到哪里结束，为免做错没有执行' : '回复里直接写了标签原文，可能只发出了前半截';
+      // 没有动作被拦（只是回复被截断，或只有 waiting 这类记录用的标签）：只告诉大总管，不打扰 owner
+      stuck.push({ kind: name, name: title, why: `${why}${others.length ? `（同一段里的 ${others.join('、')} 也没有执行）` : ''}`, keys: [`unclear:${name}:${title || brief(text, 60)}`, ...(name === 'task' ? [`title::${title}`] : [])], quiet: !KIND_NAMES[name] });
+    }
     if (ctx.kind === 'digest') {
       if (reply) this.onDigest?.(chatId);
+      for (const [kind, list] of [['task', tasks], ['run', runs]]) block(kind, list, '概况检查这一轮不派活');
+      await this.notStarted(chatId, stuck, ctx);
       return; // 概况这一轮不派任务
     }
     // 后台查询：派出去就不管了，这一轮不等结果。确认请求、进度检查这类轮次没人在场，不派
     if (lookups.length) {
       if (['approval', 'progress', 'alert'].includes(ctx.kind)) log(`dropped ${lookups.length} lookup(s) from a ${ctx.kind} turn`);
-      else await this.startLookups(chatId, lookups, ctx, homeOpts);
+      else block('lookup', ...await this.startLookups(chatId, lookups, ctx));
     }
-    // 后台执行（完整权限）：只认 owner / 副 owner 亲口说话的一轮，以及他交代的事的结果回来的那一轮（在哪个群都一样）；提问人起头的不认，但要说出来
+    const inEvent = ['done', 'approval', 'progress', 'alert'].includes(ctx.kind);
+    const notMine = ctx.guest || consult ? '这件事不是主人或副 owner 交代的，需要主人或副 owner 说一声我才做' : '没有记录表明这件事是你交代的，系统不自动接着做';
+    // 后台执行（完整权限）：只认 owner / 副 owner 亲口说话的一轮，以及他交代的事的后续（结果回来、任务结束）；提问人起头的不认，但要说出来
     if (runs.length) {
-      const what = runs.map((r) => `「${brief(r.prompt, 60)}」`).join('、');
-      const mine = isBossTurn(ctx) || ((isFollowUp(ctx) || ctx.kind === 'startfail') && ctx.boss);
-      if (mine) await this.startLookups(chatId, runs.map((r) => ({ ...r, kind: 'run' })), ctx, homeOpts);
+      if (bossWork) block('run', ...await this.startLookups(chatId, runs.map((r) => ({ ...r, kind: 'run' })), ctx));
       else {
         log(`router tried to start ${runs.length} run(s) from a ${ctx.kind} turn; asking the user instead`);
-        // 不派也要说出来，不能让用户觉得没反应
-        await send(ctx.guest || ctx.boss === false ? `这件事要动手：${what}。需要主人或副 owner 说一声我才做。` : `接下来我想动手：${what}。要做的话说一声。`, ctxTask ? { replyTo: ctxTask.anchor } : homeOpts());
+        block('run', runs, inEvent && ctx.kind !== 'done' ? '任务事件触发的这一轮不能直接动手' : notMine);
       }
     }
     // 合并：交给系统脚本在后台做，这一轮不等结果
     if (merges.length) await this.startMerges(chatId, merges, ctx, homeOpts);
-    // 查询、执行、合并结果触发的这一轮：事情是 owner / 副 owner 亲口交代的，接着派什么由大总管自己判断；别人（提问人）起头的改成问用户
-    // 「任务没有启动」这一轮：用户亲口交代的事可以调整后重派一次；重派的又没起来、或不是用户交代的，就不再派（否则来回重试）
-    const retryOk = ctx.kind === 'startfail' && !ctx.refail && ['', 'thread', 'notice'].includes(ctx.from || '');
-    if (tasks.length && ((isFollowUp(ctx) && !ctx.boss) || (ctx.kind === 'startfail' && !retryOk))) {
+    // 查询、执行、合并结果触发的这一轮：事情是 owner / 副 owner 交代的，接着派什么由大总管自己判断；别人（提问人）起头的改成问 owner
+    // 「任务没有启动」这一轮：用户交代的事可以调整后重派一次；重派的又没起来、或不是用户交代的，就不再派（否则来回重试）
+    const retryOk = ctx.kind === 'startfail' && !ctx.refail && (bossWork || ['', 'thread', 'notice'].includes(ctx.from || ''));
+    let halt = false;
+    if (tasks.length && ((isFollowUp(ctx) && !bossWork) || (ctx.kind === 'startfail' && !retryOk))) {
       log(`router tried to start ${tasks.length} task(s) from a ${ctx.kind} result; asking the user instead`);
-      const what = tasks.map((t) => `「${t.title || t.prompt.slice(0, 40)}」`).join('、');
-      await send(`接下来我想派任务：${what}。要做的话说一声。`, ctxTask ? { replyTo: ctxTask.anchor } : homeOpts());
-      return;
-    }
-    // 任务事件触发的这一轮不许再派任务（prompt 里也写了，这里兜底）：改成问用户
-    if (tasks.length && ['done', 'approval', 'progress', 'alert'].includes(ctx.kind) && ctxTask) {
+      block('task', tasks, ctx.refail ? '重派的又没有启动，系统不再自动重派' : notMine);
+      halt = true;
+    } else if (tasks.length && inEvent && ctxTask) {
+      // 任务事件触发的这一轮不许再派任务（prompt 里也写了，这里兜底）：改成问用户
       log(`router tried to start ${tasks.length} task(s) from a ${ctx.kind} event of ${ctxTask.id}; asking the user instead`);
-      const what = tasks.map((t) => `「${t.title || t.prompt.slice(0, 40)}」`).join('、');
-      await notice(ctxTask, `接下来我想接着做：${what}。要做的话回复这条消息说一声。`);
-      if (!isGone(ctxTask)) ctxTask.waiting = `是否接着做${what}`.slice(0, 120);
+      block('task', tasks, '任务事件触发的这一轮不能直接接着派任务');
+      if (!isGone(ctxTask)) ctxTask.waiting = `是否接着做${tasks.map((x) => `「${x.title}」`).join('、')}`.slice(0, 120);
       this.state.save();
-      return;
+      halt = true;
     }
-    for (const m of outer.matchAll(/<deputy\s+([^>]*?)\/?>/g)) {
-      const a = Object.fromEntries([...m[1].matchAll(/(\w+)="([^"]*)"/g)].map((x) => [x[1], x[2]]));
+    await this.notStarted(chatId, stuck, ctx);
+    if (halt) return;
+    for (const { attrs: a } of tagged('deputy')) {
       if (!ctx.owner || ctx.kind) log('dropped <deputy> from a non-owner turn');
       else await this.onDeputy?.(chatId, ctx, a.action === 'remove' ? 'remove' : 'add', a.name || '');
     }
     // 关注 / 取消关注这个群里机器人发的消息：只有主人 / 副 owner 说话的这一轮才算数
-    { const w = /<watch\b([^>]*?)\/?>/.exec(outer); const un = /<unwatch\b[^>]*>/.test(outer);
+    { const [w] = tagged('watch'); const [un] = tagged('unwatch');
       if (w || un) {
         if (!isBossTurn(ctx)) log(`dropped <${w ? 'watch' : 'unwatch'}> from a non-owner turn`);
         else {
           // chat="群名或群号"：主人在私聊里控制另一个群，那个群里不发任何消息
-          const named = (/\bchat\s*=\s*"([^"]*)"/.exec(outer.match(un ? /<unwatch\b[^>]*>/ : /<watch\b[^>]*>/)[0]) || [])[1];
+          const named = (un || w).attrs.chat;
           const target = named ? this.resolveChat(named) : chatId;
           if (!target) await send(`找不到叫「${named}」的群（我得先在那个群里）。`, homeOpts());
           else if (un) await this.onWatch?.(target, null, chatId);
-          else await this.onWatch?.(target, { every: Number((/every\s*=\s*"(\d+)"/.exec(w[1]) || [])[1]) || 10 }, chatId);
+          else await this.onWatch?.(target, { every: Number(w.attrs.every) || 10 }, chatId);
         }
       } }
     // 解散这个群：只有主人说话的这一轮才算数
-    if (/<disband\s*\/?>/.test(outer)) {
+    if (tagged('disband').length) {
       if (ctx.guest || (consult && !ctx.owner) || ['done', 'approval', 'progress', 'digest', 'lookup', 'merge', 'alert', 'startfail'].includes(ctx.kind)) log('dropped <disband/> from a non-owner turn');
       else { await this.onDisband?.(chatId); return; }
     }
@@ -1449,9 +1475,11 @@ export class Router {
         const owner = ctx.senderId || tasksById[t.resume]?.owner || tasksById[ctx.taskId]?.owner || '';
         if (t.blocked) throw new Error(t.blocked);
         if (!t.resume && !t.slug) t.slug = await this.suggestSlug(t.title);
-        const { boss: byBoss, ...spec } = t;
-        task = this.workers.start({ chatId, ...spec, owner, cwd: t.cwd || this.state.data.bindings[chatId] || '' });
-        if (byBoss && task) task.boss = true; // 咨询群里 owner / 副 owner 交代的任务：确认请求由 router 判断
+        task = this.workers.start({ chatId, ...t, owner, cwd: t.cwd || this.state.data.bindings[chatId] || '' });
+        // 记下这件事是不是 owner / 副 owner 交代的（排队、续接、重启后都在）：之后它的事件据此决定能不能接着办；咨询群里还决定确认请求由谁答复
+        task.boss = isBossWork(ctx);
+        this.state.save();
+        this.startedNow(chatId, unstartedKeys('task', t));
       } catch (e) {
         await this.send(chatId, `✗ 任务「${t.title}」没有启动：${e.message}`, { replyTo: home });
         failed.push({ title: t.title, reason: e.message });
@@ -1524,15 +1552,15 @@ export class Router {
   /**
    * 派后台查询小兵。不开话题、不发通知；只把「结果回到哪里」记下来（origin），结果出来时那一轮沿用它。
    * 记录落盘在 state.data.lookups：进程重启时没查完的据此重新派。
+   * 返回 [没有派的那几个, 原因]。
    */
-  async startLookups(chatId, lookups, ctx = {}, homeOpts = () => ({})) {
+  async startLookups(chatId, lookups, ctx = {}) {
     const max = this.workers.lookupCfg?.maxChain ?? 3;
     const depth = ctx.kind === 'lookup' ? (ctx.depth || 0) + 1 : 0;
     if (depth > max) {
       // 一直查不出结果还在追查：到此为止，直接告诉用户（不再回事件，免得没完没了）
       log(`lookup chain limit reached for chat=${chatId}`);
-      await this.send(chatId, `✗ 已经连续接着查 / 做了 ${max} 次，没有再继续。需要的话再说一声。`, tasksAnchor(this.state, ctx) ? { replyTo: tasksAnchor(this.state, ctx) } : homeOpts());
-      return;
+      return [lookups, `已经连续接着查 / 做了 ${max} 次，没有再继续`];
     }
     const origin = { ...originOf(ctx), depth };
     const excluded = this.isConsult(chatId) ? (this.cfg.consult?.excludeProjects || []).map((n) => path.join(path.resolve(this.cfg.worker.workspaceRoot), n)) : [];
@@ -1553,8 +1581,63 @@ export class Router {
       (this.state.data.lookups ||= {})[id] = rec;
       // 正在退出：现在启动马上会被杀掉，只记下来，重启后的进程再派
       if (!this.stopping) this.launchLookup(rec);
+      this.startedNow(chatId, unstartedKeys(l.kind || 'lookup', l));
     }
     this.state.save();
+    return [[], ''];
+  }
+
+  /**
+   * 大总管想启动、被系统拦下的事：在主聊天流 @ owner 说一次哪件事没有启动、为什么，并记在 state.data.notStarted 里，下一轮输入告诉大总管。
+   * 不作为事件入队：不会因此多跑一轮，也就不会来回重派。同一件事（unstartedKeys 有一个对得上）一天内只通知一次；
+   * owner 亲口又说了一遍却还是没启动的除外，不然他会以为已经在做。
+   * list: [{ kind, name, why, keys, quiet? }]；quiet = 没有动作被拦（只是回复被截断），只告诉大总管。
+   */
+  async notStarted(chatId, list, ctx = {}) {
+    if (!list.length) return;
+    const all = (this.state.data.notStarted ||= {});
+    const old = (all[chatId] || []).filter((x) => Date.now() - x.at < 24 * 3600_000);
+    const fresh = [];
+    for (const x of list) {
+      const same = old.find((o) => o.keys.some((k) => x.keys.includes(k)));
+      if (same) {
+        Object.assign(same, { why: x.why, told: false });
+        if (!x.quiet && (same.unsent || isBossTurn(ctx))) fresh.push(same);
+        continue;
+      }
+      const rec = { ...x, at: Date.now(), told: false };
+      old.push(rec);
+      if (!x.quiet) fresh.push(rec);
+    }
+    all[chatId] = old.slice(-50);
+    this.state.save();
+    if (!fresh.length) { log(`not started again in chat=${chatId}, owner already told: ${list.map((x) => x.name).join('; ')}`); return; }
+    const task = ctx.taskId ? this.state.data.tasks[ctx.taskId] : null;
+    const main = this.cfg.feishu?.allowedOpenIds?.[0];
+    const isOwner = (id) => Boolean(id) && (id === main || Boolean(this.state.data.deputies?.[id]));
+    const mention = [isBossWork(ctx) ? ctx.senderId : '', task?.owner].find(isOwner) || main;
+    const lines = fresh.map((x) => `没有启动：${unstartedName(x)}。原因：${x.why}。`);
+    const text = `${lines.join('\n')}\n要做的话回复这条消息说一声。`;
+    try {
+      const id = await this.send(chatId, task ? `【${task.id} ${task.title}】\n${text}` : text, { mention });
+      for (const x of fresh) delete x.unsent;
+      if (task && id) (this.state.data.notices ||= {})[id] = task.id; // 回复这条通知等于针对那个任务说话
+    } catch (e) {
+      log('not-started notice failed:', e.message);
+      for (const x of fresh) x.unsent = true; // 下次再拦下时补发
+    }
+    this.state.save();
+    // 话题里也留一份记录
+    if (task?.anchor) await Promise.resolve(this.send(chatId, text, { replyTo: task.anchor })).catch((e) => log('not-started thread copy failed:', e.message));
+  }
+
+  /** 还没告诉大总管的那几件没启动的事。 */
+  untold(chatId) { return (this.state.data.notStarted?.[chatId] || []).filter((x) => !x.told); }
+
+  /** 这件事后来启动了：以后再被拦下时要重新通知。 */
+  startedNow(chatId, keys) {
+    const list = this.state.data.notStarted?.[chatId];
+    if (list?.length) this.state.data.notStarted[chatId] = list.filter((x) => !x.keys.some((k) => keys.includes(k)));
   }
 
   launchLookup(rec) {
@@ -1728,6 +1811,6 @@ export class Router {
     // 子代理进程根本没起来（找不到命令等）：照实说这件事没开始
     const never = task.startError ? `\n[没有启动成功] 子代理进程没能启动（${String(task.startError).slice(0, 200)}），这件事一点都没做。照实告诉用户原因，不要说做了什么。` : '';
     const input = `[任务结束 id=${task.id} 状态=${task.status} 标题=「${task.title}」 用时=${sec}s]\n${result || '（没有输出）'}${never}${close}`;
-    return this.enqueue(task.chatId, input, { taskId: task.id, kind: 'done' });
+    return this.enqueue(task.chatId, input, { taskId: task.id, kind: 'done', boss: task.boss === true });
   }
 }

@@ -295,7 +295,7 @@ test('排队也满了：任务不启动，群里说一句，并作为「[任务�
   assert.match(r.asked[2], /^\[任务没有启动 标题=「标题f-d」\]/);
   assert.equal(r.T('f-d'), undefined);
   assert.equal(r.T('f-e'), undefined);
-  assert.ok(r.sent.some((m) => m.text.includes('接下来我想派任务：「标题f-e」')));
+  assert.ok(r.sent.some((m) => /^没有启动：任务「标题f-e」。原因：重派的又没有启动，系统不再自动重派。/.test(m.text) && m.mention === 'owner' && !m.replyTo));
   assert.ok(r.sent.some((m) => m.text === 'f-c 没启动，排队已满'), 'router 照实告诉用户');
   release('f-a'); release('f-b');
   await r.idle();
@@ -362,4 +362,25 @@ test('bot 退出时还在排队的任务：退出途中不启动，重启后照�
   assert.equal(r.T('s-b').status, 'running');
   await until(() => done.includes('s-b'), 's-b 跑完');
   assert.equal(r.T('s-b').status, 'done');
+});
+
+test('任务是不是 owner 交代的：续接、排队、从排队里启动、重启之后都还记着', async () => {
+  const r = rig({ worker: { maxPerProject: 1 }, raws: [TASK('o-a', '第一次'), '<silent/>', `<task resume="o-a" title="接着">${hold('o-a2')}</task>${TASK('o-b', '排着的')}`] });
+  await r.user('办一下');
+  await r.idle();
+  assert.equal(r.T('o-a').boss, true);
+  await r.user('接着做，再办一件');
+  assert.deepEqual(['o-a-2', 'o-b'].map((id) => [r.T(id).status, r.T(id).boss]), [['running', true], ['queued', true]]);
+  r.router.stopping = true;
+  r.workers.killAll();
+  await until(() => r.T('o-a-2').status !== 'running', 'o-a-2 被杀掉');
+
+  // 重启：从落盘的状态起来
+  const state = { data: JSON.parse(JSON.stringify(r.state.data)), save() {} };
+  const done = [];
+  const w2 = new Workers(cfg({ maxPerProject: 1 }), state, (t) => done.push([t.id, t.boss]), () => {}, () => {}, () => {});
+  w2.drainQueue();
+  await until(() => done.length, 'o-b 跑完');
+  assert.deepEqual(done, [['o-b', true]]);
+  assert.equal(state.data.tasks['o-a-2'].boss, true);
 });

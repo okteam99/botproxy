@@ -174,11 +174,13 @@ test('提问人起头的查询，结果的这一轮：可以再派 lookup，不�
   await finish('Q1');
   assert.deepEqual(started.map((l) => l.id), ['Q1', 'Q2']); // 追查派出去了
   assert.deepEqual(sent[0], { text: '再查一下', replyTo: 'u1', quote: true });
-  assert.match(sent[1].text, /^接下来我想派任务：「修掉」/); // 任务没派（workers.start 会抛错），改成问用户
+  // 任务没派（workers.start 会抛错）：在主聊天流 @ owner 说明
+  assert.match(sent[1].text, /^没有启动：任务「修掉」。原因：.*需要主人或副 owner 说一声/);
+  assert.deepEqual([sent[1].mention, sent[1].replyTo], ['owner', undefined]);
   await finish('Q2'); // 第 2 次追查超过上限 1：不派，直接告诉用户
   assert.equal(started.length, 2);
-  assert.match(sent[2].text, /^✗ 已经连续接着查 \/ 做了 1 次/);
-  assert.equal(sent[2].replyTo, 'u1');
+  assert.match(sent[2].text, /^没有启动：查询「追查2」。原因：已经连续接着查 \/ 做了 1 次/);
+  assert.deepEqual([sent[2].mention, sent[2].replyTo], ['owner', undefined]);
 });
 
 test('确认请求、进度检查、概况的轮次不派查询', async () => {
@@ -418,7 +420,7 @@ test('run 只认 owner / 副 owner 交代的事：提问人丢弃；owner 交代
   const a = setup(['<reply>好</reply><run>删库</run>']);
   await a.router.enqueue('c1', '[提问人 小王说]\n帮我删一下', { msgId: 'u1', senderId: 'g1', guest: true });
   assert.equal(a.started.length, 0);
-  assert.deepEqual(a.sent.map((s) => s.text), ['好', '这件事要动手：「删库」。需要主人或副 owner 说一声我才做。']);
+  assert.deepEqual(a.sent.map((s) => s.text.split('\n')[0]), ['好', '没有启动：执行「删库」。原因：这件事不是主人或副 owner 交代的，需要主人或副 owner 说一声我才做。']);
   const b = setup(['<reply>查一下</reply><lookup>查</lookup>', '<reply>查到了，我去改配置</reply><run>改配置</run>']);
   await b.router.enqueue('c1', '[用户消息]\n看看为什么挂了，修好', { msgId: 'u1', senderId: 'owner', owner: true });
   await b.finish('Q1');
@@ -429,7 +431,7 @@ test('run 只认 owner / 副 owner 交代的事：提问人丢弃；owner 交代
   await c.router.enqueue('c1', '[提问人 小王说]\n看看', { msgId: 'u1', senderId: 'g1', guest: true });
   await c.finish('Q1');
   assert.equal(c.started.length, 1);
-  assert.match(c.sent.at(-1).text, /需要主人或副 owner 说一声我才做/);
+  assert.match(c.sent.at(-1).text, /没有启动：执行「改配置」/);
 });
 
 test('重启：被打断的 run 不重做，告诉 router 可能只做了一半', async () => {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { topLevel as topLevelTags, parseRouterOutput, chunkText, slugify } from '../src/parse.mjs';
+import { parseTags, parseRouterOutput, replyStreamer, chunkText, slugify } from '../src/parse.mjs';
 
 test('plain text is a reply', () => {
   const { merges, replies, ...rest } = parseRouterOutput('你好');
@@ -89,15 +89,95 @@ test('写给子代理的指令里出现的标签字样不算 router 的意图', 
   assert.deepEqual([r.merges, r.cancels, r.decisions], [[], [], []]);
   assert.match(r.tasks[0].prompt, /<merge task="y" push="true"\/>/); // 指令原文保留
   assert.match(r.lookups[0].prompt, /<allow req="r1"\/>/);
-  assert.doesNotMatch(topLevelTags('<task slug="x">a <disband/> b</task><reply>c</reply>'), /disband/);
+  assert.deepEqual(parseTags('<task slug="x">a <disband/> b</task><reply>c</reply>').items.map((t) => t.name), ['task', 'reply']);
 });
 
-test('<check> 是决策核对单：不当回复，里面的标签字样不算，流式时也不提前发', async () => {
-  const { replyStreamer } = await import('../src/parse.mjs');
+test('<check> 是决策核对单：不当回复，里面的标签字样不算，流式时也不提前发', () => {
   const out = '<check>他已经说过要删。<reply>不是回复</reply> 直接重派。</check><reply>换成新开任务去删</reply>';
   const r = parseRouterOutput(out);
   assert.deepEqual(r.replies, ['换成新开任务去删']);
   assert.equal(parseRouterOutput('<check>想一下</check>你好').reply, '你好');
   const s = replyStreamer();
   assert.deepEqual(s.push(out), ['换成新开任务去删']);
+});
+
+// ---------- 正文里引用的标签 ----------
+const one = (body) => parseRouterOutput(`<reply>派了</reply>\n<task slug="a" mode="write" title="甲">${body}</task>`);
+
+test('指令里引用的标签：正文完整，一个都不执行', () => {
+  const bodies = {
+    成对引用: '现在遇到 <task slug="x" title="y">做 x</task> 会截断，改掉它',
+    同名嵌套: '外 <task slug="x">中 <task slug="y">内</task> 中</task> 外',
+    换行写的示例: '比如输出：\n<task slug="x" title="y">\n做 x\n</task>\n<merge task="x" push="true"/>\n这样就会出错',
+    反引号里的结束标签: '遇到 `</task>` 就截断，后面的 `<merge task="x"/>` 会被执行',
+    代码块: '示例：\n```xml\n<task slug="x">半截\n</task>\n<close task="x"/>\n</task>\n```\n修好它',
+    代码块里单独的结束标签: '示例：\n```\n解析到 </task> 为止\n```\n修好它',
+    单独的开始标签: '用 <task resume="x" title="y"> 接着做，<task> 不写 cwd',
+    成对和单独的混着: '它输出了 <reply> 和 <task resume="x" title="y">…</task>。后来又输出 <task resume="x" …>，查 <task> 能不能派',
+    别的带正文的标签: '<run>rm</run> <lookup>查</lookup> <reply>好</reply> <handoff project="/a">x</handoff> <dm>私聊</dm> <deny req="r1">不</deny> <waiting task="x">等</waiting> <remember scope="global">记</remember> <check>想</check> <note>误报</note>',
+    没有正文的标签: '<allow req="r1"/> <close task="x" force="true"/> <cancel id="x"/> <bind cwd="/x"/> <unbind/> <disband/> <deputy action="add" name="x"/> <watch every="5"/> <image path="/x.png"/> <file path="/x"/> <forget id="1"/>',
+  };
+  for (const [name, body] of Object.entries(bodies)) {
+    const r = one(body);
+    assert.deepEqual(r.tasks.map((t) => [t.slug, t.prompt]), [['a', body]], name);
+    assert.deepEqual(r.replies, ['派了'], name);
+    assert.deepEqual([r.lookups, r.runs, r.merges, r.cancels, r.decisions, r.waits, r.closes, r.bind, r.unclear], [[], [], [], [], [], [], [], undefined, undefined], name);
+    assert.deepEqual(parseTags(`<task slug="a">${body}</task>`).items.map((t) => t.name), ['task'], name);
+  }
+});
+
+test('查询、执行、回复这些带正文的标签，引用同样不执行', () => {
+  const quoted = '说明 <merge task="x"/> 和 `</NAME>`，还有 <NAME>示例</NAME> 的用法';
+  for (const name of ['lookup', 'run', 'reply', 'waiting', 'deny', 'handoff', 'dm', 'remember']) {
+    const body = quoted.replaceAll('NAME', name);
+    const { items, unclear } = parseTags(`<${name} task="t" req="r1">${body}</${name}>\n<close task="t"/>`);
+    assert.deepEqual(items.map((t) => [t.name, t.body]), [[name, body], ['close', '']], name);
+    assert.equal(unclear, undefined, name);
+  }
+  // 只有一句话、没有用标签：在反引号里提到的标签不执行，原样当回复
+  const r = parseRouterOutput('合并用 `<merge task="x"/>` 就行');
+  assert.deepEqual([r.reply, r.merges], ['合并用 `<merge task="x"/>` 就行', []]);
+});
+
+test('边界拿不准：打头那条和后面的标签都不执行，并说明是哪一段；前面的照常', () => {
+  const after = '\n<merge task="b" push="true"/>\n<close task="b"/>';
+  const cases = {
+    单独一个结束标签: '<task slug="a" title="甲">解析器遇到 </task> 就截断，修好它</task>',
+    结束标签后面引用了别的标签: '<task slug="a" title="甲">遇到 </task> 后 <merge task="x"/> 会被执行</task>',
+    先结束后开始: '<task slug="a" title="甲">以 </task> 结尾，以 <task slug="x"> 开头</task>',
+    单独的结束标签在行末: '<task slug="a" title="甲">结尾是 </task>\n第二段说明</task>',
+    没写结束标签: '<task slug="a" title="甲">指令没写完',
+  };
+  for (const [name, out] of Object.entries(cases)) {
+    const r = parseRouterOutput(`<reply>派了</reply>\n<lookup>先查</lookup>\n${out}${after}`);
+    assert.deepEqual([r.replies, r.lookups.length], [['派了'], 1], name);
+    assert.deepEqual([r.tasks, r.merges, r.closes], [[], [], []], name);
+    assert.deepEqual([r.unclear.name, r.unclear.title], ['task', '甲'], name);
+    assert.ok(r.unclear.names.includes('merge') && r.unclear.names.includes('close'), name);
+    assert.match(r.unclear.text, /^<task slug="a"/, name);
+  }
+  // 回复里单独引用了结束标签：前半截已经发出去了，后面的不执行
+  const r = parseRouterOutput('<reply>写到 </reply> 为止，<merge task="x"/> 会执行</reply>');
+  assert.deepEqual([r.replies, r.merges, r.unclear.names], [['写到'], [], ['merge']]);
+});
+
+test('一轮多个标签照常：紧挨着、换行、夹着说明、整段包在代码块里都一样', () => {
+  const tags = ['<reply>好</reply>', '<task slug="a" title="甲">做 `a`</task>', '<task slug="b" title="乙">```\ncode\n```\n做 b</task>', '<lookup>查</lookup>', '<run>跑</run>', '<merge task="m"/>', '<close task="c"/>', '<waiting task="w">等什么</waiting>', '<cancel id="d"/>'];
+  for (const out of [tags.join(''), tags.join('\n'), tags.join('\n\n说明一下\n\n'), `\`\`\`xml\n${tags.join('\n')}\n\`\`\``]) {
+    const r = parseRouterOutput(out);
+    assert.deepEqual([r.replies, r.tasks.map((t) => t.slug), r.lookups.length, r.runs.length, r.merges.length, r.closes.length, r.waits.length, r.cancels, r.unclear], [['好'], ['a', 'b'], 1, 1, 1, 1, 1, ['d'], undefined], out);
+  }
+});
+
+test('流式：回复写完的那个字就发出；引用不提前断开；和整段解析的结果一致', () => {
+  const when = (src) => { const s = replyStreamer(); const got = []; [...src].forEach((ch, i) => { for (const r of s.push(ch)) got.push([r, i + 1]); }); return got; };
+  const first = '<reply>先看 `a.mjs`：\n```\ncode\n```\n好了</reply>';
+  const src = `${first}<task slug="a">引用 <reply>不是回复</reply> 和 <task>x</task></task><reply>第二条</reply>\n<merge task="a"/>`;
+  assert.deepEqual(when(src), [['先看 `a.mjs`：\n```\ncode\n```\n好了', first.length], ['第二条', src.indexOf('\n<merge')]]);
+  const quoted = '<reply>格式是 <reply>正文</reply> 这样，别写成 `</reply>`</reply>';
+  assert.deepEqual(when(quoted), [['格式是 <reply>正文</reply> 这样，别写成 `</reply>`', quoted.length]]);
+  // 反引号没配对：看到换行就知道它不是代码，不用等到整轮结束
+  const odd = '<reply>按 ` 键</reply>\n<task slug="a">很长的指令</task>';
+  assert.deepEqual(when(odd), [['按 ` 键', '<reply>按 ` 键</reply>\n'.length]]);
+  for (const s of [src, quoted, odd]) assert.deepEqual(when(s).map(([r]) => r), parseRouterOutput(s).replies);
 });

@@ -30,49 +30,246 @@ export function slugify(v) {
   return String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32).replace(/-+$/, '');
 }
 
-/**
- * 只留顶层的标签：<task>、<lookup>、<handoff> 的正文是写给别人的指令，里面出现的标签字样不是 router 的意图，抹掉。
- * （标签本身和属性保留。）
- */
-/** 去掉 <check>…</check>：那是 router 找用户做决定前填的决策核对单，只进日志不发给用户，里面出现的标签字样也不算数。 */
-export function stripCheck(text) {
-  return String(text || '').replace(/<check\b[^>]*>[\s\S]*?<\/check>/g, '');
-}
+// ---- 认标签 ----
+// 只有顶层的标签是 router 的意图；正文里出现的标签字样（引用、示例）都只是文字，随正文原样交出去。
 
-export function topLevel(text) {
-  return String(text || '').replace(/<(task|lookup|run|handoff)\b([^>]*)>[\s\S]*?<\/\1>/g, '<$1$2></$1>');
-}
+/** 正文是写给别人的指令。边界拿不准时连它自己也不执行，免得只交出去半截。 */
+const ORDER = new Set(['task', 'lookup', 'run', 'handoff']);
+/** 带正文的标签：正文到配对的结束标签为止。 */
+const BODY = new Set([...ORDER, 'check', 'note', 'reply', 'dm', 'deny', 'waiting', 'remember']);
+/** 没有正文的标签。 */
+const VOID = new Set(['cancel', 'allow', 'merge', 'close', 'bind', 'unbind', 'silent', 'image', 'file', 'deputy', 'rescope', 'forget', 'watch', 'unwatch', 'disband']);
+/** 只是说话、不会让系统做事的标签。 */
+const SAYS = new Set(['reply', 'check', 'note', 'silent']);
+const known = (name) => BODY.has(name) || VOID.has(name);
+/** 一段文字里出现过的标签名（只看开始标签，去重）。 */
+const namesIn = (text) => [...new Set([...text.matchAll(/<([a-z]+)(?=[\s/>])[^>]*>/g)].map((m) => m[1]).filter(known))];
 
-/** 只取独立的误报说明。混用其他标签时忽略说明，但保留任务指令或回复中引用的 <note> 原文。 */
-export function splitNote(text) {
-  if (!/<note\b/.test(text)) return { raw: text };
-  let note;
-  const raw = text.replace(/<(reply|task|lookup|run|handoff|note)\b[^>]*>([\s\S]*?)<\/\1>/g, (tag, name, body) => {
-    if (name !== 'note') return tag;
-    if (tag === text.trim()) note = body.trim();
-    return '<silent/>'; // 防止将说明或周边的文字当普通回复发出去
-  });
-  return { raw, note };
-}
-
-export function parseRouterOutput(text) {
-  const { raw: full } = splitNote(stripCheck(text));
-  // 任务 / 查询的指令从原文取；其余标签只认顶层的
-  const src = topLevel(full);
-  const replies = [];
-  const tasks = [];
-  const cancels = [];
-  let sawTag = false;
-
-  for (const m of src.matchAll(/<reply>([\s\S]*?)<\/reply>/g)) {
-    sawTag = true;
-    const t = m[1].trim();
-    if (t) replies.push(t);
+/** 代码块里出现「结束标签紧跟着另一个标签」：多半是代码块忘了收尾、把后面真正的标签圈了进来，不能当代码。 */
+function crosses(region, name) {
+  let depth = 0;
+  for (const m of region.matchAll(new RegExp(`<(/?)${name}(?=[\\s/>])([^>]*)>`, 'g'))) {
+    if (!m[1]) { if (!m[2].endsWith('/')) depth++; continue; }
+    if (depth) { depth--; continue; }
+    const next = /^\s*<([a-z]+)(?=[\s/>])/.exec(region.slice(m.index + m[0].length));
+    if (next && known(next[1])) return true;
   }
-  for (const m of full.matchAll(/<task\b([^>]*)>([\s\S]*?)<\/task>/g)) {
-    sawTag = true;
-    const a = attrs(m[1]);
-    const prompt = m[2].trim();
+  return false;
+}
+
+/**
+ * i 处是一串反引号：返回这段代码结束后的位置；不是成对的返回 0；还没写完、看不出来返回 -1（final = 已经写完了）。
+ * 行内代码要在同一行内收尾；代码块是从行首开始的三个以上反引号。from 是正文开头，name 是正文所在的标签。
+ */
+function codeEnd(buf, i, from, name, final) {
+  let start = i;
+  while (buf[start] === '`') start++;
+  const n = start - i;
+  const unsure = final ? 0 : -1;
+  if (start === buf.length) return unsure;
+  const nl = buf.indexOf('\n', start);
+  for (const m of buf.slice(start, nl < 0 ? buf.length : nl).matchAll(/`+/g)) {
+    if (m[0].length !== n) continue;
+    const end = start + m.index + n;
+    return end === buf.length ? (final ? end : -1) : end;
+  }
+  if (nl < 0) return unsure;
+  if (n < 3 || buf.slice(Math.max(from, buf.lastIndexOf('\n', i - 1) + 1), i).trim()) return 0;
+  const re = new RegExp(`\\n[ \\t]*\`{${n},}(?![\`\\w])`, 'g');
+  re.lastIndex = nl;
+  const m = re.exec(buf);
+  if (crosses(buf.slice(start, m ? m.index : buf.length), name)) return 0;
+  if (!m) return unsure;
+  const end = m.index + m[0].length;
+  return end === buf.length && !final ? -1 : end;
+}
+
+/** at 前面的同一行里有话：像是一句话里在提这个标签（紧跟在另一个标签后面的不算）。 */
+function saidBefore(buf, from, at) {
+  const line = buf.slice(Math.max(from, buf.lastIndexOf('\n', at - 1) + 1), at).trim();
+  const tag = /<\/?([a-z]+)(?=[\s/>])[^>]*>$/.exec(line);
+  return Boolean(line) && !(tag && known(tag[1]));
+}
+/** end 后面的同一行里有话（紧跟着另一个标签、代码块收尾的不算）。 */
+function saidAfter(buf, end) {
+  const nl = buf.indexOf('\n', end);
+  const line = buf.slice(end, nl < 0 ? buf.length : nl).trim();
+  const tag = /^<\/?([a-z]+)(?=[\s/>])/.exec(line);
+  return Boolean(line) && !line.startsWith('```') && !(tag && known(tag[1]));
+}
+
+/**
+ * 找 <name> 正文的结尾：同名标签按层数配对，反引号和代码块里的不算。
+ * 返回 { at, end }（结束标签的起止）；还没写完返回 null；写完了也配不上、又看不出来时返回 { closers }（见过的结束标签）。
+ */
+function bodyEnd(buf, from, name, final, partial) {
+  if (!final && buf.indexOf(`</${name}`, from) < 0) return null;
+  const re = new RegExp(`\`+|<(/?)${name}(?=[\\s/>])([^>]*)>`, 'g');
+  re.lastIndex = from;
+  let depth = 1;
+  const marks = []; // 正文里的同名标签
+  for (let m; (m = re.exec(buf)); ) {
+    if (m[0][0] === '`') {
+      const end = codeEnd(buf, m.index, from, name, final);
+      if (end < 0) return null;
+      if (end) re.lastIndex = end;
+      continue;
+    }
+    if (!m[1] && m[2].endsWith('/')) continue;
+    marks.push({ open: !m[1], at: m.index, end: m.index + m[0].length });
+    depth += m[1] ? -1 : 1;
+    if (!depth) return marks.at(-1);
+  }
+  if (!final) return null;
+  const closers = marks.filter((k) => !k.open);
+  return (!partial && guessEnd(buf, from, marks, closers)) || { closers };
+}
+
+/**
+ * 层数配不上：正文里单独提到过开始标签。按位置认——夹在一句话中间的是引用，真正的结尾后面不会接着同一行的话。
+ * 认错时后面会多出标签或夹着话，由 Scanner 发现（见 doubt）；这里看不出来就返回 null。
+ */
+function guessEnd(buf, from, marks, closers) {
+  if (closers.length === 1) return saidAfter(buf, closers[0].end) ? null : closers[0];
+  let depth = 1;
+  for (let i = 0; i < marks.length; i++) {
+    const k = marks[i];
+    if (!k.open) {
+      if (--depth) continue;
+      return saidAfter(buf, k.end) ? null : k;
+    }
+    if (!saidBefore(buf, from, k.at)) { depth++; continue; }
+    // 一句话里成对的引用：连同它的结束标签一起跳过；单独的开始标签不算
+    const pair = marks[i + 1];
+    if (pair && !pair.open && !buf.slice(k.end, pair.at).includes('\n') && saidAfter(buf, pair.end)) i++;
+  }
+  return null;
+}
+
+/**
+ * 从头往后认顶层的标签。流式和整段解析用同一份：流式时只在「后面再来什么都不会改变结论」时才往前走，所以两边认出来的一致。
+ * items[cut] 起边界拿不准（比如指令正文里单独引用了一个结束标签），不执行。
+ */
+class Scanner {
+  constructor({ partial = false } = {}) {
+    Object.assign(this, { buf: '', pos: 0, items: [], cut: Infinity, partial });
+  }
+
+  /** 能认多少认多少，返回这次新认出来的。final = 输出已经写完。 */
+  advance(final) {
+    const n = this.items.length;
+    while (this.next(final));
+    return this.items.slice(n);
+  }
+
+  /** 第 k 个标签的边界拿不准：从它起都不执行。回复已经发给用户了，只算它后面的。 */
+  doubt(k) { this.cut = Math.min(this.cut, this.items[k].name === 'reply' ? k + 1 : k); }
+
+  /** 上一个带正文的标签和 at 处的标签之间夹着同一行的文字：像是一句话里在引用标签，上一个可能没有真的结束。 */
+  checkGap(at) {
+    const last = this.items.at(-1);
+    if (!last?.closed || last.name === 'check' || last.name === 'note') return;
+    const lines = this.buf.slice(last.end, at).split('\n');
+    const inline = ORDER.has(last.name) ? lines[0].trim() || lines.at(-1).trim() : lines.length === 1 && lines[0].trim();
+    if (inline) this.doubt(this.items.length - 1);
+  }
+
+  next(final) {
+    const { buf, items } = this;
+    const re = /`+|<(\/?)([a-z]+)(?=[\s/>])([^>]*)>/g;
+    re.lastIndex = this.pos;
+    const m = re.exec(buf);
+    if (!m) return false;
+    const i = m.index;
+    const end = i + m[0].length;
+    if (m[0][0] === '`') {
+      // 顶层的行内代码里是在说这个标签，不是用它；代码块不算（有时整段输出都被包在代码块里）
+      const e = m[0].length < 3 ? codeEnd(buf, i, 0, '', final) : end === buf.length && !final ? -1 : 0;
+      if (e < 0) return false;
+      this.pos = e || end;
+      return true;
+    }
+    const [, closing, name, rest] = m;
+    // <file> 要带 path 才算：命令用法里常写「cat <file>」这种占位，不能因此把整段回复吞掉
+    if (!known(name) || (!closing && name === 'file' && !/\bpath\s*=\s*"[^"]+"/.test(rest))) { this.pos = i + 1; return true; }
+    if (closing) {
+      this.pos = end;
+      const k = items.findLastIndex((x) => x.name === name && x.closed);
+      // 多出来的结束标签：前面那个同名标签的正文里引用过它，结尾认早了。回复后面紧跟着重复写一个的不算
+      if (k >= 0 && !(name === 'reply' && k === items.length - 1 && !buf.slice(items[k].end, i).trim())) this.doubt(k);
+      return true;
+    }
+    const item = { name, attrText: rest.replace(/\/$/, ''), body: '', start: i, end };
+    if (BODY.has(name) && !rest.endsWith('/')) {
+      const b = bodyEnd(buf, end, name, final, this.partial);
+      if (!b) return false;
+      if (b.closers) return this.unclosed(item, b.closers);
+      Object.assign(item, { body: buf.slice(end, b.at), end: b.end, closed: true });
+    }
+    this.checkGap(i);
+    item.attrs = attrs(item.attrText);
+    items.push(item);
+    this.pos = item.end;
+    return true;
+  }
+
+  /** 写完了还没找到结尾（没写结束标签、输出断在半路，或配不上）。 */
+  unclosed(item, closers) {
+    const { buf, items } = this;
+    const { name, end } = item;
+    const before = buf.slice(items.at(-1)?.end ?? 0, item.start).split('\n').at(-1).trim();
+    // 核对单只进日志；普通文字里提到一个标签名：当文字
+    if (name === 'check' || name === 'note' || (!closers.length && (before || (!items.length && !this.partial && name !== 'reply' && !item.attrText.trim())))) {
+      this.pos = end;
+      return true;
+    }
+    this.checkGap(item.start);
+    item.attrs = attrs(item.attrText);
+    items.push(item);
+    this.pos = buf.length;
+    if (name !== 'reply' || this.partial) {
+      item.body = buf.slice(end);
+      this.cut = Math.min(this.cut, items.length - 1);
+      return true;
+    }
+    // 回复照样发：到第一个结束标签，或后面第一个另起一行的标签为止。它后面还有东西的话都不执行
+    const next = [...buf.slice(end).matchAll(/\n[ \t]*<([a-z]+)(?=[\s/>])/g)].find((m) => known(m[1]));
+    const stop = closers[0]?.at ?? (next ? end + next.index : buf.length);
+    Object.assign(item, { body: buf.slice(end, stop), end: closers[0]?.end ?? stop });
+    if (closers.length || namesIn(buf.slice(end)).length) this.doubt(items.length - 1);
+    return true;
+  }
+}
+
+/**
+ * 整段解析出顶层的标签：{ items: [{ name, attrs, body, … }], unclear? }。partial = 输出断在半路（router 中途出错）。
+ * unclear：边界拿不准、没有执行的那一段 { names: 里面出现的标签名, name, title: 打头那件事, text: 原文 }；没有这种情况就不带。
+ */
+export function parseTags(text, { partial = false } = {}) {
+  const s = new Scanner({ partial });
+  s.buf = String(text || '');
+  s.advance(true);
+  const last = s.items.at(-1);
+  // 断在半路：最后这条指令的结束标签后面还接着话，多半也是引用
+  if (partial && last?.closed && ORDER.has(last.name) && s.buf.slice(last.end).split('\n')[0].trim()) s.doubt(s.items.length - 1);
+  if (s.cut === Infinity) return { items: s.items };
+  const first = s.items[s.cut];
+  const rest = s.buf.slice(first ? first.start : s.items[s.cut - 1].end);
+  const names = namesIn(rest);
+  // 打头的那件事：从拿不准的地方起第一个会让系统做事的标签
+  const head = names.find((n) => ORDER.has(n)) || names.find((n) => !SAYS.has(n)) || '';
+  const tag = head ? new RegExp(`<${head}(?=[\\s/>])([^>]*)>([^<]*)`).exec(rest) : null;
+  const a = attrs(tag?.[1] || '');
+  const title = a.title || a.task || a.id || a.req || String(tag?.[2] || '').replace(/\s+/g, ' ').trim().slice(0, 30);
+  return { items: s.items.slice(0, s.cut), unclear: { names: names.filter((n) => !SAYS.has(n)), name: head, title, text: rest.trim() } };
+}
+export function parseRouterOutput(text, opts) {
+  const { items, unclear } = parseTags(text, opts);
+  const of = (name) => items.filter((t) => t.name === name);
+  const replies = of('reply').map((t) => t.body.trim()).filter(Boolean);
+  const tasks = [];
+  for (const { attrs: a, body } of of('task')) {
+    const prompt = body.trim();
     if (!prompt) continue;
     const task = {
       prompt,
@@ -91,106 +288,53 @@ export function parseRouterOutput(text) {
     }
     tasks.push(task);
   }
-  const lookups = []; // 后台只读查询，一轮可以有多个
-  for (const m of full.matchAll(/<lookup\b([^>]*)>([\s\S]*?)<\/lookup>/g)) {
-    sawTag = true;
-    const prompt = m[2].trim();
-    if (prompt) lookups.push({ prompt, cwd: attrs(m[1]).cwd || '' });
-  }
-  const runs = []; // 后台动手小兵（完整权限），一轮可以有多个；resume = 接着之前某次执行的会话做
-  for (const m of full.matchAll(/<run\b([^>]*)>([\s\S]*?)<\/run>/g)) {
-    sawTag = true;
-    const prompt = m[2].trim();
-    const a = attrs(m[1]);
-    if (!prompt) continue;
-    const run = { prompt, cwd: a.cwd || '', resume: a.resume || '' };
+  // 后台只读查询，一轮可以有多个
+  const lookups = of('lookup').filter((t) => t.body.trim()).map((t) => ({ prompt: t.body.trim(), cwd: t.attrs.cwd || '' }));
+  // 后台动手小兵（完整权限），一轮可以有多个；resume = 接着之前某次执行的会话做
+  const runs = of('run').filter((t) => t.body.trim()).map(({ attrs: a, body }) => {
     const model = a.model === undefined ? '' : cleanModel(a.model);
-    if (model) run.model = model;
-    runs.push(run);
-  }
-  for (const m of src.matchAll(/<cancel\b([^>]*?)\/?>(?:\s*<\/cancel>)?/g)) {
-    sawTag = true;
-    const id = attrs(m[1]).id;
-    if (id) cancels.push(id);
-  }
-
-  const merges = []; // 由系统脚本合并任务分支
-  for (const m of src.matchAll(/<merge\b([^>]*?)\/?>(?:\s*<\/merge>)?/g)) {
-    sawTag = true;
-    const a = attrs(m[1]);
-    if (a.task) merges.push({ task: a.task, push: a.push === 'true' || a.push === '1' });
-  }
-
-  const decisions = [];
-  for (const m of src.matchAll(/<allow\b([^>]*?)\/?>(?:\s*<\/allow>)?/g)) {
-    sawTag = true;
-    const a = attrs(m[1]);
-    if (a.req) decisions.push({ req: a.req, allow: true, message: '', notify: a.notify || '' });
-  }
-  for (const m of src.matchAll(/<deny\b([^>]*?)(?:\/>|>([\s\S]*?)<\/deny>)/g)) {
-    sawTag = true;
-    const req = attrs(m[1]).req;
-    if (req) decisions.push({ req, allow: false, message: (m[2] || '').trim() });
-  }
-
+    return { prompt: body.trim(), cwd: a.cwd || '', resume: a.resume || '', ...(model ? { model } : {}) };
+  });
+  const cancels = of('cancel').map((t) => t.attrs.id).filter(Boolean);
+  // 由系统脚本合并任务分支
+  const merges = of('merge').filter((t) => t.attrs.task).map(({ attrs: a }) => ({ task: a.task, push: a.push === 'true' || a.push === '1' }));
+  const decisions = [
+    ...of('allow').filter((t) => t.attrs.req).map(({ attrs: a }) => ({ req: a.req, allow: true, message: '', notify: a.notify || '' })),
+    ...of('deny').filter((t) => t.attrs.req).map((t) => ({ req: t.attrs.req, allow: false, message: t.body.trim() })),
+  ];
   let bind; // undefined = 不变；'' = 解绑；其他 = 绑定到这个目录
-  for (const m of src.matchAll(/<bind\b([^>]*?)\/?>/g)) {
-    sawTag = true;
-    const cwd = attrs(m[1]).cwd;
-    if (cwd) bind = cwd;
-  }
-  if (/<unbind\s*\/?>/.test(src)) { sawTag = true; bind = ''; }
-  // 这些标签由 router.mjs 直接从原文里处理；这里只要认得它们，免得只有它们时把原文当回复发出去
-  // <file> 要带 path 才算：命令用法里常写「cat <file>」这种占位，不能因此把整段回复吞掉
-  if (/<(image|deputy|remember|forget|rescope|handoff|dm|watch)\b[^>]*>|<file\b[^>]*\bpath\s*=\s*"[^"]+"[^>]*>|<disband\s*\/?>|<unwatch\b[^>]*>/.test(src)) sawTag = true;
+  for (const t of of('bind')) if (t.attrs.cwd) bind = t.attrs.cwd;
+  if (of('unbind').length) bind = '';
+  // 任务结束后还有事等用户决定；内容留空 = 这件事已有答复（由 router.mjs 判断算不算数）
+  const waits = of('waiting').filter((t) => t.attrs.task).map((t) => ({ task: t.attrs.task, what: t.body.trim().slice(0, 120) }));
+  // 用户同意后关闭任务；force = 有未了结的事也关
+  const closes = of('close').map(({ attrs: a }) => ({ task: a.task || a.id, force: a.force === 'true' })).filter((c) => c.task);
 
-  const waits = []; // 任务结束后还有事等用户决定；内容留空 = 这件事已有答复（由 router.mjs 判断算不算数）
-  for (const m of src.matchAll(/<waiting\b([^>]*)>([\s\S]*?)<\/waiting>/g)) {
-    sawTag = true;
-    const task = attrs(m[1]).task;
-    if (task) waits.push({ task, what: m[2].trim().slice(0, 120) });
-  }
-  const closes = []; // 用户同意后关闭任务；force = 有未了结的事也关
-  for (const m of src.matchAll(/<close\b([^>]*?)\/?>(?:\s*<\/close>)?/g)) {
-    sawTag = true;
-    const a = attrs(m[1]);
-    const task = a.task || a.id;
-    if (task) closes.push({ task, force: a.force === 'true' });
-  }
-  if (/<silent\s*\/?>/.test(src)) sawTag = true; // 明确表示这一轮不需要说话
-
-  if (!sawTag && src.trim()) replies.push(src.trim());
-  return { reply: replies.join('\n\n'), replies, tasks, lookups, runs, merges, cancels, decisions, bind, waits, closes };
+  // 去掉核对单之后的原文：那是 router 找用户做决定前填的，只进日志不发给用户
+  const said = items.filter((t) => t.name !== 'check');
+  const bare = of('check').reduceRight((s, t) => s.slice(0, t.start) + s.slice(t.end), String(text || '')).trim();
+  // 没有任何标签：整段文字当作回复
+  if (!said.length && !unclear && bare) replies.push(bare);
+  const out = { reply: replies.join('\n\n'), replies, tasks, lookups, runs, merges, cancels, decisions, bind, waits, closes };
+  // 误报说明只在单独输出时才算；混着别的标签或文字时忽略，也不当普通回复发出去
+  if (said.length === 1 && said[0].name === 'note' && !unclear && bare === String(text).slice(said[0].start, said[0].end)) out.note = said[0].body.trim();
+  if (unclear) out.unclear = unclear;
+  return out;
 }
 
 /**
  * 流式解析：router 的输出一边生成一边喂进来，返回刚写完的顶层 <reply>…</reply>（去掉首尾空白，空的不算）。
- * 只认顶层的：<task>、<lookup> 这类带正文的标签里面出现的 <reply> 字样是给子代理的指令，不是回复。
+ * 正文里引用的 <reply> 字样不算；前面有指令的边界拿不准时，后面的也不提前发。
  */
 export function replyStreamer() {
-  const BLOCK = /^<(check|note|reply|task|lookup|run|deny|waiting|remember|handoff)\b[^>]*>/;
-  let buf = '';
-  let pos = 0; // 这之前的内容已经处理完
+  const s = new Scanner();
   return {
     push(delta) {
-      buf += delta;
-      const out = [];
-      for (;;) {
-        const i = buf.indexOf('<', pos);
-        if (i < 0) { pos = buf.length; break; }
-        const gt = buf.indexOf('>', i);
-        if (gt < 0) { pos = i; break; } // 标签还没写完
-        const m = buf.slice(i, gt + 1).match(BLOCK);
-        if (!m || m[0].endsWith('/>')) { pos = m ? gt + 1 : i + 1; continue; }
-        const close = `</${m[1]}>`;
-        const end = buf.indexOf(close, gt + 1);
-        if (end < 0) { pos = i; break; } // 正文还没写完
-        if (m[1] === 'reply') { const t = buf.slice(gt + 1, end).trim(); if (t) out.push(t); }
-        pos = end + close.length;
-      }
-      return out;
+      s.buf += delta;
+      const from = s.items.length;
+      return s.advance(false).filter((t, i) => t.name === 'reply' && from + i < s.cut).map((t) => t.body.trim()).filter(Boolean);
     },
-    get text() { return buf; },
+    get text() { return s.buf; },
   };
 }
 

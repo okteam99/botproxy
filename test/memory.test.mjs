@@ -181,3 +181,9 @@ test('task、worktree、lookup 和 run 都使用实际项目，保留全局和�
     assert.doesNotMatch(current.input, /绑定规则/);
   }
 });
+
+test('指令和规则正文里引用的记忆标签不算数，规则原文完整记下', () => {
+  const state = { data: {}, save() {} };
+  applyMemory(state, '<task slug="a">加上 <remember scope="global">示例</remember> 和 <forget id="1"/></task><remember scope="global">指令里写 `</remember>` 要放进反引号</remember>', {});
+  assert.deepEqual(state.data.rules.map((r) => r.text), ['指令里写 `</remember>` 要放进反引号']);
+});
