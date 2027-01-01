@@ -12,6 +12,7 @@ fs.mkdirSync(bin);
 const argLog = path.join(tmp, 'args.log');
 // 假的引擎，输出格式照真的来：claude 每个事件都带 session_id；codex 新开时第一个事件是 thread.started，续接时（不带 --json）只有正文。
 // 指令里写 HOLD 挂住不结束，LINGER 收到终止信号后拖一会儿才退出，CRASH 异常退出，OTHER 让 claude 最后的结果行换一个会话号，否则正常结束。
+const codexSid = (id) => '01a2d1f9-0bbf-7071-b2e6-' + id.replace(/\D/g, '').padStart(12, '0'); // codex 的会话号是 UUID
 const common = `
 const args = process.argv.slice(2);
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
@@ -43,7 +44,7 @@ ${common}
 function run() {
   log('codex');
   if (!args.includes('--json')) return;
-  out({ type: 'thread.started', thread_id: 'codex-' + process.env.BOTPROXY_TASK_ID });
+  out({ type: 'thread.started', thread_id: (${codexSid})(process.env.BOTPROXY_TASK_ID) });
   out({ type: 'item.completed', item: { type: 'mcp_tool_call', arguments: { thread_id: 'omt_not_a_session' } } });
 }
 function end() { process.stdout.write('{"type":"thread.started","thread_id":"quoted-in-the-answer"}\\n'); }
@@ -167,7 +168,7 @@ test('没有结果行就超时 / 被取消 / 异常退出：会话号在运行�
   const one = async (engine, how) => {
     const r = rig({ limit: how === 'timeout' ? 1200 : 60_000 });
     const t = r.start(engine, how === 'failed' ? 'CRASH' : 'HOLD');
-    const sid = `${engine}-${t.id}`;
+    const sid = engine === 'codex' ? codexSid(t.id) : `claude-${t.id}`;
     if (how !== 'failed') {
       await until(() => r.saved(t.id).sessionId, '会话号落盘');
       assert.deepEqual([t.status, r.saved(t.id).sessionId], ['running', sid]);
@@ -186,7 +187,7 @@ test('bot 重启打断的任务：从状态文件里恢复会话号接着做；�
   await Promise.all(ENGINES.map(async (engine) => {
     const r1 = rig();
     const t = r1.start(engine, 'HOLD');
-    const sid = `${engine}-${t.id}`;
+    const sid = engine === 'codex' ? codexSid(t.id) : `claude-${t.id}`;
     await until(() => r1.saved(t.id).sessionId, '会话号落盘');
     const copy = path.join(tmp, `restart-${engine}.json`);
     fs.copyFileSync(r1.file, copy); // 重启时磁盘上的样子

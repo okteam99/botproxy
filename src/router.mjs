@@ -321,6 +321,9 @@ const unstartedName = (x) => `${KIND_NAMES[x.kind] || x.kind || '回复'}${x.nam
 const unstartedBlock = (list) => (list.length ? `\n\n【没有启动的事】（系统告诉你的，不是用户说的。你之前输出的下面这些没有执行，一点都没做；标着「已告诉 owner」的不用再通知一遍。不要因为看到这一段就重派：owner 说了要做、或这一轮本来就该接着办时才派；分不清标签边界的，把指令里的标签改成只写名字、不写尖括号再派）\n${list.map((x) => `- ${unstartedName(x)}：${x.why}${x.quiet || x.unsent ? '' : '（已告诉 owner）'}`).join('\n')}` : '');
 
 /** 每个飞书会话一个持久的无工具 claude 会话，轮次串行执行。 */
+/** 续接时换了新会话：说明原因的那句话。 */
+const freshNote = (task) => `${task.freshReason}，已换新会话并带上原任务的指令和上次的结果。`;
+
 export class Router {
   constructor(cfg, state, workers, send) {
     this.cfg = cfg;
@@ -344,6 +347,7 @@ export class Router {
     workers.onClosed = (t) => this.pin(t.chatId, t.anchor, false);
     // 排队的任务有了名额自动启动 / 启动失败
     workers.onQueueStart = (t, waitedMs) => this.queueStarted(t, waitedMs);
+    workers.onSessionLost = (t) => this.sessionLost(t);
     workers.onStartFailed = (t, reason, waitedMs) => this.startFailed(t.chatId, [{ id: t.id, title: t.title, reason, waitedMs }], { taskId: t.id, boss: t.boss === true }, t.anchor);
   }
 
@@ -1489,7 +1493,7 @@ export class Router {
       const where = this.whereOf(task);
       const prevAnchor = threadOf(t.resume);
       // 续接时换了新会话（旧会话过大 / 空闲过久）：在开始那条消息里说明原因
-      const fresh = task.freshReason ? `\n${task.freshReason}，已换新会话并带上原任务的指令和上次的结果。` : '';
+      const fresh = task.freshReason ? `\n${freshNote(task)}` : '';
       // 超过并发上限：没有启动而是在排队，有名额时自动启动
       const wait = queued ? `\n⏳ 排队中：${task.queueReason}，前面还有 ${this.workers.queueAhead(task)} 个排队的任务。有名额时自动开始，不要了发 /cancel ${task.id}。` : '';
       if (prevAnchor) {
@@ -1526,9 +1530,15 @@ export class Router {
   /** 排队的任务有了名额、已经启动：在它的话题里说一声（话题还没建好时发在主聊天流）。router 从【任务状态】看得到。 */
   queueStarted(task, waitedMs = 0) {
     const min = Math.max(1, Math.round(waitedMs / 60_000));
-    const fresh = task.freshReason ? `\n${task.freshReason}，已换新会话并带上原任务的指令和上次的结果。` : '';
+    const fresh = task.freshReason ? `\n${freshNote(task)}` : '';
     const text = `▶ ${task.id} 排队约 ${min} 分钟后已开始（${this.whereOf(task)}）${fresh}`;
     return Promise.resolve(this.send(task.chatId, text, task.anchor ? { replyTo: task.anchor } : {})).catch((e) => log(`queue start notice of ${task.id} failed:`, e.message));
+  }
+
+  /** 续接的任务启动后才发现旧会话接不上、已自动换成新会话：在它的话题里说一声。任务还在跑，不用惊动 router。 */
+  sessionLost(task) {
+    const text = `↻ ${task.id} ${freshNote(task)}`;
+    return Promise.resolve(this.send(task.chatId, text, task.anchor ? { replyTo: task.anchor } : {})).catch((e) => log(`session lost notice of ${task.id} failed:`, e.message));
   }
 
   /**

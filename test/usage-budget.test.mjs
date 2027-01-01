@@ -361,7 +361,8 @@ test('codex 新开任务的参数不变；续接时不带 resume 不支持的参
   const out = nc.args[nc.args.indexOf('-o') + 1];
   assert.deepEqual(nc.args, ['exec', '--skip-git-repo-check', '--json', '-o', out, '--sandbox', 'danger-full-access', '-']);
 
-  const old = (id, locked) => ({ id, slug: id, chatId: 'c1', title: '旧', engine: 'codex', mode: locked ? 'read' : 'write', locked, project: r.repo, projectKey: r.repo, cwd: r.repo, status: 'done', sessionId: `sid-${id}`, startedAt: Date.now() - 60_000, endedAt: Date.now() - 30_000, closedAt: Date.now() });
+  const SID = { 'cx-open': '01a2d1f9-0bbf-7071-b2e6-89aa3e7b7cc5', 'cx-lock': '01a2d1f9-37e2-7b20-9ca6-dffbc1559dd7', 'cx-custom': '01a2d1f9-5a10-7c31-8d42-3f9b6c1e7a05' };
+  const old = (id, locked) => ({ id, slug: id, chatId: 'c1', title: '旧', engine: 'codex', mode: locked ? 'read' : 'write', locked, project: r.repo, projectKey: r.repo, cwd: r.repo, status: 'done', sessionId: SID[id], startedAt: Date.now() - 60_000, endedAt: Date.now() - 30_000, closedAt: Date.now() });
   for (const [id, locked, mode] of [['cx-open', false, 'danger-full-access'], ['cx-lock', true, 'read-only']]) {
     r.state.data.tasks[id] = old(id, locked);
     const b = calls().length;
@@ -369,7 +370,7 @@ test('codex 新开任务的参数不变；续接时不带 resume 不支持的参
     await until(() => t.status !== 'running', `续接 ${id} 结束`);
     const rc = calls().slice(b).find((x) => x.codex);
     assert.ok(rc, `${id} 启动了 codex`);
-    assert.deepEqual(rc.args.slice(0, 3), ['exec', 'resume', `sid-${id}`]);
+    assert.deepEqual(rc.args.slice(0, 3), ['exec', 'resume', SID[id]]);
     for (const bad of RESUME_UNSUPPORTED) assert.ok(!rc.args.some((a) => a === bad || a.startsWith(`${bad}=`)), `${id} 续接参数里不该有 ${bad}：${rc.args.join(' ')}`);
     const ci = rc.args.indexOf('-c');
     assert.equal(rc.args[ci + 1], `sandbox_mode="${mode}"`);

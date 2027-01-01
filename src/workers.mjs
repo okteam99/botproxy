@@ -136,6 +136,9 @@ export function chooseModel({ model, mode, prev, fresh, models, argModel = '' })
   return { ...MODEL_DEFAULTS, ...(models || {}) }[mode] || argModel || '';
 }
 
+/** 换新会话的原因：续接时旧会话已经不在了（或坏了）。 */
+const SESSION_LOST = '原会话接不上';
+
 /** 一次调用的上下文大小：输入 + 读缓存 + 写缓存。 */
 function contextOf(u) {
   if (!u) return 0;
@@ -170,6 +173,22 @@ function sessionIdOf(eng, ev) {
   if (eng === 'claude') return ev.session_id || '';
   if (ev.type === 'thread.started') return ev.thread_id || '';
   return ev.msg?.type === 'session_configured' ? ev.msg.session_id || '' : '';
+}
+
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/**
+ * 续接时引擎一启动就退出，原因是不是「会话不存在或接不上」（按 claude 2.1.358、codex-cli 0.177.4 的实际表现，两者退出码都是 1）：
+ * claude 的结果行带 startup_failure_reason = resume_target_not_found（旧版只有报错文字）；会话文件空了、坏了也是这个。
+ * codex 只在标准错误里写 thread/resume failed 和原因：找不到会话文件、会话文件是空的或坏的、会话已归档。
+ * 调用方要先确认这次还没开始干活：干活时执行的命令也可能输出同样的文字。
+ */
+export function resumeRejected(eng, final, stderr) {
+  if (eng === 'claude') {
+    return final?.startup_failure_reason === 'resume_target_not_found'
+      || /No conversation found with session ID|--resume requires a valid session ID/.test([...(final?.errors || []), stderr].join('\n'));
+  }
+  return /^Error: thread\/resume: .*(no rollout found for (thread|conversation) id|failed to read session metadata|session \S+ is archived)/m.test(stderr);
 }
 
 /** 能暂停的倒计时：pause 停表，resume 从剩余时间接着计，到点调用一次 onFire；到点或 clear 之后再 resume 也不会启动。 */
@@ -443,45 +462,51 @@ export class Workers {
     const argModel = stripModelArg(this.cfg.claudeArgs).model;
     const resumeFp = prev && eng === 'claude' ? this.prefixFp(chooseModel({ model, mode: taskMode, prev, fresh: false, models: this.cfg.models, argModel }), taskMode, lock) : '';
     // 上一次没留下会话（刚起来就中断、被重启打断）：不算失败，开新会话带上交接内容接着做
-    const freshReason = prev && !prev.sessionId ? '上一次没有留下可续接的会话' : prev && eng === 'claude' ? this.resumeCheck(prev, Date.now(), resumeFp) : '';
+    // codex 遇到不是 UUID 的会话号不报错，会自己开一个没有上下文的新会话：在这里拦下，由我们开，交接内容才不会丢
+    const badId = Boolean(prev?.sessionId) && eng === 'codex' && !UUID.test(prev.sessionId);
+    const freshReason = prev && !prev.sessionId ? '上一次没有留下可续接的会话' : badId ? SESSION_LOST : prev && eng === 'claude' ? this.resumeCheck(prev, Date.now(), resumeFp) : '';
     if (freshReason && prev.prefixFp && resumeFp && prev.prefixFp !== resumeFp) log(`task ${prev.id} session prefix changed (${prev.prefixFp} -> ${resumeFp}), old session ~${prev.contextTokens || 0} tokens`);
-    if (freshReason) prompt = this.carryOver(prev, { dir, worktree }) + prompt;
-    const newSession = !prev || !!freshReason;
-    let taskModel;
-    if (eng === 'claude') {
-      taskModel = chooseModel({ model, mode: taskMode, prev, fresh: !!freshReason, models: this.cfg.models, argModel });
-    } else if (model) {
-      log(`task model "${model}" ignored: engine ${eng}`);
-    }
-    if (worktree && newSession) {
-      prompt += `\n\n[工作区说明] 你在一个独立的 git worktree 里工作：${worktree.path}，分支 ${worktree.branch}（从主目录 ${worktree.repo} 当时的 HEAD 建出，不含主目录里没提交的改动）。`
-        + '只在这个目录里改动；完成后把改动提交到这个分支。不要自行 push（指令明确要求推送时，按确认规则先请求确认），不要切换分支，不要修改主目录或别的 worktree。';
-    } else if (direct && newSession) {
-      prompt += '\n\n[工作区说明] 你在原目录直接改，改动立刻生效。没有独立分支，也不用提交。不要动和任务无关的文件。';
-    } else if (taskMode === 'read' && newSession) {
-      prompt += lock
-        ? '\n\n[工作区说明] 这是只读任务：可以读文件、执行查询类命令，不要修改任何文件。'
-        : '\n\n[工作区说明] 这是查看 / 排查类的任务，直接在项目目录里跑，没有独立的工作区和分支。你的权限没有被限制（这台机器上能执行的命令都能执行），但目的是查清楚并给出结论：不要改项目里的文件；指令明确要求的操作除外。';
-    }
-    prompt += '\n\n[图片说明] 产出本身是图片（logo、截图、图表）时，在结果里写出每张图片的绝对路径和它是什么，大总管会把图直接发给用户；不用为了看图另起预览。';
-    {
-      // 用户在飞书里，看不到本机地址：要给他看页面、设计稿时发临时公网地址
-      prompt += `\n\n[预览规则] 做出了需要用户亲眼看的东西（网页、设计稿、可交互的原型、生成的 HTML 报告）时，不要给 localhost / 127.0.0.1 这类本机地址，用户打不开。执行 \`node ${BIN} preview <本机端口，或目录，或单个 HTML 文件> [分钟]\` 生成一个临时公网地址，把它输出的地址和有效期写进你的结果里。有效期默认 15 分钟，到时自动关闭；用户明确要更久时才加长（最多 120）。这个地址谁拿到都能打开，所以只预览要给用户看的那个页面或目录，不要把含密钥、凭据、内部数据的目录或服务暴露出去。`;
-    }
-    prompt += askRules(BIN, this.askTimeoutMs);
+    if (eng !== 'claude' && model) log(`task model "${model}" ignored: engine ${eng}`);
     // project 是建 worktree 前的实际目录；续接时也沿用原项目，与群当前绑定无关。
     const ownerRules = this.ownerRules(worktree ? project || worktree.repo : dir, chatId);
-    prompt += ownerRules;
-    if (eng === 'claude') prompt += this.cfg.tokenTips === false ? SPLIT_LEGACY : SPLIT_TIPS;
+    /** 交给子进程的完整指令。newSession：开新会话（续接时前面带上交接内容），否则是接着旧会话说。 */
+    const fullPrompt = (newSession) => {
+      let prompt = (prev && newSession ? this.carryOver(prev, { dir, worktree }) : '') + instruction;
+      if (worktree && newSession) {
+        prompt += `\n\n[工作区说明] 你在一个独立的 git worktree 里工作：${worktree.path}，分支 ${worktree.branch}（从主目录 ${worktree.repo} 当时的 HEAD 建出，不含主目录里没提交的改动）。`
+          + '只在这个目录里改动；完成后把改动提交到这个分支。不要自行 push（指令明确要求推送时，按确认规则先请求确认），不要切换分支，不要修改主目录或别的 worktree。';
+      } else if (direct && newSession) {
+        prompt += '\n\n[工作区说明] 你在原目录直接改，改动立刻生效。没有独立分支，也不用提交。不要动和任务无关的文件。';
+      } else if (taskMode === 'read' && newSession) {
+        prompt += lock
+          ? '\n\n[工作区说明] 这是只读任务：可以读文件、执行查询类命令，不要修改任何文件。'
+          : '\n\n[工作区说明] 这是查看 / 排查类的任务，直接在项目目录里跑，没有独立的工作区和分支。你的权限没有被限制（这台机器上能执行的命令都能执行），但目的是查清楚并给出结论：不要改项目里的文件；指令明确要求的操作除外。';
+      }
+      prompt += '\n\n[图片说明] 产出本身是图片（logo、截图、图表）时，在结果里写出每张图片的绝对路径和它是什么，大总管会把图直接发给用户；不用为了看图另起预览。';
+      {
+        // 用户在飞书里，看不到本机地址：要给他看页面、设计稿时发临时公网地址
+        prompt += `\n\n[预览规则] 做出了需要用户亲眼看的东西（网页、设计稿、可交互的原型、生成的 HTML 报告）时，不要给 localhost / 127.0.0.1 这类本机地址，用户打不开。执行 \`node ${BIN} preview <本机端口，或目录，或单个 HTML 文件> [分钟]\` 生成一个临时公网地址，把它输出的地址和有效期写进你的结果里。有效期默认 15 分钟，到时自动关闭；用户明确要更久时才加长（最多 120）。这个地址谁拿到都能打开，所以只预览要给用户看的那个页面或目录，不要把含密钥、凭据、内部数据的目录或服务暴露出去。`;
+      }
+      prompt += askRules(BIN, this.askTimeoutMs);
+      prompt += ownerRules;
+      if (eng === 'claude') prompt += this.cfg.tokenTips === false ? SPLIT_LEGACY : SPLIT_TIPS;
+      return prompt;
+    };
 
     // 从排队里启动：沿用排队的那条记录（话题、Pin 都已经挂在它上面）
     const task = Object.assign(queued || {}, { id, slug: base, chatId, owner: owner || prev?.owner || '', title, ask, engine: eng, mode: taskMode, locked: lock, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined });
     delete task.pending;
+    /** 记下这次用的模型（claude）和会话前缀的指纹（下次续接时和它比）。 */
+    const noteModel = (fresh) => {
+      if (eng !== 'claude') return;
+      task.model = chooseModel({ model, mode: taskMode, prev, fresh, models: this.cfg.models, argModel });
+      task.prefixFp = this.prefixFp(task.model, taskMode, lock);
+    };
     // 接着旧会话时先记上它的会话号：还没输出就中断了也能再接（codex 续接时的输出里没有会话号，续接后会话号不变）
     if (prev && !freshReason) Object.assign(task, { sessionId: prev.sessionId, contextTokens: prev.contextTokens });
     if (directDir) task.directDir = directDir;
-    if (taskModel !== undefined) task.model = taskModel;
-    if (eng === 'claude') task.prefixFp = this.prefixFp(taskModel, taskMode, lock); // 下次续接时和它比
+    noteModel(!!freshReason);
+    if (badId) this.forgetSession(prev.sessionId);
     if (freshReason) task.freshReason = freshReason;
     this.state.data.tasks[id] = task;
     try { fs.writeFileSync(path.join(paths.tasks, `${id}.prompt.txt`), instruction); } catch (e) { log(`task ${id} prompt not saved: ${e.message}`); }
@@ -493,65 +518,25 @@ export class Workers {
     this.state.save();
 
     const outFile = path.join(paths.tasks, `${id}.out`);
-    let cmd, args;
-    if (eng === 'claude') {
-      cmd = 'claude';
+    /** 启动参数：sid = 接着哪个会话，空 = 开新会话。 */
+    const argsFor = (sid) => {
       // --model 只出现一次：claudeArgs 里原有的拿掉，按上面选出的模型放一个
-      args = ['-p', '--output-format', 'stream-json', '--verbose', ...this.prefixArgs(taskModel, taskMode, lock)];
-      if (prev && !freshReason) args.push('--resume', prev.sessionId);
-    } else {
-      cmd = 'codex';
+      if (eng === 'claude') return ['-p', '--output-format', 'stream-json', '--verbose', ...this.prefixArgs(task.model, taskMode, lock), ...(sid ? ['--resume', sid] : [])];
       const codexArgs = lock ? ['--sandbox', 'read-only'] : openCodexArgs(this.cfg.codexArgs);
-      args = prev && !freshReason
-        ? ['exec', 'resume', prev.sessionId, '--skip-git-repo-check', '-o', outFile, ...resumeCodexArgs(codexArgs), '-']
+      return sid
+        ? ['exec', 'resume', sid, '--skip-git-repo-check', '-o', outFile, ...resumeCodexArgs(codexArgs), '-']
         : ['exec', '--skip-git-repo-check', '--json', '-o', outFile, ...codexArgs, '-'];
-    }
+    };
 
-    let stderr = '';
     const fresh = []; // 上次进度检查之后的新动作
     const processes = processHistory();
     let lastEventAt = Date.now();
-    let final = null; // claude 流式输出里的 result 行
     // 会话号一出现就落盘：之后超时、被取消、异常退出或 bot 重启，都能接上这个会话。后面的事件（含最后的 result 行）不一样时以后面的为准
     const noteSession = (sid) => {
       if (!sid || sid === task.sessionId) return;
       task.sessionId = sid;
       this.state.save();
     };
-    const onLine = (line) => {
-      let ev;
-      try { ev = JSON.parse(line); } catch { return; }
-      if (!ev) return;
-      noteSession(sessionIdOf(eng, ev));
-      if (eng !== 'claude') return;
-      if (ev.type === 'result') { final = ev; return; }
-      if (ev.type === 'user' && Array.isArray(ev.message?.content)) {
-        for (const b of ev.message.content) processes.result(b);
-        return;
-      }
-      if (ev.type !== 'assistant') return;
-      // 主会话最后一次调用的上下文大小（子代理的消息带 parent_tool_use_id，不算）：下次续接时据此决定接不接旧会话。
-      // 随时记着，被打断的任务也有；这次没量到就沿用接上的那个会话的
-      if (!ev.parent_tool_use_id) task.contextTokens = contextOf(ev.message?.usage) || task.contextTokens;
-      for (const b of ev.message?.content || []) {
-        // 子代理中途说的话（它对自己进展的描述）和动作都记下来，供进度汇报用
-        if (b.type === 'text' && b.text?.trim()) { fresh.push(`说：${b.text.trim().replace(/\s+/g, ' ').slice(0, 300)}`); lastEventAt = Date.now(); }
-        if (b.type !== 'tool_use') continue;
-        processes.use(b);
-        const step = stepOf(b);
-        task.steps = [...(task.steps || []), step].slice(-3);
-        task.stepCount = (task.stepCount || 0) + 1;
-        fresh.push(`做：${step}`);
-        if (fresh.length > 40) fresh.splice(0, fresh.length - 40);
-        lastEventAt = Date.now();
-      }
-    };
-    const reader = lineReader(onLine);
-    // codex 续接时不带 --json，输出的是最终消息的正文，不能当事件读
-    const hasEvents = eng === 'claude' || args.includes('--json');
-    const onData = (d) => { if (hasEvents) reader.push(d); };
-    const onErrorData = (d) => { stderr = (stderr + d).slice(-4000); };
-
     const clock = countdown(this.cfg.timeoutMin * 60_000, () => {
       task.timedOut = true;
       this.kill(id);
@@ -583,49 +568,117 @@ export class Workers {
     };
     scheduleCheck();
 
-    let finished = false;
-    const finish = async (code, err) => {
-      if (finished) return;
-      finished = true;
-      stopClock();
-      clearTimeout(progressTimer);
-      this.procs.delete(id);
-      this.dropApprovals(id);
-      task.endedAt = Date.now();
-      let result = '';
-      reader.flush();
-      if (eng === 'claude') {
-        if (final) {
-          result = final.result || '';
-          if (final.is_error) code = code || 1;
-        } else if (!code) code = 1; // 没有 result 行就不算成功
-      } else {
-        try { result = fs.readFileSync(outFile, 'utf8'); } catch { /* 没写出最终消息 */ }
+    /** 起一个进程跑这个任务。sid = 接着哪个会话，空 = 开新会话。 */
+    const attempt = (sid) => {
+      let stderr = '';
+      let final = null; // claude 流式输出里的 result 行
+      let began = false; // 引擎已经起来、开始干活了：之后再失败都不重试，免得重复做过的操作
+      const onLine = (line) => {
+        let ev;
+        try { ev = JSON.parse(line); } catch { return; }
+        if (!ev) return;
+        if (eng === 'claude' && (ev.type === 'assistant' || ev.subtype === 'init')) began = true;
+        // 没起来就报错的结果行里，会话号可能是临时编的、并不存在：不记
+        if (began || !(ev.type === 'result' && ev.is_error)) noteSession(sessionIdOf(eng, ev));
+        if (eng !== 'claude') return;
+        if (ev.type === 'result') { final = ev; return; }
+        if (ev.type === 'user' && Array.isArray(ev.message?.content)) {
+          for (const b of ev.message.content) processes.result(b);
+          return;
+        }
+        if (ev.type !== 'assistant') return;
+        // 主会话最后一次调用的上下文大小（子代理的消息带 parent_tool_use_id，不算）：下次续接时据此决定接不接旧会话。
+        // 随时记着，被打断的任务也有；这次没量到就沿用接上的那个会话的
+        if (!ev.parent_tool_use_id) task.contextTokens = contextOf(ev.message?.usage) || task.contextTokens;
+        for (const b of ev.message?.content || []) {
+          // 子代理中途说的话（它对自己进展的描述）和动作都记下来，供进度汇报用
+          if (b.type === 'text' && b.text?.trim()) { fresh.push(`说：${b.text.trim().replace(/\s+/g, ' ').slice(0, 300)}`); lastEventAt = Date.now(); }
+          if (b.type !== 'tool_use') continue;
+          processes.use(b);
+          const step = stepOf(b);
+          task.steps = [...(task.steps || []), step].slice(-3);
+          task.stepCount = (task.stepCount || 0) + 1;
+          fresh.push(`做：${step}`);
+          if (fresh.length > 40) fresh.splice(0, fresh.length - 40);
+          lastEventAt = Date.now();
+        }
+      };
+      const reader = lineReader(onLine);
+      // codex 续接时不带 --json，输出的是最终消息的正文，不能当事件读
+      const hasEvents = eng === 'claude' || !sid;
+      const onData = (d) => { if (hasEvents) reader.push(d); else began = true; };
+      const onErrorData = (d) => {
+        stderr += d;
+        if (eng === 'codex' && stderr.includes('session id: ')) began = true; // codex 接上会话后先在标准错误里打印会话信息，再开始干活
+        stderr = stderr.slice(-4000);
+      };
+
+      let finished = false;
+      const finish = async (code, err) => {
+        if (finished) return;
+        finished = true;
+        reader.flush();
+        if (sid && !err && !began && (code || final?.is_error) && resumeRejected(eng, final, stderr)) {
+          this.forgetSession(sid);
+          // 还是同一个任务：名额、总时长计时、话题都照旧，也不报失败。新会话的进程当场起不来时才往下走，按没有启动收尾
+          if (!task.cancelled && !task.timedOut && !this.stopped) {
+            try { return restart(); } catch (e) { err = e; }
+          }
+        }
+        stopClock();
+        clearTimeout(progressTimer);
+        this.procs.delete(id);
+        this.dropApprovals(id);
+        task.endedAt = Date.now();
+        let result = '';
+        if (eng === 'claude') {
+          if (final) {
+            result = final.result || '';
+            if (final.is_error) code = code || 1;
+          } else if (!code) code = 1; // 没有 result 行就不算成功
+        } else {
+          try { result = fs.readFileSync(outFile, 'utf8'); } catch { /* 没写出最终消息 */ }
+        }
+        // 等待上游检查时仍算运行中，防止另一个请求提前关闭或复用这个 worktree。
+        const note = worktree ? await this.worktreeNote(task) : '';
+        if (task.cancelled) task.status = 'cancelled';
+        else if (task.timedOut) task.status = 'timeout';
+        else task.status = code === 0 && !err ? 'done' : 'failed';
+        if (task.status !== 'done' && !result) result = err ? String(err.message || err) : stderr.trim();
+        // 子进程没能起来（找不到命令等）：router 转述时要说清楚这件事根本没开始
+        if (err && !task.stepCount && !task.cancelled) task.startError = String(err.message || err);
+        const max = this.cfg.resultMaxChars;
+        if (result.length > max) result = result.slice(0, max) + `\n…（已截断，共 ${result.length} 字）`;
+        result += note;
+        // 用户自己取消的任务、进程根本没起来的任务不需要再确认，直接关闭
+        // 没起来、或被用户取消：原来那次回到待关闭（它没合并的分支等遗留不能跟着消失）；先还回去，关闭时 Pin 才不会被取消
+        if (task.startError || task.status === 'cancelled') giveBack();
+        if (task.status === 'cancelled' || task.startError) this.markClosed(task, 'auto');
+        fs.writeFileSync(path.join(paths.tasks, `${id}.result.txt`), result);
+        this.state.save();
+        log(`task ${id} ${task.status} (${eng}, ${Math.round((task.endedAt - task.startedAt) / 1000)}s)`);
+        this.onDone(task, result);
+        this.drainQueue(); // 空出一个名额：排队的任务接着启动
+      };
+      try {
+        this.launch({ id, cmd: eng, args: argsFor(sid), cwd: dir, env: this.taskEnv(id), readOnly: lock, input: fullPrompt(!sid),
+          onData, onStderr: onErrorData, finish });
+      } catch (e) {
+        finished = true;
+        throw e;
       }
-      // 等待上游检查时仍算运行中，防止另一个请求提前关闭或复用这个 worktree。
-      const note = worktree ? await this.worktreeNote(task) : '';
-      if (task.cancelled) task.status = 'cancelled';
-      else if (task.timedOut) task.status = 'timeout';
-      else task.status = code === 0 && !err ? 'done' : 'failed';
-      if (task.status !== 'done' && !result) result = err ? String(err.message || err) : stderr.trim();
-      // 子进程没能起来（找不到命令等）：router 转述时要说清楚这件事根本没开始
-      if (err && !task.stepCount && !task.cancelled) task.startError = String(err.message || err);
-      const max = this.cfg.resultMaxChars;
-      if (result.length > max) result = result.slice(0, max) + `\n…（已截断，共 ${result.length} 字）`;
-      result += note;
-      // 用户自己取消的任务、进程根本没起来的任务不需要再确认，直接关闭
-      // 没起来、或被用户取消：原来那次回到待关闭（它没合并的分支等遗留不能跟着消失）；先还回去，关闭时 Pin 才不会被取消
-      if (task.startError || task.status === 'cancelled') giveBack();
-      if (task.status === 'cancelled' || task.startError) this.markClosed(task, 'auto');
-      fs.writeFileSync(path.join(paths.tasks, `${id}.result.txt`), result);
+    };
+    /** 旧会话接不上：带上交接内容开新会话，从头做这次的指令。新会话不再是续接，所以最多重来这一次。 */
+    const restart = () => {
+      log(`task ${id} cannot resume ${prev.id}: session not found or unreadable, starting a new session`);
+      task.freshReason = SESSION_LOST;
+      noteModel(true);
       this.state.save();
-      log(`task ${id} ${task.status} (${eng}, ${Math.round((task.endedAt - task.startedAt) / 1000)}s)`);
-      this.onDone(task, result);
-      this.drainQueue(); // 空出一个名额：排队的任务接着启动
+      attempt('');
+      try { this.onSessionLost?.(task); } catch (e) { log('session-lost notify error', e.message); }
     };
     try {
-      this.launch({ id, cmd, args, cwd: dir, env: this.taskEnv(id), readOnly: lock, input: prompt,
-        onData, onStderr: onErrorData, finish });
+      attempt(prev && !freshReason ? prev.sessionId : '');
     } catch (e) {
       stopClock();
       clearTimeout(progressTimer);
@@ -636,7 +689,7 @@ export class Workers {
       throw e;
     }
 
-    log(`task ${id} started (${eng}${taskModel ? `, ${taskModel}` : ''}) cwd=${dir} title=${title}`);
+    log(`task ${id} started (${eng}${task.model ? `, ${task.model}` : ''}) cwd=${dir} title=${title}`);
     if (freshReason) log(`task ${id} resumes ${prev.id} in a new session: ${freshReason}`);
     return task;
   }
@@ -894,6 +947,16 @@ export class Workers {
       if (controller.signal.aborted) return pending.emit('close');
       attach(spawnWithMcp(args, options, servers, readOnly, isolated));
     }).catch((e) => pending.emit('error', e));
+  }
+
+  /** 这个会话已经接不上：从所有记着它的任务上清掉，以后续接不会再去接它。 */
+  forgetSession(sid) {
+    for (const t of Object.values(this.state.data.tasks)) {
+      if (t.sessionId !== sid) continue;
+      delete t.sessionId;
+      delete t.contextTokens;
+    }
+    this.state.save();
   }
 
   /** 任务结束时看 worktree 里留下了什么；什么都没留下就直接清掉。 */
