@@ -81,12 +81,13 @@ export const DEFAULT_CONFIG = {
     defaultCwd: '/workspace',
     defaultEngine: 'claude', // claude | codex
     // 并发上限：全 bot 合计同时运行几个任务、同一项目同时运行几个。超过时任务进入排队，有名额时按先后顺序自动启动
-    maxConcurrent: 50,
-    maxPerProject: 10,
+    maxConcurrent: 100,
+    maxPerProject: 20,
     maxQueued: 50, // 排队最多几个（全 bot 合计）；排满了新任务不启动，告诉 router
     // 改代码的任务（mode=write）在这里各建一个 git worktree
     worktreeRoot: '/workspace/.botproxy-worktrees',
-    timeoutMin: 60,
+    // 单个任务的总时长上限（分钟），到点终止；停下来等确认（botproxy ask）的时间不算在内。不能设成 0（会一启动就被终止）
+    timeoutMin: 180,
     resultMaxChars: 6000,
     // 任务按用途选模型（只对 claude 引擎）。优先级：<task model="…"> > 这里按 mode 的缺省 > claudeArgs 里的 --model > claude 默认。
     // 空字符串 = 这一类不指定。想退回「所有任务同一个模型」，两个都设成 ''。续接任务没写 model 时沿用上次的模型。
@@ -105,7 +106,7 @@ export const DEFAULT_CONFIG = {
     progressDirect: true, // 进度检查由小模型（progressModel）在队列外判断并直接发到任务话题；false = 交给 router 判断（旧做法）
     progressModel: 'haiku',
     // 任务停下来等用户确认时的提醒间隔（分钟）：等这么久提醒第一次，之后按后面的间隔；用完后按最后一个重复。空数组 = 不提醒。
-    // 等确认期间观察员不把任务报成「卡住」；答复后重新计时。超过 approvalTimeoutMin 没答复按拒绝处理
+    // 等确认期间观察员不把任务报成「卡住」；答复后重新计时。等确认的时间也不算进任务总时长（timeoutMin）。超过 approvalTimeoutMin 没答复按拒绝处理
     approvalRemindMin: [5, 10, 20],
     // 项目群里主动发「任务概况」的最短间隔（分钟）；只在情况有变化时发。0 = 不主动发
     digestMin: 5, // 每隔几分钟让 digestModel 看一眼要不要发任务概况；0 关闭

@@ -162,6 +162,38 @@ function lineReader(onLine) {
   };
 }
 
+/**
+ * 引擎输出的一个事件里带的会话号，没有则为 ''。claude 的每个事件都带 session_id（第一个是 init）；
+ * codex 只在开头的 thread.started 里给 thread_id（旧版是 session_configured 里的 session_id）。
+ */
+function sessionIdOf(eng, ev) {
+  if (eng === 'claude') return ev.session_id || '';
+  if (ev.type === 'thread.started') return ev.thread_id || '';
+  return ev.msg?.type === 'session_configured' ? ev.msg.session_id || '' : '';
+}
+
+/** 能暂停的倒计时：pause 停表，resume 从剩余时间接着计，到点调用一次 onFire；到点或 clear 之后再 resume 也不会启动。 */
+export function countdown(ms, onFire) {
+  let left = ms;
+  let since = 0;
+  let timer = null;
+  let over = false;
+  const pause = () => {
+    if (!timer) return;
+    clearTimeout(timer);
+    timer = null;
+    left = Math.max(0, left - (performance.now() - since));
+  };
+  const resume = () => {
+    if (over || timer) return;
+    since = performance.now();
+    timer = setTimeout(() => { timer = null; over = true; onFire(); }, left);
+  };
+  const clear = () => { pause(); over = true; };
+  resume();
+  return { pause, resume, clear };
+}
+
 /** claude 流式输出里一次工具调用的简短描述，如「Read /a/b.mjs」。 */
 function stepOf(b) {
   const i = b.input || {};
@@ -184,6 +216,7 @@ export class Workers {
     this.unclaimed = new Map(); // 答复时请求方已经断开的：任务号 + 说明 -> 答复，同一个请求再来时直接给它
     this.answeredAt = new Map(); // 任务号 -> 最近一次确认请求答复（或超时）的时间：进度检查从这里重新算空闲
     this.procs = new Map(); // id -> child
+    this.clocks = new Map(); // 任务号 -> 总时长倒计时（countdown）：等确认时暂停
     // 升级到「关闭要确认」之前就结束的任务一律视为已关闭，不冒出一批「待关闭」
     const legacy = migrateClosed(state);
     if (legacy) log(`close: ${legacy} task(s) that ended before the upgrade are treated as closed`);
@@ -252,6 +285,7 @@ export class Workers {
       a.timer = setTimeout(() => this.decide(req, false, '等待确认超时'), this.cfg.approvalTimeoutMin * 60_000);
       a.timer.unref?.();
       this.approvals.set(req, a);
+      this.clocks.get(task.id)?.pause(); // 等确认的时间不算进任务总时长
       log(`task ${task.id} asks approval ${req}: ${text.slice(0, 200)}`);
       this.onApproval(task, a);
     }
@@ -266,6 +300,7 @@ export class Workers {
     if (!a || (chatId && a.chatId !== chatId)) return null;
     this.approvals.delete(req);
     clearTimeout(a.timer);
+    if (!this.waitingApproval(a.taskId)) this.clocks.get(a.taskId)?.resume(); // 同时等着的几条都有了结果才接着计时
     this.answeredAt.set(a.taskId, Date.now());
     log(`approval ${req} ${allow ? 'allowed' : 'denied'}`);
     const answer = { allow, message };
@@ -442,6 +477,8 @@ export class Workers {
     // 从排队里启动：沿用排队的那条记录（话题、Pin 都已经挂在它上面）
     const task = Object.assign(queued || {}, { id, slug: base, chatId, owner: owner || prev?.owner || '', title, ask, engine: eng, mode: taskMode, locked: lock, project, projectKey, cwd: dir, worktree, status: 'running', startedAt: Date.now(), resumeOf: resume || undefined });
     delete task.pending;
+    // 接着旧会话时先记上它的会话号：还没输出就中断了也能再接（codex 续接时的输出里没有会话号，续接后会话号不变）
+    if (prev && !freshReason) Object.assign(task, { sessionId: prev.sessionId, contextTokens: prev.contextTokens });
     if (directDir) task.directDir = directDir;
     if (taskModel !== undefined) task.model = taskModel;
     if (eng === 'claude') task.prefixFp = this.prefixFp(taskModel, taskMode, lock); // 下次续接时和它比
@@ -470,23 +507,32 @@ export class Workers {
         : ['exec', '--skip-git-repo-check', '--json', '-o', outFile, ...codexArgs, '-'];
     }
 
-    let stdout = '';
     let stderr = '';
     const fresh = []; // 上次进度检查之后的新动作
     const processes = processHistory();
     let lastEventAt = Date.now();
     let final = null; // claude 流式输出里的 result 行
-    let lastUsage = null; // 主会话最后一次调用的 usage（子代理的消息带 parent_tool_use_id，不算）
+    // 会话号一出现就落盘：之后超时、被取消、异常退出或 bot 重启，都能接上这个会话。后面的事件（含最后的 result 行）不一样时以后面的为准
+    const noteSession = (sid) => {
+      if (!sid || sid === task.sessionId) return;
+      task.sessionId = sid;
+      this.state.save();
+    };
     const onLine = (line) => {
       let ev;
       try { ev = JSON.parse(line); } catch { return; }
+      if (!ev) return;
+      noteSession(sessionIdOf(eng, ev));
+      if (eng !== 'claude') return;
       if (ev.type === 'result') { final = ev; return; }
       if (ev.type === 'user' && Array.isArray(ev.message?.content)) {
         for (const b of ev.message.content) processes.result(b);
         return;
       }
       if (ev.type !== 'assistant') return;
-      if (!ev.parent_tool_use_id && ev.message?.usage) lastUsage = ev.message.usage;
+      // 主会话最后一次调用的上下文大小（子代理的消息带 parent_tool_use_id，不算）：下次续接时据此决定接不接旧会话。
+      // 随时记着，被打断的任务也有；这次没量到就沿用接上的那个会话的
+      if (!ev.parent_tool_use_id) task.contextTokens = contextOf(ev.message?.usage) || task.contextTokens;
       for (const b of ev.message?.content || []) {
         // 子代理中途说的话（它对自己进展的描述）和动作都记下来，供进度汇报用
         if (b.type === 'text' && b.text?.trim()) { fresh.push(`说：${b.text.trim().replace(/\s+/g, ' ').slice(0, 300)}`); lastEventAt = Date.now(); }
@@ -501,16 +547,17 @@ export class Workers {
       }
     };
     const reader = lineReader(onLine);
-    const onData = (d) => {
-      if (eng !== 'claude') { stdout += d; if (stdout.length > 8e6) stdout = stdout.slice(-4e6); return; }
-      reader.push(d);
-    };
+    // codex 续接时不带 --json，输出的是最终消息的正文，不能当事件读
+    const hasEvents = eng === 'claude' || args.includes('--json');
+    const onData = (d) => { if (hasEvents) reader.push(d); };
     const onErrorData = (d) => { stderr = (stderr + d).slice(-4000); };
 
-    const timer = setTimeout(() => {
+    const clock = countdown(this.cfg.timeoutMin * 60_000, () => {
       task.timedOut = true;
       this.kill(id);
-    }, this.cfg.timeoutMin * 60_000);
+    });
+    this.clocks.set(id, clock);
+    const stopClock = () => { clock.clear(); this.clocks.delete(id); };
 
     // 进度检查：到点把新动作交给 router，由它判断值不值得向用户汇报
     const gaps = this.cfg.progressMin || [];
@@ -540,26 +587,20 @@ export class Workers {
     const finish = async (code, err) => {
       if (finished) return;
       finished = true;
-      clearTimeout(timer);
+      stopClock();
       clearTimeout(progressTimer);
       this.procs.delete(id);
       this.dropApprovals(id);
       task.endedAt = Date.now();
       let result = '';
+      reader.flush();
       if (eng === 'claude') {
-        reader.flush();
         if (final) {
           result = final.result || '';
-          task.sessionId = final.session_id;
           if (final.is_error) code = code || 1;
         } else if (!code) code = 1; // 没有 result 行就不算成功
-        // 会话的上下文大小记在任务上，下次续接时据此决定接不接旧会话；这次没量到就沿用接上的那个会话的
-        const ctx = contextOf(lastUsage) || (prev && !freshReason ? prev.contextTokens : 0);
-        if (ctx) task.contextTokens = ctx;
       } else {
         try { result = fs.readFileSync(outFile, 'utf8'); } catch { /* 没写出最终消息 */ }
-        const m = stdout.match(/"thread_id"\s*:\s*"([^"]+)"/) || stdout.match(/"session_id"\s*:\s*"([^"]+)"/);
-        task.sessionId = m ? m[1] : (prev ? prev.sessionId : undefined);
       }
       // 等待上游检查时仍算运行中，防止另一个请求提前关闭或复用这个 worktree。
       const note = worktree ? await this.worktreeNote(task) : '';
@@ -586,7 +627,7 @@ export class Workers {
       this.launch({ id, cmd, args, cwd: dir, env: this.taskEnv(id), readOnly: lock, input: prompt,
         onData, onStderr: onErrorData, finish });
     } catch (e) {
-      clearTimeout(timer);
+      stopClock();
       clearTimeout(progressTimer);
       // 参数错误仍在返回任务、发出开始消息之前报告。
       Object.assign(task, { status: 'failed', endedAt: Date.now(), startError: e.message });
@@ -987,6 +1028,7 @@ export class Workers {
     }
     if (t.status !== 'running' || !this.procs.has(id)) return false;
     t.cancelled = true;
+    this.clocks.get(id)?.clear();
     return this.kill(id);
   }
 

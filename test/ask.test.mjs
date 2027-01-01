@@ -76,7 +76,7 @@ function rig(raws = []) {
   const state = { data: { sessions: {}, tasks: {}, bindings: { c1: dir }, anchors: {}, inbox: [], pendingStarts: [], lookups: {}, seq: 0, closeSince: 1 }, save() {} };
   const cfg = {
     router: { tools: [], ackAfterSec: 999, timeoutSec: 30 },
-    worker: { workspaceRoot: root, defaultCwd: root, worktreeRoot: path.join(tmp, 'wts'), defaultEngine: 'claude', maxConcurrent: 50, maxPerProject: 10,
+    worker: { workspaceRoot: root, defaultCwd: root, worktreeRoot: path.join(tmp, 'wts'), defaultEngine: 'claude', maxConcurrent: 100, maxPerProject: 20,
       timeoutMin: 5, approvalTimeoutMin: 1, resultMaxChars: 6000, claudeArgs: OLD_ARGS, codexArgs: [], progressMin: [], digestMin: 0, closeRemindHours: 24 },
     feishu: { allowedOpenIds: ['owner'] }, autoUpdate: { enabled: false },
   };

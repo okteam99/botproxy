@@ -68,7 +68,7 @@ const release = (name) => fs.writeFileSync(path.join(flags, name), '');
 const cfg = (worker = {}) => ({
   router: { tools: [], ackAfterSec: 999, timeoutSec: 30 },
   worker: {
-    workspaceRoot: root, defaultCwd: root, worktreeRoot: wtRoot, defaultEngine: 'claude', maxConcurrent: 50, maxPerProject: 10,
+    workspaceRoot: root, defaultCwd: root, worktreeRoot: wtRoot, defaultEngine: 'claude', maxConcurrent: 100, maxPerProject: 20,
     timeoutMin: 5, approvalTimeoutMin: 1, resultMaxChars: 6000, claudeArgs: [], codexArgs: [], progressMin: [], digestMin: 0, closeRemindHours: 24, ...worker,
   },
   feishu: { allowedOpenIds: ['owner'] }, autoUpdate: { enabled: false },
@@ -98,15 +98,16 @@ function rig({ raws = [], worker = {}, tasks = () => ({}), dir = null } = {}) {
 const TASK = (slug, body, mode = 'read') => `<task slug="${slug}" mode="${mode}" title="标题${slug}">${body}</task>`;
 
 // ---------- 缺省值 ----------
-test('缺省上限：同一项目 10 个、所有项目合计 50 个、排队最多 50 个；配置文件显式写了的以配置文件为准', () => {
-  assert.equal(DEFAULT_CONFIG.worker.maxPerProject, 10);
-  assert.equal(DEFAULT_CONFIG.worker.maxConcurrent, 50);
+test('缺省上限：同一项目 20 个、所有项目合计 100 个、排队最多 50 个，单个任务 180 分钟；配置文件显式写了的以配置文件为准', () => {
+  assert.equal(DEFAULT_CONFIG.worker.maxPerProject, 20);
+  assert.equal(DEFAULT_CONFIG.worker.maxConcurrent, 100);
   assert.equal(DEFAULT_CONFIG.worker.maxQueued, 50);
+  assert.equal(DEFAULT_CONFIG.worker.timeoutMin, 180);
   try {
     fs.writeFileSync(paths.config, JSON.stringify({ worker: { timeoutMin: 9 } }));
     const c = loadConfig();
-    assert.equal(c.worker.maxPerProject, 10);
-    assert.equal(c.worker.maxConcurrent, 50);
+    assert.equal(c.worker.maxPerProject, 20);
+    assert.equal(c.worker.maxConcurrent, 100);
     assert.equal(c.worker.timeoutMin, 9);
     // 旧版本 init 写出的配置文件带着当时的缺省值（6 / 3）：新缺省值对它不生效
     fs.writeFileSync(paths.config, JSON.stringify({ worker: { maxConcurrent: 6, maxPerProject: 3 } }));
