@@ -26,6 +26,7 @@ export function run(cmd, args, { cwd, timeoutSec = 60, env = {}, group = false, 
       try { if (group) process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* 已退出 */ } }
     }, timeoutSec * 1000);
     const keep = (s) => (s.length > maxChars ? s.slice(-maxChars / 2) : s);
+    for (const io of [child.stdout, child.stderr]) io.setEncoding('utf8'); // 多字节字符（中文文件名）可能被切在两块数据之间
     child.stdout.on('data', (d) => { cut ||= out.length + d.length > maxChars; out = keep(out + d); all = keep(all + d); });
     child.stderr.on('data', (d) => { err = keep(err + d); all = keep(all + d); });
     child.on('error', (e) => finish(-1, String(e.message || e)));

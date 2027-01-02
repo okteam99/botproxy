@@ -1451,11 +1451,18 @@ export class Router {
     // 任务结束那一轮：owner / 副 owner 交代的事没做完，可以续接刚结束的这个任务接着做，有次数上限；另开任务不行
     const goOn = ctx.kind === 'done' && ctxTask && tasks.length === 1 && tasksById[tasks[0].resume]?.chatId === chatId
       && (tasksById[tasks[0].resume].anchor || tasks[0].resume) === (ctxTask.anchor || ctxTask.id);
-    const canGoOn = goOn && bossWork && !isGone(ctxTask) && (ctxTask.autoSteps || 0) < MAX_AUTO_STEPS; // 用户取消的不算没做完
+    const spent = Boolean(ctxTask) && !userTurn && (ctxTask.autoSteps || 0) >= MAX_AUTO_STEPS;
+    const canGoOn = goOn && bossWork && !isGone(ctxTask) && !spent; // 用户取消的不算没做完
+    // 任务结束后先派查询、结果回来再接着派的，同样算一次，也有上限
+    const afterDone = isFollowUp(ctx) && ctx.from === 'done' && ctxTask;
     let halt = false;
     if (tasks.length && ((isFollowUp(ctx) && !bossWork) || (ctx.kind === 'startfail' && !retryOk))) {
       log(`router tried to start ${tasks.length} task(s) from a ${ctx.kind} result; asking the user instead`);
       block('task', tasks, ctx.refail ? '重派的又没有启动，系统不再自动重派' : notMine);
+      halt = true;
+    } else if (tasks.length && afterDone && (spent || ctxTask.status === 'cancelled')) {
+      log(`router tried to start ${tasks.length} task(s) after ${ctxTask.id} ended; ${spent ? 'auto steps used up' : 'it was cancelled'}`);
+      block('task', tasks, spent ? `已经连续自动接着做了 ${MAX_AUTO_STEPS} 次，先停下来让你看一眼` : '这个任务是你取消的');
       halt = true;
     } else if (tasks.length && inEvent && ctxTask && !canGoOn) {
       // 任务事件触发的这一轮不许另开任务（prompt 里也写了，这里兜底）：改成问用户
@@ -1759,7 +1766,9 @@ export class Router {
     }
     for (const m of merges) {
       const t = this.state.data.tasks[m.task];
-      const own = afterDone && m.task === ctx.taskId && t?.status === 'done';
+      // 隔了一次查询才回来的，要看任务现在的样子：这期间可能被关掉、取消，或续接过
+      const fresh = (x) => x?.status === 'done' && isOpen(x) && this.workers.latestOf(x) === x;
+      const own = afterDone && m.task === ctx.taskId && (ctx.kind === 'done' ? t?.status === 'done' : fresh(t));
       const grant = own ? null : grantOf(m);
       if (!boss && !own && !grant) {
         log(`dropped <merge task="${m.task}"> from the ${ctx.kind} turn of ${ctx.taskId || '(none)'}: only the task that just finished (status done), or one the owner granted, can be merged there`);
@@ -1772,6 +1781,7 @@ export class Router {
       if (!t || t.chatId !== chatId) why = `找不到任务 ${m.task}。`;
       else if (t.status === 'running') why = `任务 ${m.task} 还在运行，等它结束再合并。`;
       else if (t.status === 'queued') why = `任务 ${m.task} 还在排队，还没开始，没有可合并的东西。`;
+      else if (grant && !fresh(this.workers.latestOf(t))) why = `任务 ${m.task} 没有正常完成，或已经关闭，不能凭有条件授权合并。`;
       else if (!boss && Object.values(this.state.data.tasks).some((o) => isActive(o) && o.worktree?.branch && o.worktree.branch === t.worktree?.branch && o.worktree.repo === t.worktree.repo)) why = `任务 ${m.task} 的分支上又有任务在跑，等它结束再合并。`;
       else if (!t.worktree?.branch) why = `任务 ${m.task} 没有自己的分支（只读任务，或项目不是 git 仓库），没有可合并的东西。`;
       else if ([...this.merging.values()].some((x) => x.rec.task === m.task) || Object.values(this.state.data.merges || {}).some((x) => x.task === m.task)) {

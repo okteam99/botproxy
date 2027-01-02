@@ -202,3 +202,59 @@ test('提交说明和文件名里的尖括号、换行不会原样进消息（�
   assert.doesNotMatch(blocker, /[<>\n]/);
   assert.match(blocker, /〈at user_id="all"〉/);
 });
+
+test('反例：改动随上游的改名搬到了新路径，旧路径两边都没有了 → 仍然报缺，系统合并也不能说已经合过', async () => {
+  const s = setup();
+  const c = s.put(s.wt.path, 'app.txt', 'a\nb\nc\n任务改的\ne\nf\ng\n', '改第四行');
+  s.on('staging', (d) => { git(d, 'mv', 'app.txt', 'main.txt'); git(d, 'commit', '-qm', '改名'); });
+  s.pull('staging');
+  assert.match(fs.readFileSync(path.join(s.wt.path, 'main.txt'), 'utf8'), /任务改的/);
+  const r = await s.check();
+  assert.ok(!r.landed && !r.remoteMerged);
+  assert.match(r.blocker, new RegExp(short(c)));
+});
+
+test('反例：squash 进去之后，任务分支上又撤回（全部或一部分），撤回没进去 → 报缺', async () => {
+  const lines = (a, b) => `${a}\n2\n3\n4\n5\n6\n7\n8\n${b}\n`;
+  for (const back of [lines('1', '9'), lines('一', '9')]) {
+    const s = setup();
+    s.on('staging', (d) => s.put(d, 'x.txt', lines('1', '9')));
+    s.pull('staging');
+    s.put(s.wt.path, 'x.txt', lines('一', '9'), '改一');
+    s.put(s.wt.path, 'x.txt', lines('一', '九'), '改九');
+    s.push();
+    s.on('staging', s.squashTask);
+    assert.equal((await s.check()).landed, true);
+    const undo = s.put(s.wt.path, 'x.txt', back, '撤回');
+    assert.match((await s.check()).blocker || '', new RegExp(`有 1 个提交还没合并进[^：]*：${short(undo)}「撤回」（x\\.txt）`));
+  }
+});
+
+test('同一个分支分两次 squash，之后同样的文件又被改：两次都认得出来', async () => {
+  const s = setup();
+  s.put(s.wt.path, 'one.txt', '1\n');
+  s.put(s.wt.path, 'two.txt', '2\n');
+  s.push();
+  s.on('staging', s.squashTask);
+  s.put(s.wt.path, 'one.txt', '1\n改\n');
+  s.put(s.wt.path, 'two.txt', '2\n改\n');
+  s.push();
+  s.on('staging', (d) => { for (const f of ['one.txt', 'two.txt']) git(d, 'checkout', `origin/${s.wt.branch}`, '--', f); git(d, 'commit', '-qm', 'squash 2'); });
+  s.on('staging', (d) => { s.put(d, 'one.txt', '别的\n'); s.put(d, 'two.txt', '别的\n'); });
+  assert.equal((await s.check()).blocker, undefined);
+});
+
+test('只差缩进的两种改法不算等价；建了又删掉的临时文件不算缺', async () => {
+  const s = setup();
+  s.on('staging', (d) => s.put(d, 'a.py', 'if x:\n  y\nz\n'));
+  s.pull('staging');
+  s.put(s.wt.path, 'a.py', 'if x:\n  y\n  z\n', '缩进两格');
+  s.on('staging', (d) => s.put(d, 'a.py', 'if x:\n  y\n      z\n', '缩进六格'));
+  assert.match((await s.check()).blocker, /「缩进两格」（a\.py）/);
+  const t = setup();
+  t.put(t.wt.path, 'tmp.txt', 'x', '临时');
+  git(t.wt.path, 'rm', '-q', 'tmp.txt');
+  git(t.wt.path, 'commit', '-qm', '删临时');
+  const real = t.put(t.wt.path, 'real.txt', 'x', '真的');
+  assert.match((await t.check()).blocker, new RegExp(`有 1 个提交还没合并进[^：]*：${short(real)}「真的」`));
+});

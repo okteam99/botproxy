@@ -7,49 +7,59 @@ export const GRANT_HOURS = 24;
 const KEEP = 200;
 export const GRANT_NAMES = { close: '关闭', merge: '合并', push: '合并并推送', allow: '同意确认请求' };
 
-const PUSH = '推送|推上|推到|推过去|推一下|推了|推掉|上线|push';
+const PUSH = '推送|推上|推到|推过去|推一下|推了|推掉|就推(?![测断荐迟理动进销导])|上线|push';
 const MERGE = '(?<![组综结整融混配集])合(?![适同作理计规格成])|merge';
 const WORDS = {
   close: '(?<![开相有无机海攻])关(?![注于系键联心卡机])|了结|结掉|close',
   merge: MERGE,
   push: PUSH,
-  allow: `同意|放行|批准|允许|可以|通过|执行|就[做办发删改跑]|发布|部署|${PUSH}|${MERGE}|allow|approve|\\bok\\b`,
+  allow: '同意|放行|批准|允许|可以|就通过|让它|就[做办行]|allow|approve|\\bok\\b',
 };
-const NOT = "别|不|勿|没让|没说|禁止|don'?t|do not|never";
+/** 确认请求要做的事本身是这几类时，owner 说「没问题就推」也算同意它。 */
+const KINDS = [PUSH, MERGE, '发布|部署|deploy|release', '删|清理|delete'];
+const SOFT = "不|没让|没说|don'?t|do not|never"; // 紧挨着动作才算否定
+const HARD = '别|不要|不许|不能|不准|禁止|先不|勿'; // 隔几个字也算
+/** 要先经过他：「等我确认后再关」「关之前先问我」。 */
+const ME = /等我|问我|问一下我|告诉我|跟我说|和我说|通知我|我(?:来|自己|看|确认|同意|点头)/;
+const BEFORE = /^.{0,4}(?:之前|以前|前(?!端|台|面))/;
 /** 有条件地交代去做的语气：只是提到这个动作（「合并到哪一步了」）不算。 */
 const IF = /就|直接|的话|没问题|没有问题|没事|无误|属实|正常|可以|[完后]|\bif\b|\bthen\b|\bonce\b/i;
 const ASK = /吗|已经|哪|多少|为什么|怎么|是否|要不要|能不能|可不可以|可否|行不行|好不好|该不该/;
+/** 收回之前说的。 */
+const BACK = /收回|撤回|作废|算了|当我没说|不做了|不弄了|不要了|取消|放弃|停掉/;
 
 const bare = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
-/** 按标点分句，留着后面那个标点（问号要看）。 */
-const clauses = (s) => [...String(s || '').matchAll(/([^，。；！？\n,.;!?]+)([，。；！？\n,.;!?]?)/g)].map((m) => ({ text: m[1], end: m[2], key: bare(m[1]) })).filter((c) => c.key);
+/** 按标点分句，留着后面那个标点（问号要看）。「不用问我直接关」不是不要关，先去掉这类话。 */
+const clauses = (s) => [...String(s || '').matchAll(/([^，。；！？\n,.;!?]+)([，。；！？\n,.;!?]?)/g)]
+  .map((m) => ({ text: m[1].replace(/(?:不用|不必|不需要|不要|别)再?(?:来)?(?:问|找|等)我?了?/g, ''), end: m[2], key: bare(m[1]) })).filter((c) => c.key);
 
-const trim = (s) => s.replace(/(?:不用|不必|不需要|别)再?(?:来)?(?:问|找|等)我?了?/g, ''); // 「不用问我直接关」不是不要关
-/** 这一句是不是在说要做这个动作：yes / no（否定）/ ''（没提，或只是在问）。 */
-function says(c, action) {
-  const text = trim(c.text);
-  const at = new RegExp(WORDS[action], 'i').exec(text);
-  if (!at || ASK.test(text) || /[?？]/.test(c.end)) return '';
-  return new RegExp(`(?:${NOT}).{0,3}$`, 'i').test(text.slice(0, at.index)) || /^.{0,2}不(?:行|可以|得)/.test(text.slice(at.index)) ? 'no' : 'yes';
+/** 这一句是不是在说要做这个动作：yes / no（否定，或要先经过他）/ ''（没提，或只是在问）。 */
+function says(c, words) {
+  const at = new RegExp(words, 'i').exec(c.text);
+  if (!at || ASK.test(c.text) || /[?？]/.test(c.end)) return '';
+  const [pre, post] = [c.text.slice(0, at.index), c.text.slice(at.index)];
+  return new RegExp(`(?:${SOFT}).{0,3}$|(?:${HARD}).{0,8}$`, 'i').test(pre) || ME.test(pre) || BEFORE.test(post) || /^.{0,2}不(?:行|可以|得)/.test(post) ? 'no' : 'yes';
 }
 
-/** 引用的话能不能证明他授权了这个动作。返回不能的原因，能就返回 ''。 */
-export function quoteProblem(quote, said, action) {
+/** 引用的话能不能证明他授权了这个动作。返回不能的原因，能就返回 ''。about：确认请求要做的事（action=allow 时）。 */
+export function quoteProblem(quote, said, action, about = '') {
+  const words = [WORDS[action], ...(action === 'allow' ? KINDS.filter((k) => new RegExp(k, 'i').test(about)) : [])].join('|');
   const q = bare(quote);
   if (q.length < 4) return '引用的原话太短';
   const list = clauses(said);
   const from = list.map((c) => c.key).join('').indexOf(q);
   if (from < 0) return '引用的话不是 owner 这一轮的原话';
-  // 引用碰到的每一句都按他说的整句看，不能只截后半句把「先别」漏掉
+  // 他整条消息里有一句不让做、要先经过他，或者收回，就不算授权（引用可能只截了前半句）
+  if (list.some((c) => says(c, words) === 'no')) return `原话里有不要${GRANT_NAMES[action]}、或要先经过他的意思`;
+  if (list.some((c) => BACK.test(c.text))) return '原话里有收回的意思';
+  // 引用碰到的每一句都按他说的整句看
   let pos = 0;
   const hit = list.filter((c) => { const start = pos; pos += c.key.length; return start < from + q.length && pos > from; });
-  const verdicts = hit.map((c) => says(c, action));
-  if (verdicts.includes('no')) return `原话是不要${GRANT_NAMES[action]}`;
+  const verdicts = hit.map((c) => says(c, words));
   if (!verdicts.includes('yes')) return `原话里没有说要${GRANT_NAMES[action]}`;
   // 条件要说在动作前面：「合并没问题就关掉」是授权关闭，不是授权合并
-  const word = new RegExp(WORDS[action], 'i');
   const asked = hit.some((c, i) => verdicts[i] === 'yes' && (/\b(?:if|once)\b/i.test(c.text)
-    || IF.test(hit.slice(0, i).map((x) => x.text).join('，') + '，' + trim(c.text).slice(0, trim(c.text).search(word)))));
+    || IF.test([...hit.slice(0, i).map((x) => x.text), c.text.slice(0, c.text.search(new RegExp(words, 'i')))].join('，'))));
   return asked ? '' : '原话不是在交代核实后去做';
 }
 
@@ -71,7 +81,7 @@ export function addGrant(state, { action, task, req, quote }, { chatId, ctx, app
   if (!t || t.chatId !== chatId) return { why: `找不到任务 ${task || '（没写）'}` };
   if (isGone(t) && t.closedBy !== 'resumed') return { why: '这个任务已经关闭' };
   if (ctx.taskId && anchorOf(state, ctx.taskId) !== anchorOf(state, task)) return { why: `owner 这句话是对任务 ${ctx.taskId} 说的` };
-  const why = quoteProblem(quote, ctx.userText, action);
+  const why = quoteProblem(quote, ctx.userText, action, approval?.text);
   if (why) return { why };
   // 原话点名了任务号 / 请求号的，只能记到他点名的那个上
   const named = (id) => new RegExp(`(?<![\\w-])${id.replace(/[^\w-]/g, '\\$&')}(?![\\w-])`, 'i').test(quote);
@@ -79,6 +89,9 @@ export function addGrant(state, { action, task, req, quote }, { chatId, ctx, app
   if (ids.length && !ids.some((o) => anchorOf(state, o.id) === anchorOf(state, task))) return { why: `原话说的是 ${ids.map((o) => o.id).join('、')}` };
   if (req && /(?<![\w-])r\d+(?![\w-])/i.test(quote) && !named(req)) return { why: '原话说的是别的确认请求' };
   const list = all(state);
+  // 一句话没点名、也没说「都」，只能记到一个任务上
+  if (!ids.length && !/都|全|几个|这些|两|三|分别|各|\ball\b|\bboth\b/i.test(ctx.userText)
+    && list.some((g) => live(g, now) && g.cause && g.cause === ctx.msgId && anchorOf(state, g.task) !== anchorOf(state, task))) return { why: '这句话已经记到另一个任务上了' };
   for (const g of list) if (live(g, now) && g.task === task && g.action === action && g.req === req) g.void = '被新的授权代替';
   const grant = {
     id: `g${state.data.grantSeq = (state.data.grantSeq || 0) + 1}`, chatId, task, action, ...(action === 'allow' && { req }),
@@ -90,11 +103,11 @@ export function addGrant(state, { action, task, req, quote }, { chatId, ctx, app
   return { grant };
 }
 
-/** owner 改口（「先别关」）：相关的授权作废。在话题里说的只作废那个任务的。返回作废的几条。 */
+/** owner 改口（「先别关」「等我看过再说」「算了」「取消」）：相关的授权作废。在话题里说的只作废那个任务的。返回作废的几条。 */
 export function revokeBySaying(state, chatId, ctx, now = Date.now()) {
   const said = clauses(ctx.userText);
   return all(state).filter((g) => live(g, now) && g.chatId === chatId && (!ctx.taskId || anchorOf(state, ctx.taskId) === anchorOf(state, g.task))
-    && said.some((c) => says(c, g.action) === 'no')).map((g) => Object.assign(g, { void: 'owner 改口' }));
+    && said.some((c) => BACK.test(c.text) || says(c, g.action === 'push' ? `${PUSH}|${MERGE}` : WORDS[g.action]) === 'no')).map((g) => Object.assign(g, { void: 'owner 改口' }));
 }
 
 /**
@@ -109,7 +122,9 @@ export function findGrant(state, { action, task, req }, { chatId, ctx, now = Dat
     const same = Boolean(g.cause) && g.cause === ctx.cause;
     if (!same && !(ctx.taskId && anchorOf(state, ctx.taskId) === anchorOf(state, g.task))) return false;
     // 授权之后任务又因为别的事接着做了：他说的是当时那个样子，不算数
-    return !Object.values(state.data.tasks).some((t) => t.resumeOf && anchorOf(state, t.id) === anchorOf(state, g.task) && (t.queuedAt || t.startedAt || 0) > g.at && t.cause !== g.cause);
+    const thread = Object.values(state.data.tasks).filter((t) => anchorOf(state, t.id) === anchorOf(state, g.task));
+    if (thread.some((t) => (t.status === 'cancelled' || t.closedBy === 'user') && (t.closedAt || t.endedAt || now) >= g.at)) return false; // 授权之后他取消了，或自己关掉了
+    return !thread.some((t) => t.resumeOf && (t.queuedAt || t.startedAt || 0) > g.at && t.cause !== g.cause);
   }) || null;
 }
 

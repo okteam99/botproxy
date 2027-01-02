@@ -102,8 +102,8 @@ test('没有授权：查询回来时已了结的直接关；没了结的列清�
 });
 
 test('授权只认 owner 这一轮的原话：编的、改写的、否定的、疑问的都不记', () => {
-  const ok = (said, quote, action = 'close') => assert.equal(quoteProblem(quote, said, action), '', `${said} / ${quote}`);
-  const no = (said, quote, action = 'close') => assert.notEqual(quoteProblem(quote, said, action), '', `${said} / ${quote}`);
+  const ok = (said, quote, action = 'close', about = '') => assert.equal(quoteProblem(quote, said, action, about), '', `${said} / ${quote}`);
+  const no = (said, quote, action = 'close', about = '') => assert.notEqual(quoteProblem(quote, said, action, about), '', `${said} / ${quote}`);
   ok(SAID, SAID);
   ok('核实没问题，不用问我直接关', '不用问我直接关');
   ok('websocket 那个你核实一下没问题关掉', '核实一下没问题关掉');
@@ -123,6 +123,14 @@ test('授权只认 owner 这一轮的原话：编的、改写的、否定的、�
   no('等上线后再看，没问题就关', '等上线后再看，没问题就关', 'push');
   no('没问题就合并，先不要上线', '没问题就合并，先不要上线', 'push');
   ok('核实没问题，关掉它', '核实没问题，关掉它');
+  // 要先经过他的、后面又收回的、隔着几个字的否定
+  for (const x of ['你先核实，等我确认后再关掉', '没问题的话关掉之前先问我', '没问题就关掉，关之前跟我说一声', '核实一下没问题也不要自动帮我关掉', '没问题就先告诉我再关掉']) no(x, x);
+  no('没问题就关掉，算了先别关', '没问题就关掉');
+  no('没问题就关掉。算了，当我没说', '没问题就关掉');
+  ok('没问题就关掉，关完告诉我', '没问题就关掉');
+  // 同意确认请求：说的是推送、合并时，请求要做的得是这件事
+  no('核实一下，没问题就合并 a', '没问题就合并 a', 'allow', '读生产密钥文件');
+  ok('核实一下，没问题就推', '没问题就推', 'allow', '把 main 推送到 origin/main');
   no(SAID, '关掉'); // 太短，说明不了什么
   no(SAID, SAID, 'merge'); // 别的动作
   no('没问题就合并', '没问题就合并', 'push'); // 合并不等于推送
@@ -181,6 +189,12 @@ test('不能扩大：别的任务、别的动作、别的事的结果、用过�
   await named.say('核实下，a 没问题就关掉');
   assert.equal(named.grants()[0].task, 'a');
 
+  const both = rig([GRANT('a') + GRANT('b'), GRANT('a') + GRANT('b')]);
+  await both.say(SAID);
+  assert.deepEqual(both.grants().map((g) => g.task), ['a']); // 一句话不能记到两个任务上
+  await both.say('你核实一下，两个都是没问题就关掉');
+  assert.deepEqual(both.grants().slice(1).map((g) => g.task), ['a', 'b']);
+
   const thread = rig([GRANT('b')]);
   await thread.say(SAID, { taskId: 'a', kind: 'thread' });
   assert.equal(thread.grants().length, 0);
@@ -218,6 +232,23 @@ test('owner 改口「先别关」：授权作废；只是问一句「要不要�
   assert.ok(!r.tasks.a.closedAt);
 });
 
+test('改口的各种说法都作废；授权了合并并推送的，说「先别合并」也作废；他取消、自己关掉的任务不能再凭授权合并', async () => {
+  for (const [action, quote, back] of [['push', '没问题就上线', 'a 先别合并'], ['close', '没问题就关掉', '刚才的授权收回'], ['merge', '没问题就合并', '取消 a，不做了'], ['close', '没问题就关掉', '等我看过再关']]) {
+    const r = rig([GRANT('a', action, quote)]);
+    await r.say(`核实一下，${quote}`);
+    assert.equal(r.grants().length, 1, quote);
+    await r.say(back);
+    assert.ok(r.grants()[0].void, back);
+  }
+  for (const gone of [{ status: 'cancelled', closedAt: Date.now() + 9 }, { closedAt: Date.now() + 9999, closedBy: 'user' }, { status: 'failed' }]) {
+    const r = rig([`${CHECK}${GRANT('a', 'merge', '没问题就合并')}`, '<merge task="a"/>']);
+    await r.say('核实一下，没问题就合并');
+    Object.assign(r.tasks.a, gone);
+    await r.found();
+    assert.ok(!fs.existsSync(path.join(r.repo, 'a.txt')), JSON.stringify(gone));
+  }
+});
+
 test('核实后合并：授权只到合并时不推送；没有授权的合并照旧拦下', async () => {
   const r = rig([`${CHECK}${GRANT('a', 'merge', '没问题就合并')}`, '<reply>开始合并</reply><merge task="a" push="true"/>', '<reply>合好了</reply>']);
   await r.say('核实一下，没问题就合并');
@@ -237,6 +268,11 @@ test('任务结束那一轮先派查询核实：结果回来能合并、关闭�
   busy.tasks['a-2'] = { ...busy.tasks.a, id: 'a-2', resumeOf: 'a', status: 'running' }; // 核实期间又续接了
   await busy.found();
   assert.ok(!fs.existsSync(path.join(busy.repo, 'a.txt')));
+  const shut = rig(['<lookup>核实 a</lookup>', '<merge task="a"/>']);
+  await shut.finish('a');
+  Object.assign(shut.tasks.a, { closedAt: Date.now(), closedBy: 'user' }); // 核实期间他自己关掉了
+  await shut.found();
+  assert.ok(!fs.existsSync(path.join(shut.repo, 'a.txt')));
   const r = rig(['<lookup>核实 a</lookup>', '<merge task="b"/><merge task="a"/>', '<close task="a"/>']);
   await r.finish('a');
   await r.found();
@@ -294,6 +330,11 @@ test('任务结束后接着原任务做：owner 交代的才行，连续 3 次�
   assert.match(r.sent.find((m) => /没有启动/.test(m.text)).text, /已经连续自动接着做了 3 次/);
   await r.say('接着做'); // 他说了话，重新数
   assert.deepEqual([r.tasks['a-5'].status, r.tasks['a-5'].autoSteps], ['running', undefined]);
+
+  // 中间先派一次查询也照样计数
+  const via = rig(Array.from({ length: 4 }, (_, i) => ['<lookup>查</lookup>', go(i ? `a-${i + 1}` : 'a')]).flat());
+  for (const id of ['a', 'a-2', 'a-3', 'a-4']) { await via.finish(id); await via.found(); }
+  assert.ok(via.tasks['a-4'] && !via.tasks['a-5']);
 
   const fresh = rig(['<task slug="c" mode="write" title="新活">新活</task>']);
   await fresh.finish('a');
