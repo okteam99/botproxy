@@ -250,3 +250,11 @@ test('大总管的提示词写明：指令里提到标签只写名字', async ()
   const { routerPrompt } = await import('../src/router.mjs');
   assert.match(routerPrompt(cfg), /写给子代理的指令里提到这些标签时只写名字，不写尖括号/);
 });
+
+test('大总管的提示词写明：派排查要列数据源、假设不写成前提；转述不拔高把握；查根因用 opus', async () => {
+  const { routerPrompt } = await import('../src/router.mjs');
+  const p = routerPrompt(cfg);
+  assert.match(p, /派查原因的任务[^\n]*按链路逐层列[^\n]*上次的结论也只是假设/);
+  assert.match(p, /转述排查结果时保留子代理原有的把握程度/);
+  assert.match(p, /查原因不明的线上问题[^\n]*写 model="opus"/);
+});

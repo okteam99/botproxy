@@ -214,6 +214,8 @@ test('续接：旧会话上下文超过阈值时开新会话，指令前面带�
   assert.ok(input.includes(`分支 ${wt.branch}，worktree ${wt.path}`));
   assert.match(input, /\[这次的指令\]\n把它合并推送/);
   assert.ok(input.includes(`[工作区说明] 你在一个独立的 git worktree 里工作：${wt.path}`), '新会话要重新交代工作区规矩');
+  assert.ok(!input.includes('[排查要求]'), '改代码的任务不带排查要求');
+  assert.ok(!input.includes('[上一次途中报过的进展'), '没报过进展就不写这一段');
   assert.equal(again.task.id, 'big-job-2');
   assert.deepEqual(again.task.worktree, wt);
   assert.deepEqual(modelsIn(args), ['opus'], '沿用上次的模型');
@@ -232,6 +234,7 @@ test('续接：离上次结束超过空闲阈值时开新会话；链上不是�
   assert.ok(second.call.args.includes('--resume'));
   second.task.endedAt = Date.now() - 61 * 60_000;
   fs.writeFileSync(path.join(paths.tasks, `${second.task.id}.result.txt`), '长'.repeat(80));
+  second.task.progressSaid = ['进展：日志里有 X_FAILED 的报错'];
   const third = await r.run({ resume: second.task.id, prompt: '第三次' });
   const { args, input } = third.call;
   assert.ok(!args.includes('--resume'));
@@ -241,6 +244,9 @@ test('续接：离上次结束超过空闲阈值时开新会话；链上不是�
   assert.match(input, /长{50}\n…（已截断，共 80 字）/);
   assert.match(input, /\[工作目录\] /);
   assert.ok(input.includes('[工作区说明] 这是查看 / 排查类的任务'), '查看类任务的新会话重新交代不改文件');
+  assert.match(input, /\[上一次途中报过的进展[^\]]*\]\n- 进展：日志里有 X_FAILED 的报错/, '途中报过的发现一并交接');
+  assert.equal(input.split('[排查要求]').length, 2, '查看类任务的新会话带上排查要求，只一份');
+  assert.ok(!second.call.input.includes('[排查要求]'), '接旧会话时不重复');
   assert.deepEqual(modelsIn(args), ['sonnet']);
   assert.equal(first.task.model, 'sonnet');
 });
