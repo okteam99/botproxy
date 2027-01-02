@@ -183,12 +183,12 @@ test('提问人起头的查询，结果的这一轮：可以再派 lookup，不�
   assert.deepEqual([sent[2].mention, sent[2].replyTo], ['owner', undefined]);
 });
 
-test('确认请求、进度检查、概况的轮次不派查询', async () => {
+test('进度检查、概况的轮次不派查询；确认请求、观察员提醒的轮次可以先查清', async () => {
   const tasks = { t1: { id: 't1', title: '任务', anchor: 'a1', chatId: 'c1', owner: 'owner' } };
-  for (const ctx of [{ taskId: 't1', kind: 'approval' }, { taskId: 't1', kind: 'progress' }, { kind: 'digest' }]) {
+  for (const [ctx, n] of [[{ taskId: 't1', kind: 'approval', approvalReq: 'r1' }, 1], [{ taskId: 't1', kind: 'alert' }, 1], [{ taskId: 't1', kind: 'progress' }, 0], [{ kind: 'digest' }, 0]]) {
     const { router, started } = setup(['<lookup>查</lookup>'], { tasks });
     await router.enqueue('c1', '[事件]', ctx);
-    assert.equal(started.length, 0);
+    assert.equal(started.length, n, ctx.kind);
   }
 });
 

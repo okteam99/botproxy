@@ -983,7 +983,9 @@ export class Workers {
     const merge = sum.commits && sum.branch === wt.branch ? await checkMerge(wt) : null;
     const status = !sum.commits ? '' : !merge ? '无法确认合入状态。'
       : merge.blocker ? `${merge.blocker}。`
-      : `已合入${merge.remoteMerged ? '上游 ' + merge.upstream : '主目录当前分支 ' + merge.cur}。`;
+      : merge.remoteMerged ? `已合入上游 ${merge.upstream}。`
+      : merge.landed && merge.note ? '改动都有着落。' // 进了 main / staging 里的另一个，具体写在 note 里
+      : `已合入主目录当前分支 ${merge.cur}。`;
     return `\n\n[工作区] 分支 ${sum.branch}：${sum.commits} 个新提交，${sum.dirty} 个文件有未提交的改动。${status}${merge?.note ? `${merge.note}。` : ''}worktree 保留在 ${wt.path}。`;
   }
 
@@ -995,7 +997,7 @@ export class Workers {
     return t;
   }
 
-  /** 记为已关闭。by: user（用户确认）| router（router 关已了结的任务）| auto（只读 / 已取消，自动）| resumed（被续接接手）| legacy（升级前结束的）。left: 强制关闭时留下的未了结的事。 */
+  /** 记为已关闭。by: user（用户确认）| router（router 关已了结的任务）| grant（凭 owner 的有条件授权）| auto（只读 / 已取消，自动）| resumed（被续接接手）| legacy（升级前结束的）。left: 强制关闭时留下的未了结的事。 */
   markClosed(t, by, left = [], { quiet = false } = {}) {
     t.closedAt = Date.now();
     t.closedBy = by;
@@ -1012,9 +1014,10 @@ export class Workers {
    * 关闭一个已经跑完的任务。有未了结的事时不关闭，返回清单；force 才强制关闭。
    * needAsked：force 只有在这个任务之前被拦下过（清单已经给用户看过）时才算数——router 的 <close force> 用它，免得第一次就带 force 绕过确认。
    * onlyClean：router 自己关（没有 owner 同意）时用——有未了结的事就不关，也不记「被拦下」（清单没给用户看过，之后的 force 不能凭它算数）。
+   * grant：{ quote, basis, waiting } owner 的有条件授权（见 grants.mjs）：写了核实依据就能越过未了结的事，结果里带上原话和依据。
    * 返回 { closed, task, blockers, message }，message 是给用户看的一句话。
    */
-  async closeTask(id, chatId, { force = false, by = 'user', needAsked = false, onlyClean = false, cleanup = this.cleanMerged } = {}) {
+  async closeTask(id, chatId, { force = false, by = 'user', needAsked = false, onlyClean = false, grant = null, cleanup = this.cleanMerged } = {}) {
     let t = this.state.data.tasks[id];
     if (!t || t.chatId !== chatId) return { closed: false, message: `找不到任务 ${id || '（未指定）'}。` };
     if (t.closedBy === 'resumed') t = this.latestOf(t); // 已经被续接接手：要关的是最新的那一次
@@ -1026,15 +1029,18 @@ export class Workers {
     if (t.closedAt) return { closed: false, task: t, message: `${t.id} 已经关闭。` };
     let info = note ? `\n${note}。` : '';
     if (blockers.length && onlyClean) return { closed: false, task: t, blockers, message: '' };
-    if (blockers.length && !(force && (!needAsked || t.closeRefusedAt))) {
+    // 授权盖不住的：没写核实依据、检查期间又变了、授权之后才冒出来的等他决定的事
+    const covered = grant && grant.basis && !merge?.changed && (!t.waiting || t.waiting === grant.waiting);
+    if (blockers.length && !covered && !(force && (!needAsked || t.closeRefusedAt))) {
       t.closeRefusedAt = Date.now();
       t.closeRefused = blockers;
       this.state.save();
       return { closed: false, task: t, blockers, info, message: `${name} 还有没了结的事，先不关闭：\n${blockers.map((b) => `· ${b}`).join('\n')}${info}\n仍要关闭吗？回复「仍然关闭」，或发 /close ${t.id} force。` };
     }
     this.markClosed(t, by, blockers);
+    if (grant) { t.closedGrant = { quote: grant.quote, basis: grant.basis || '', at: t.closedAt }; this.state.save(); }
     // 远端 MR 没走过系统的推送后清理。关闭时按同样的条件清理，保留分支。
-    if (cleanup && merge?.remoteMerged && !t.worktreeRemoved) {
+    if (cleanup && merge?.landed && merge.upstream && !t.worktreeRemoved) {
       const { repo, branch, path: worktree } = t.worktree;
       const shared = () => Object.values(this.state.data.tasks).filter(o => o.worktree?.path === worktree);
       const result = await cleanMergedWorktree({ repo, branch, worktree, head: merge.tip, mayClean: () => !shared().some(isActive), log });
@@ -1045,7 +1051,7 @@ export class Workers {
       } else info += `\nworktree 未清理（${result.reason}）。`;
     }
     const keep = t.worktree && !t.worktreeRemoved && fs.existsSync(t.worktree.path) ? `worktree 还在，不需要了可以发 /clean ${t.id}。` : '';
-    return { closed: true, task: t, blockers, info, merge, message: `✓ 已关闭 ${name}。${info}${blockers.length ? `\n（按你的要求强制关闭，留下：${blockers.join('；')}）` : ''}${keep ? `\n${keep}` : ''}` };
+    return { closed: true, task: t, blockers, info, merge, message: `✓ 已关闭 ${name}。${info}${grant ? `\n（你说过「${grant.quote}」${grant.basis ? `，核实结果：${grant.basis}` : ''}${blockers.length ? `。留下：${blockers.join('；')}` : ''}）` : blockers.length ? `\n（按你的要求强制关闭，留下：${blockers.join('；')}）` : ''}${keep ? `\n${keep}` : ''}` };
   }
 
   /**

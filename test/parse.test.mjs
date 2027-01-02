@@ -5,7 +5,7 @@ import { parseTags, parseRouterOutput, replyStreamer, chunkText, slugify } from 
 test('plain text is a reply', () => {
   const { merges, replies, ...rest } = parseRouterOutput('你好');
   assert.deepEqual([merges, replies], [[], ['你好']]);
-  assert.deepEqual(rest, { reply: '你好', tasks: [], lookups: [], runs: [], cancels: [], decisions: [], bind: undefined, waits: [], closes: [] });
+  assert.deepEqual(rest, { reply: '你好', tasks: [], lookups: [], runs: [], cancels: [], decisions: [], bind: undefined, waits: [], closes: [], grants: [] });
 });
 
 test('reply + task + cancel', () => {

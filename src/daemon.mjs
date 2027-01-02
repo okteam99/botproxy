@@ -4,7 +4,7 @@ import { loadConfig, State, log } from './config.mjs';
 import { Workers } from './workers.mjs';
 import { Router } from './router.mjs';
 import { Lobby, groupName } from './lobby.mjs';
-import { buildDigest, shouldPost, hasNumberedList } from './digest.mjs';
+import { buildDigest, shouldPost, hasNumberedList, noteList } from './digest.mjs';
 import { recordSent, reactionTarget, reactionText, YES, NO } from './sent.mjs';
 import { runClaude, features } from './router.mjs';
 import { describeApproval } from './router.mjs';
@@ -32,7 +32,7 @@ export async function runDaemon(transport, cfg = loadConfig(), { selfPath } = {}
   const remember = (chatId, who, text, id) => {
     // bot 在主聊天流里发了别的编号清单（比如 router 的待决定清单）：记下时间，router 据此知道它比最近一次概况新。
     // 按全文判断（下面存的会截短，清单常在末尾）
-    if (who === 'bot' && !String(text).startsWith('（任务概况）') && hasNumberedList(text)) ((state.data.digests ||= {})[chatId] ||= {}).listAt = Date.now();
+    if (who === 'bot' && !String(text).startsWith('（任务概况）') && (hasNumberedList(text) || /待你决定/.test(text))) noteList(((state.data.digests ||= {})[chatId] ||= {}), text);
     const list = ((state.data.sent ||= {})[chatId] ||= []);
     list.push({ at: Date.now(), who, text: clipNote(text, 800), ...(id ? { id } : {}) });
     if (list.length > 12) list.splice(0, list.length - 12);

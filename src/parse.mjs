@@ -6,6 +6,7 @@
 //   <close task="fix-login"/>   <close task="fix-login" force="true"/>
 //   <lookup cwd="/abs/path">交给后台查询小兵的完整指令</lookup>
 //   <merge task="fix-login" push="true"/>   由系统把任务分支合并进主目录（push 可省略）
+//   <grant task="fix-login" action="close">owner 的原话</grant>   记下 owner 的有条件授权（见 grants.mjs）
 // 没有任何标签时，整段文字当作回复。
 import { log } from './config.mjs';
 
@@ -30,7 +31,7 @@ export function slugify(v) {
 /** 正文是写给别人的指令。边界拿不准时连它自己也不执行，免得只交出去半截。 */
 const ORDER = new Set(['task', 'lookup', 'run', 'handoff']);
 /** 带正文的标签：正文到配对的结束标签为止。 */
-const BODY = new Set([...ORDER, 'check', 'note', 'reply', 'dm', 'deny', 'waiting', 'remember']);
+const BODY = new Set([...ORDER, 'check', 'note', 'reply', 'dm', 'deny', 'waiting', 'remember', 'grant']);
 /** 没有正文的标签。 */
 const VOID = new Set(['cancel', 'allow', 'merge', 'close', 'bind', 'unbind', 'silent', 'image', 'file', 'deputy', 'rescope', 'forget', 'watch', 'unwatch', 'disband']);
 /** 只是说话、不会让系统做事的标签。 */
@@ -355,15 +356,16 @@ export function parseRouterOutput(text, opts) {
   if (of('unbind').length) bind = '';
   // 任务结束后还有事等用户决定；内容留空 = 这件事已有答复（由 router.mjs 判断算不算数）
   const waits = of('waiting').filter((t) => t.attrs.task).map((t) => ({ task: t.attrs.task, what: t.body.trim().slice(0, 120) }));
-  // 用户同意后关闭任务；force = 有未了结的事也关
-  const closes = of('close').map(({ attrs: a }) => ({ task: a.task || a.id, force: a.force === 'true' })).filter((c) => c.task);
+  // 用户同意后关闭任务；force = 有未了结的事也关；basis = 凭有条件授权关时的核实依据
+  const closes = of('close').map(({ attrs: a }) => ({ task: a.task || a.id, force: a.force === 'true', ...(a.basis?.trim() && { basis: a.basis.trim() }) })).filter((c) => c.task);
+  const grants = of('grant').map(({ attrs: a, body }) => ({ action: a.action || '', task: a.task, req: a.req, quote: body.trim() }));
 
   // 去掉核对单之后的原文：那是 router 找用户做决定前填的，只进日志不发给用户
   const said = items.filter((t) => t.name !== 'check');
   const bare = of('check').reduceRight((s, t) => s.slice(0, t.start) + s.slice(t.end), String(text || '')).trim();
   // 没有任何标签：整段文字当作回复
   if (!said.length && !unclear && bare) replies.push(bare);
-  const out = { reply: replies.join('\n\n'), replies, tasks, lookups, runs, merges, cancels, decisions, bind, waits, closes };
+  const out = { reply: replies.join('\n\n'), replies, tasks, lookups, runs, merges, cancels, decisions, bind, waits, closes, grants };
   // 误报说明只在单独输出时才算；混着别的标签或文字时忽略，也不当普通回复发出去
   if (said.length === 1 && said[0].name === 'note' && !unclear && bare === String(text).slice(said[0].start, said[0].end)) out.note = said[0].body.trim();
   if (unclear) out.unclear = unclear;

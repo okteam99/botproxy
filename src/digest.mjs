@@ -108,6 +108,25 @@ export function digestBlock(last, { now = Date.now(), maxAgeMs = 24 * 3600_000 }
     + items.map((w) => `${w.n}. ${w.id}${w.req ? ` 请求 ${w.req}` : ''}：${w.what}；建议：${w.suggest || '（没给）'}`).join('\n');
 }
 
+/** 完整清单最多隔这么久就要再列一遍，没变也列：免得待决的事被忘掉。 */
+const FULL_LIST_MS = 4 * 3600_000;
+/** router 在主聊天流里完整列出「待你决定」清单时记下来（noteList）；短的那一行只更新时间，编号沿用。 */
+export function noteList(last, text, now = Date.now()) {
+  const s = String(text || '');
+  const at = s.lastIndexOf('待你决定');
+  if (hasNumberedList(s)) {
+    last.listAt = now;
+    if (at >= 0 && hasNumberedList(s.slice(at))) Object.assign(last, { pendAt: now, pend: s.slice(at).trim().slice(0, 1500) });
+  } else if (at >= 0 && /^待你决定（未变）/.test(s.slice(at))) last.listAt = now;
+}
+/** 上次完整列出的清单，附在 router 每轮输入末尾：没变就只写一行，也用来对编号。 */
+export function pendingBlock(last, { now = Date.now() } = {}) {
+  if (!last?.pend) return '';
+  const age = now - last.pendAt;
+  if (age > 24 * 3600_000) return '';
+  return `\n\n【你上次完整列出的待决定清单】（${mins(age)}前发在主聊天流里；${age < FULL_LIST_MS ? '还没答复的和它一样时只写一行，编号沿用' : '已经很久，还有没答复的就完整再列一遍'}；已经答复或了结的项以【任务状态】【待确认】为准）\n${last.pend}`;
+}
+
 /**
  * 现在该不该主动发一次概况。last: 上次发的 { hash, at, running }。
  *  - 一批任务（上次汇报时还有在跑的）全部结束：发一次收尾

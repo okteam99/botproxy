@@ -60,7 +60,7 @@ export function removeWorktree(wt, merge) {
     out.removed = true;
   }
   // -d 检查的是任务分支自己的上游。只推了任务分支时也可能成功，squash 后反而可能失败。
-  if (merge?.remoteMerged) return out;
+  if (merge?.landed && merge.upstream) return out;
   if (merge?.unmerged || merge?.changed) {
     out.reason = merge.changed ? merge.blocker : `分支 ${wt.branch} 有还没合并的提交，保留`;
     return out;

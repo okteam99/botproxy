@@ -146,9 +146,10 @@ test('检查项：未提交改动、未合并、已合并未推送（没有上�
   assert.match((await closeBlockers(t)).join('\n'), /^worktree 里有 1 个文件的改动没提交/);
   git(t.worktree.path, 'add', '.');
   git(t.worktree.path, 'commit', '-qm', 'work');
-  assert.deepEqual(await closeBlockers(t), ['分支 botproxy/chk 有 1 个提交还没合并进主目录当前分支 main']);
+  const work = `分支 botproxy/chk 有 1 个提交还没合并进主目录当前分支 main：${git(t.worktree.path, 'rev-parse', 'HEAD').slice(0, 9)}「work」（new.txt）`;
+  assert.deepEqual(await closeBlockers(t), [work]);
   t.waiting = '选哪个方案';
-  assert.deepEqual(await closeBlockers(t), ['分支 botproxy/chk 有 1 个提交还没合并进主目录当前分支 main', '还有等你决定的事：选哪个方案']);
+  assert.deepEqual(await closeBlockers(t), [work, '还有等你决定的事：选哪个方案']);
   delete t.waiting;
   // 合并进主目录当前分支；没有上游：不查推送
   git(repo, 'merge', '-q', '--no-ff', '-m', 'merge', 'botproxy/chk');
@@ -159,7 +160,7 @@ test('检查项：未提交改动、未合并、已合并未推送（没有上�
   git(repo, 'remote', 'add', 'origin', bare);
   git(repo, 'push', '-q', 'origin', 'main~1:refs/heads/main');
   git(repo, 'branch', '-q', '--set-upstream-to=origin/main');
-  assert.deepEqual(await closeBlockers(t), ['分支已合并，但主目录当前分支 main 有 2 个提交还没推送到 origin/main']);
+  assert.match((await closeBlockers(t)).join('\n'), /^分支已合并，但主目录当前分支 main 还没推送到 origin\/main：[0-9a-f]{9}「work」（new\.txt）$/);
   git(repo, 'push', '-q', 'origin', 'main');
   assert.deepEqual(await closeBlockers(t), []);
   // 推送之后主目录又有了别的没推送的提交：与这个任务无关，不算
@@ -386,12 +387,12 @@ test('有未合并分支 / 未提交改动 / waiting 时拒绝关闭并列出清
   await idle();
   const t = T('t-b');
   assert.equal(t.waiting, '要不要合并分支');
-  assert.match(asked[1], /未了结的事：worktree 里有 1 个文件的改动没提交[^\n]*；分支 botproxy\/t-b 有 1 个提交还没合并进主目录当前分支 main。/);
+  assert.match(asked[1], /未了结的事：worktree 里有 1 个文件的改动没提交[^\n]*；分支 botproxy\/t-b 有 1 个提交还没合并进主目录当前分支 main：[0-9a-f]{9}「work」（made-\d+\.txt）。/);
   await user('把 t-b 关了');
   assert.equal(isOpen(t), true);
   assert.ok(t.closeRefusedAt);
   const refusal = sent.find((m) => /先不关闭/.test(m.text) && m.quote);
-  assert.match(refusal.text, /^t-b「标题t-b」 还有没了结的事，先不关闭：\n· worktree 里有 1 个文件的改动没提交[^\n]*\n· 分支 botproxy\/t-b 有 1 个提交还没合并进主目录当前分支 main\n· 还有等你决定的事：要不要合并分支\n仍要关闭吗？回复「仍然关闭」，或发 \/close t-b force。$/);
+  assert.match(refusal.text, /^t-b「标题t-b」 还有没了结的事，先不关闭：\n· worktree 里有 1 个文件的改动没提交[^\n]*\n· 分支 botproxy\/t-b 有 1 个提交还没合并进主目录当前分支 main：[^\n]*\n· 还有等你决定的事：要不要合并分支\n仍要关闭吗？回复「仍然关闭」，或发 \/close t-b force。$/);
   // 清单也抄到话题里；主聊天流那条记成这个任务的通知，用户回复它或点表情能对上
   assert.ok(sent.some((m) => m.replyTo === t.anchor && /先不关闭/.test(m.text)));
   assert.ok(Object.values(state.data.notices).includes('t-b'));
@@ -589,7 +590,9 @@ test('系统提示词带上默认策略：回复要短、待决定清单、表�
   const sys = fs.readFileSync(args[args.indexOf('--system-prompt-file') + 1], 'utf8');
   for (const re of [
     /回复要短[\s\S]*只说结论和需要 owner 决定的事[\s\S]*他问了再展开/,
-    /每次给 owner 的 <reply> 末尾都附一份「待你决定」清单，按 1\. 2\. 3\. 编号，每项一句话写明决定什么[^。]*和你的建议，直到他答复为止/,
+    /每次给 owner 的 <reply> 末尾都附一份「待你决定」清单，按 1\. 2\. 3\. 编号，每项一句话写明决定什么[^。]*和你的建议，直到他答复为止。和【你上次完整列出的待决定清单】比没有变化时只写一行，编号沿用/,
+    /先查清再开口[^\n]*不说没核实的推测，也不先问[^\n]*合并成一次问/,
+    /有条件授权：[^\n]*<grant task="任务号" action="close">[^\n]*逐字抄/,
     /「1 同意 2 按建议」[\s\S]*【最近一次任务概况的编号】/,
     /<waiting task="任务号"><\/waiting>（内容留空），表示这件事已有答复/,
     /在需要他拍板的那条消息本身[\s\S]*同意类表情[\s\S]*算他本人明确同意[\s\S]*点在其他消息或旧通知上的不算/,
@@ -998,7 +1001,7 @@ test('守护进程：/close 指令、/clean 不绕过确认、state.json 里的�
 
     // 有没合并的分支：/close 先列清单，不关闭
     await say('/close fix-a');
-    assert.match(last(), /^fix-a「标题fix-a」 还有没了结的事，先不关闭：\n· 分支 botproxy\/fix-a 有 1 个提交还没合并进主目录当前分支 main\n仍要关闭吗？/);
+    assert.match(last(), /^fix-a「标题fix-a」 还有没了结的事，先不关闭：\n· 分支 botproxy\/fix-a 有 1 个提交还没合并进主目录当前分支 main：[^\n]*\n仍要关闭吗？/);
     assert.equal(state.data.notices[sent.at(-1).id], 'fix-a');
     assert.equal(isOpen(a), true);
     assert.deepEqual(pins, [`+${a.anchor}`]);
