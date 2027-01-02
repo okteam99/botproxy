@@ -118,6 +118,11 @@ test('授权只认 owner 这一轮的原话：编的、改写的、否定的、�
   no('关注一下相关问题', '关注一下相关问题');
   no('看下 r5 执行到哪一步', '看下 r5 执行到哪一步', 'allow'); // 只是提到
   no('昨天合并过 staging', '昨天合并过 staging', 'merge');
+  no('合并没问题就可以关掉', '合并没问题就可以关掉', 'merge'); // 合并是条件，不是要做的事
+  ok('合并没问题就可以关掉', '合并没问题就可以关掉');
+  no('等上线后再看，没问题就关', '等上线后再看，没问题就关', 'push');
+  no('没问题就合并，先不要上线', '没问题就合并，先不要上线', 'push');
+  ok('核实没问题，关掉它', '核实没问题，关掉它');
   no(SAID, '关掉'); // 太短，说明不了什么
   no(SAID, SAID, 'merge'); // 别的动作
   no('没问题就合并', '没问题就合并', 'push'); // 合并不等于推送
@@ -169,6 +174,12 @@ test('不能扩大：别的任务、别的动作、别的事的结果、用过�
   Object.assign(twice.tasks.a, { closedAt: undefined, closedBy: undefined });
   await twice.found();
   assert.ok(!twice.tasks.a.closedAt);
+
+  const named = rig([GRANT('b', 'close', 'a 没问题就关掉'), GRANT('a', 'close', 'a 没问题就关掉')]);
+  await named.say('核实下，a 没问题就关掉');
+  assert.equal(named.grants().length, 0); // 点名的是 a
+  await named.say('核实下，a 没问题就关掉');
+  assert.equal(named.grants()[0].task, 'a');
 
   const thread = rig([GRANT('b')]);
   await thread.say(SAID, { taskId: 'a', kind: 'thread' });

@@ -24,9 +24,10 @@ const bare = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ''
 /** 按标点分句，留着后面那个标点（问号要看）。 */
 const clauses = (s) => [...String(s || '').matchAll(/([^，。；！？\n,.;!?]+)([，。；！？\n,.;!?]?)/g)].map((m) => ({ text: m[1], end: m[2], key: bare(m[1]) })).filter((c) => c.key);
 
+const trim = (s) => s.replace(/(?:不用|不必|不需要|别)再?(?:来)?(?:问|找|等)我?了?/g, ''); // 「不用问我直接关」不是不要关
 /** 这一句是不是在说要做这个动作：yes / no（否定）/ ''（没提，或只是在问）。 */
 function says(c, action) {
-  const text = c.text.replace(/(?:不用|不必|不需要|别)再?(?:来)?(?:问|找|等)我?了?/g, ''); // 「不用问我直接关」不是不要关
+  const text = trim(c.text);
   const at = new RegExp(WORDS[action], 'i').exec(text);
   if (!at || ASK.test(text) || /[?？]/.test(c.end)) return '';
   return new RegExp(`(?:${NOT}).{0,3}$`, 'i').test(text.slice(0, at.index)) || /^.{0,2}不(?:行|可以|得)/.test(text.slice(at.index)) ? 'no' : 'yes';
@@ -43,9 +44,13 @@ export function quoteProblem(quote, said, action) {
   let pos = 0;
   const hit = list.filter((c) => { const start = pos; pos += c.key.length; return start < from + q.length && pos > from; });
   const verdicts = hit.map((c) => says(c, action));
-  if (!hit.some((c) => IF.test(c.text))) return '原话不是在交代核实后去做';
   if (verdicts.includes('no')) return `原话是不要${GRANT_NAMES[action]}`;
-  return verdicts.includes('yes') ? '' : `原话里没有说要${GRANT_NAMES[action]}`;
+  if (!verdicts.includes('yes')) return `原话里没有说要${GRANT_NAMES[action]}`;
+  // 条件要说在动作前面：「合并没问题就关掉」是授权关闭，不是授权合并
+  const word = new RegExp(WORDS[action], 'i');
+  const asked = hit.some((c, i) => verdicts[i] === 'yes' && (/\b(?:if|once)\b/i.test(c.text)
+    || IF.test(hit.slice(0, i).map((x) => x.text).join('，') + '，' + trim(c.text).slice(0, trim(c.text).search(word)))));
+  return asked ? '' : '原话不是在交代核实后去做';
 }
 
 const all = (state) => (state.data.grants ||= []);
@@ -68,6 +73,11 @@ export function addGrant(state, { action, task, req, quote }, { chatId, ctx, app
   if (ctx.taskId && anchorOf(state, ctx.taskId) !== anchorOf(state, task)) return { why: `owner 这句话是对任务 ${ctx.taskId} 说的` };
   const why = quoteProblem(quote, ctx.userText, action);
   if (why) return { why };
+  // 原话点名了任务号 / 请求号的，只能记到他点名的那个上
+  const named = (id) => new RegExp(`(?<![\\w-])${id.replace(/[^\w-]/g, '\\$&')}(?![\\w-])`, 'i').test(quote);
+  const ids = Object.values(state.data.tasks).filter((o) => o.chatId === chatId && named(o.id));
+  if (ids.length && !ids.some((o) => anchorOf(state, o.id) === anchorOf(state, task))) return { why: `原话说的是 ${ids.map((o) => o.id).join('、')}` };
+  if (req && /(?<![\w-])r\d+(?![\w-])/i.test(quote) && !named(req)) return { why: '原话说的是别的确认请求' };
   const list = all(state);
   for (const g of list) if (live(g, now) && g.task === task && g.action === action && g.req === req) g.void = '被新的授权代替';
   const grant = {
